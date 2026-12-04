@@ -2097,6 +2097,24 @@ impl KernelRegistry {
             .ok_or_else(|| MlxError::KernelNotFound(pipeline_label.to_string()))
     }
 
+    /// Borrow the identity of every currently cached, compiled pipeline.
+    ///
+    /// This enumerates cache entries, not registered sources or dispatch counts.
+    /// A missing identity remains an error rather than disappearing from the
+    /// inventory. Iteration does not compile pipelines or clone their metadata.
+    pub fn cached_pipeline_identities(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&str, Result<&KernelPipelineIdentity>)> + '_ {
+        self.cache.keys().map(move |label| {
+            (
+                label.as_str(),
+                self.pipeline_identities
+                    .get(label)
+                    .ok_or_else(|| MlxError::KernelNotFound(label.clone())),
+            )
+        })
+    }
+
     fn bind_device(&mut self, device: &metal::DeviceRef) -> Result<u64> {
         let registry_id = metal_device_registry_id(device);
         match self.bound_device_registry_id {
