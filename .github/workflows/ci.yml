@@ -116,6 +116,10 @@ jobs:
           rustup toolchain install 1.82.0 --profile minimal
       - name: Minimum supported Rust
         run: cargo +1.82.0 check --locked --lib
+      - name: Gemma benchmark provenance contracts (model-free)
+        run: |
+          cargo +1.96.0 check --locked --bench bench_gemma_decode_w4
+          cargo +1.96.0 test --locked --test gemma_bench_pipeline_provenance
       - name: Security audit
         run: |
           cargo +1.96.0 install cargo-audit --locked --version 0.22.2

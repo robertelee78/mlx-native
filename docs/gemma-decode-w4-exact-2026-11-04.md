@@ -128,3 +128,28 @@ routes. The warm-prefill arm of the GQA flash is `vec_gqa` in
 
 A multi-row GQA generalisation (R > 1) was measured bitwise but slower than
 R = 1 at every G and is not included.
+
+## F2 benchmark ordering correction (2026-12-02; not qualification)
+
+Source inspection found an ordering defect in `Bench::time_expert`, present
+in the frozen M0 source `718e811fdf15b5eba610eee52cc32bf09ef46ce4` and retained
+after clean cutover. All 30 layer operations reuse the same product and
+epilogue output buffers. The default encoder is concurrent, and the raw
+`encode_threadgroups_with_args` entry does not insert dataflow barriers.
+Stock had only the intra-layer product-to-GELU barrier: the next product
+could overwrite its predecessor's GELU input before that read completed.
+F2 had no inter-layer barrier at all, allowing concurrent writes to its
+shared output. Thus the arms were not ordered like dependent model layers.
+
+The benchmark now inserts a barrier between adjacent layer operations in
+both arms, retaining stock's required intra-layer barrier. F2 cell receipts
+record `inter_layer_barriers_per_command_buffer = 29`. No primitive, policy,
+geometry, workload input, iteration count or acceptance threshold changes.
+
+The historical M0 numbers above remain the recorded observations, not
+corrected measurements. The old identity does not record the serial-dispatch
+override, so source alone cannot establish the actual scheduling or quantify
+this defect's contribution to the later in-situ failure. A corrected F2-only
+run of the existing benchmark with the retained V2 overlap input separates
+current primitive behavior from whole-model effects; it is not a retry of
+the failed model gate or evidence for default promotion.

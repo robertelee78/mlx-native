@@ -11,6 +11,8 @@
 //!
 //! `f2`: stock gate_up `mv_id` + `moe_swiglu_batch` against the fused F2
 //! kernel (R0 = 4) on the Gemma 4 gate_up shape at n_tokens 4, 8 and 16.
+//! Consecutive F2 layer operations are barrier-separated: both arms reuse
+//! their output buffers, and the default compute encoder is concurrent.
 //!
 //! Environment:
 //! - `GEMMA_DECODE_BENCH_OUT` — receipt directory (default
@@ -35,6 +37,9 @@
 //!   cargo bench --bench bench_gemma_decode_w4
 
 #![allow(clippy::expect_used, clippy::too_many_arguments)]
+
+#[path = "support/gemma_pipeline_provenance.rs"]
+mod gemma_pipeline_provenance;
 
 use std::io::Write;
 use std::process::Command;
@@ -384,7 +389,13 @@ impl Bench {
                         "distinct_experts": unique_experts,
                         "arm": arm.label(),
                         "weight_stacks_cycled": stacks.len(),
-                        "dispatches_per_command_buffer": LAYERS,
+                        "operations_per_command_buffer": LAYERS,
+                        "dispatches_per_command_buffer": if matches!(arm, ExpertArm::StockSwiglu) {
+                            2 * LAYERS
+                        } else {
+                            LAYERS
+                        },
+                        "inter_layer_barriers_per_command_buffer": LAYERS - 1,
                         "iters": self.cfg.iters,
                         "warmup": self.cfg.warmup,
                         "median_ns": s.median_ns,
@@ -423,6 +434,12 @@ impl Bench {
         for iter in 0..self.cfg.warmup + self.cfg.iters {
             let mut encoder = self.device.command_encoder().expect("encoder");
             for layer in 0..LAYERS {
+                // Both arms overwrite output; stock also overwrites gate_up
+                // while the previous layer's GELU reads it. These are WAW/WAR
+                // hazards on the concurrent encoder, not independent layers.
+                if layer != 0 {
+                    encoder.memory_barrier();
+                }
                 let weight = &stacks[(iter * LAYERS + layer) % stacks.len()];
                 let input = &inputs[iter % 2];
                 match arm {
@@ -803,15 +820,18 @@ fn main() {
         bench.attn_family();
     }
 
+    // This registry starts empty and is used only by the selected families.
+    // Inventory actual compiled entries, including every specialization, rather
+    // than guessing one kernel label from the requested family names. Roofline
+    // uses blits and therefore contributes no compute-pipeline identity.
+    let provenance =
+        gemma_pipeline_provenance::summarize(bench.registry.cached_pipeline_identities());
     let identity = serde_json::json!({
-        "schema": "hf2q.q4-gemma-decode.m0.identity.v1",
+        "schema": "hf2q.q4-gemma-decode.m0.identity.v2",
         "mlx_native_version": env!("CARGO_PKG_VERSION"),
         "mlx_native_commit": command_output("git", &["rev-parse", "HEAD"]),
-        "embedded_metallib_sha256": bench
-            .registry
-            .pipeline_identity("kernel_mul_mv_q4_K_f32|700:i1|701:i1|702:i1")
-            .ok()
-            .and_then(|id| id.embedded_metallib_sha256),
+        "embedded_metallib_sha256": provenance.embedded_metallib_sha256,
+        "pipeline_provenance": provenance,
         "metallib_env": std::env::var("MLX_PRECOMPILED_METALLIB").unwrap_or_else(|_| "default".into()),
         "host": command_output("sysctl", &["-n", "machdep.cpu.brand_string"]),
         "hw_model": command_output("sysctl", &["-n", "hw.model"]),
