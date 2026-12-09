@@ -269,6 +269,26 @@ Pools registering already-resident external buffers keep only a weak residency
 identity: a long-lived registration-only pool cannot postpone the final
 buffer-owned set retirement.
 
+### Selected CPU table rows
+
+`gguf::GgufRowDecoder` decodes selected 256-wide rows from MXFP8, F8_E4M3,
+Q8_0, Q6_K, Q5_K, IQ4_NL, or BF16 storage into caller-owned BF16 output.
+Construct it with the validated storage kind, row count, absolute byte offset,
+and exact logical table extent. Wire-43 classification remains the GGUF
+parser's responsibility; the row decoder does not infer an encoding.
+
+Use `decode_bytes_bf16` with a bounded byte window, or `read_at_bf16` with an
+absolute source range and an exact-read-at callback. Reuse one
+`GgufRowWorkspace`; neither entry point allocates, maps the full table, sorts,
+deduplicates, or caches rows. Selection order and duplicates are preserved.
+Invalid selections fail before writes or I/O; a later read error can leave
+earlier output rows complete, but does not write the failing row.
+
+BF16 source bits are preserved. Other formats use the canonical F32 decoder
+followed by BF16 round-to-nearest, ties-to-even. The CPU-only example
+`cargo run --release --locked --example engram_rows_cpu -- 98304 5 bytes`
+measures synthetic selected-row decoding, not SSD throughput or model serving.
+
 ## GPU operations
 
 ### Attention
