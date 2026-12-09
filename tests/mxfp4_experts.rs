@@ -266,8 +266,8 @@ fn mxfp4_mv_rows_are_bitwise_independent() {
 fn mm_parity(tensor: bool) {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
-    if tensor {
-        require_tensor(&mut registry, &device);
+    if tensor && !tensor_available(&mut registry, &device) {
+        return;
     }
     for profile in PROFILES {
         for down in [false, true] {
@@ -362,8 +362,8 @@ fn mxfp4_mm_tensor_parity() {
 fn pair_parity(tensor: bool) {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
-    if tensor {
-        require_tensor(&mut registry, &device);
+    if tensor && !tensor_available(&mut registry, &device) {
+        return;
     }
     for profile in PROFILES {
         let shape = Shape::new(profile, false);
@@ -460,7 +460,7 @@ fn mxfp4_pair_tensor_shared_map() {
 fn mxfp4_padded_stride_zero_cancellation_and_poison() {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
-    require_tensor(&mut registry, &device);
+    let tensor_available = tensor_available(&mut registry, &device);
     for profile in [
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,
@@ -478,7 +478,10 @@ fn mxfp4_padded_stride_zero_cancellation_and_poison() {
                 }
             }
         }
-        for tensor in [false, true] {
+        for tensor in [false, true]
+            .into_iter()
+            .filter(|&tensor| !tensor || tensor_available)
+        {
             for schedule in SCHEDULES {
                 let routing = policy(tensor, schedule);
                 let tokens = 49;
@@ -619,7 +622,7 @@ fn mxfp4_padded_stride_zero_cancellation_and_poison() {
 fn mxfp4_slotted_schedule_reuse_and_half_tiles() {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
-    require_tensor(&mut registry, &device);
+    let tensor_available = tensor_available(&mut registry, &device);
     for profile in [
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,
@@ -628,7 +631,10 @@ fn mxfp4_slotted_schedule_reuse_and_half_tiles() {
         let down_shape = Shape::new(profile, true);
         let gate_weight = weights(&device, gate_shape, 0x6621);
         let down_weight = weights(&device, down_shape, 0x6622);
-        for tensor in [false, true] {
+        for tensor in [false, true]
+            .into_iter()
+            .filter(|&tensor| !tensor || tensor_available)
+        {
             for schedule in SCHEDULES {
                 for tokens in [33, 47, 48, 49, 63, 64] {
                     let ids = routes(gate_shape, tokens, gate_shape.top_k(), true);
@@ -891,7 +897,7 @@ fn mxfp4_rejects_wrong_native_dtypes_before_encoding() {
 fn mxfp4_auto_matches_explicit_routes() {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
-    require_tensor(&mut registry, &device);
+    let tensor_available = tensor_available(&mut registry, &device);
     for profile in [
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,
@@ -904,7 +910,10 @@ fn mxfp4_auto_matches_explicit_routes() {
             let ids = u32_buffer(&device, &routes(shape, tokens, shape.top_k(), false));
             let elements = tokens * shape.top_k() * shape.n();
             let params = shape.params(tokens, shape.top_k());
-            for tensor in [false, true] {
+            for tensor in [false, true]
+                .into_iter()
+                .filter(|&tensor| !tensor || tensor_available)
+            {
                 for schedule in SCHEDULES {
                     let routing = policy(tensor, schedule);
                     let expected = if tokens > 32 {
@@ -999,5 +1008,117 @@ fn mxfp4_mv_flattened_down_parity() {
                 MV_BOUND,
             );
         }
+    }
+}
+
+#[test]
+fn mxfp4_hosted_tensor_allowance_is_explicit() {
+    const MODE: &str = "MLX_TEST_MXFP4_TENSOR_POLICY";
+    if let Ok(mode) = std::env::var(MODE) {
+        let device = MlxDevice::new().expect("Metal device");
+        let mut registry = KernelRegistry::new();
+        if mode == "broken" {
+            registry.register_source(
+                "kernel_mul_mm_id_q4_0_tensor_f32",
+                "deliberately invalid Metal source",
+            );
+            let _ = tensor_available(&mut registry, &device);
+            panic!("broken tensor probe was accepted");
+        }
+        registry
+            .simulate_missing_tensor_header()
+            .expect("missing-header fixture");
+        assert!(!tensor_available(&mut registry, &device));
+        assert_eq!(mode, "allowed", "missing tensor API did not require opt-in");
+
+        // The allowance must retain real simdgroup work, not skip the whole
+        // mixed-path test when only tensor pipelines are unavailable.
+        let shape = Shape::new(DeepSeek41Shape::SyntheticDspark, false);
+        let weight = weights(&device, shape, 0x0663);
+        let values = inputs(33, shape.k(), 0x0664);
+        let input = f32_buffer(&device, &values);
+        let ids = routes(shape, 33, shape.top_k(), false);
+        let id_buffer = u32_buffer(&device, &ids);
+        let elements = ids.len() * shape.n();
+        let out = output(&device, elements);
+        let mut scratch = IdMmScratch::alloc(&device, shape.experts() as u32, 33).unwrap();
+        execute(
+            &device,
+            &mut registry,
+            &[
+                map_name(shape.top_k(), mlx_native::ExpertMmSchedule::UniformGrid),
+                mm_name(false, mlx_native::ExpertMmSchedule::UniformGrid),
+            ],
+            |encoder, registry| {
+                quantized_matmul_id_ggml_pooled_with_policy(
+                    encoder,
+                    registry,
+                    &device,
+                    &input,
+                    &weight,
+                    &id_buffer,
+                    &out,
+                    &mut scratch,
+                    &shape.params(33, shape.top_k()),
+                    &policy(false, mlx_native::ExpertMmSchedule::UniformGrid),
+                )
+                .unwrap();
+            },
+        );
+        oracle(
+            "hosted simdgroup continuation",
+            shape,
+            &weight,
+            &values,
+            &ids,
+            false,
+            read_output(&out, elements),
+            MM_BOUND,
+        );
+        return;
+    }
+
+    let run = |mode: &str, allow: bool| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "mxfp4_hosted_tensor_allowance_is_explicit",
+                "--nocapture",
+            ])
+            .env(MODE, mode)
+            .env_remove("MLX_MM_ID_TEST_ALLOW_NO_TENSOR");
+        if allow {
+            child.env("MLX_MM_ID_TEST_ALLOW_NO_TENSOR", "1");
+        }
+        child.output().expect("isolated tensor-policy consumer")
+    };
+    let allowed = run("allowed", true);
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&allowed.stderr).contains("RECORDED SKIP: MXFP4"));
+    let denied = run("denied", false);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("set MLX_MM_ID_TEST_ALLOW_NO_TENSOR=1")
+    );
+    let device = MlxDevice::new().expect("Metal device");
+    if device
+        .metal_device()
+        .supports_family(metal::MTLGPUFamily::Metal4)
+    {
+        let broken = run("broken", true);
+        assert!(!broken.status.success());
+        assert!(
+            String::from_utf8_lossy(&broken.stderr).contains("unexpected tensor probe failure:")
+        );
+        assert!(!String::from_utf8_lossy(&broken.stderr).contains("RECORDED SKIP: MXFP4"));
+    } else {
+        eprintln!(
+            "RECORDED SKIP: arbitrary compiler-fault classification requires a Metal 4 device"
+        );
     }
 }

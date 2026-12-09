@@ -113,8 +113,10 @@ fn precompiled_fcv_enabled() -> bool {
 /// transcendental path has measurably different range-reduction error across
 /// M-series generations, so source-compiled fallback libraries must opt out of
 /// fast math just as the precompiled build does in `build.rs`.
+/// V4.1 activation quantization additionally requires signed-zero, subnormal
+/// and ties-to-even format conversion on both compilation origins.
 fn requires_precise_fp32_math(name: &str) -> bool {
-    name.starts_with("deepseek_tail_rope_")
+    name.starts_with("deepseek_tail_rope_") || name.starts_with("deepseek41_activation_quant_")
 }
 
 /// Op `register` functions whose sources the constructor installs as
@@ -125,13 +127,14 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 39] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 40] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
     crate::ops::block_merge_2x2::register,
     crate::ops::deepseek_moe_routing::register,
     crate::ops::deepseek41_compressor::register,
+    crate::ops::deepseek41_activation_quant::register,
     crate::ops::deepseek41_indexer::register,
     crate::ops::deepseek41_moe_activation::register,
     crate::ops::deepseek41_moe_routing::register,
@@ -2752,17 +2755,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deepseek_tail_rope_is_only_family_requiring_precise_compile_option() {
+    fn reference_sensitive_families_require_precise_compile_options() {
         for name in [
             "deepseek_tail_rope_f32_to_bf16",
             "deepseek_tail_rope_bf16",
             "deepseek_tail_rope_f32_to_f16",
             "deepseek_tail_rope_f16_to_bf16",
+            "deepseek41_activation_quant_fp8_e4m3_e8m0_b32",
+            "deepseek41_activation_quant_fp8_e4m3_e8m0_b32_fake_bf16",
+            "deepseek41_activation_quant_mxfp4_e2m1_e8m0_b32",
+            "deepseek41_activation_quant_mxfp4_e2m1_e8m0_b32_fake_bf16",
+            "deepseek41_activation_quant_kvfp4_e2m1_e4m3_b16",
+            "deepseek41_activation_quant_kvfp4_e2m1_e4m3_b16_fake_bf16",
         ] {
             assert!(requires_precise_fp32_math(name), "{name}");
         }
         assert!(!requires_precise_fp32_math("deepseek_indexer_scores"));
         assert!(!requires_precise_fp32_math("rope_neox_f32"));
+        assert!(!requires_precise_fp32_math("deepseek_mxfp8_fake_quant_bf16"));
+        assert!(!requires_precise_fp32_math("deepseek_hadamard_mxfp4_bf16"));
     }
 
     /// Minimal Metal shader that uses a single int function constant.

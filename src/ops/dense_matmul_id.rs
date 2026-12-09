@@ -309,7 +309,7 @@ pub fn dense_matmul_id_capability(
     }
     let route = params.route;
     let scratch = (route == DenseMatmulIdRoute::GroupedPrefill)
-        .then(|| {
+        .then(|| -> Result<DenseMatmulIdScratchRequirement> {
             Ok(DenseMatmulIdScratchRequirement {
                 expert_counts_bytes: checked_usize_product(
                     "scratch expert counts",

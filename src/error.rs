@@ -79,6 +79,10 @@ pub enum MlxError {
     #[error("GGUF parse error: {0}")]
     GgufParseError(String),
 
+    /// A physical GGUF shard set violates the split protocol.
+    #[error(transparent)]
+    GgufShardError(#[from] crate::gguf::GgufShardError),
+
     /// Wire 43 has colliding formats; geometry and an optional marker must agree.
     #[error("GGUF wire 43 tensor '{tensor}' extent {extent_bytes}: {reason:?}")]
     GgufType43Layout {

@@ -1,0 +1,964 @@
+{
+  "consumer_fixture_restamps": {
+    "optional_appended_record": {
+      "key": "deepseek41.engram.encoding",
+      "metadata_count_restamp": [
+        89,
+        90
+      ],
+      "purpose": "inherited marker and contradiction cases",
+      "values": [
+        "mxfp8",
+        "mxfp8_e4m3_e8m0_32",
+        "f8_e4m3"
+      ],
+      "wire_type": 8
+    },
+    "split.count": {
+      "purpose": "five-member synthetic set and negative filename/count mismatch",
+      "values": [
+        4,
+        5
+      ],
+      "wire_type": 2
+    },
+    "split.no": {
+      "purpose": "first shard and negative wrong-no case",
+      "values": [
+        0,
+        1
+      ],
+      "wire_type": 2
+    },
+    "split.tensors.count": {
+      "purpose": "two body tensors plus one independently encoded table",
+      "values": [
+        3
+      ],
+      "wire_type": 5
+    }
+  },
+  "derived": {
+    "file": "adr066_shard_metadata.gguf",
+    "metadata_count": 89,
+    "note": "Every retained metadata record is verbatim. No padding, tensor directory, or tensor payload is added.",
+    "records": {
+      "deepseek41.attention.compress_ratios": {
+        "end_exclusive": 2501,
+        "source_end_exclusive": 2501,
+        "source_record_sha256": "6d3821aa4cb0f8d9dc195c7d4717b6fe2e5a58ecb040126599e40a359749223d",
+        "source_start": 2269,
+        "start": 2269,
+        "value_start": 2317,
+        "wire_type": 9
+      },
+      "deepseek41.attention.compress_rope_freq_base": {
+        "end_exclusive": 2561,
+        "source_end_exclusive": 2561,
+        "source_record_sha256": "8c281b93e7042164090219e82bee931380ed3a43be841d6ac0a946a55850064a",
+        "source_start": 2501,
+        "start": 2501,
+        "value_start": 2557,
+        "wire_type": 6
+      },
+      "deepseek41.attention.head_count": {
+        "end_exclusive": 566,
+        "source_end_exclusive": 566,
+        "source_record_sha256": "561d02008dea3250d1ac7b54bab2e15b72faaf01283169adbd5d5f8b666a8bc4",
+        "source_start": 519,
+        "start": 519,
+        "value_start": 562,
+        "wire_type": 4
+      },
+      "deepseek41.attention.head_count_kv": {
+        "end_exclusive": 616,
+        "source_end_exclusive": 616,
+        "source_record_sha256": "9e3402014832fb2becefe4c2d73061b7c2cc0cc1fb103c821a0afa97372e876e",
+        "source_start": 566,
+        "start": 566,
+        "value_start": 612,
+        "wire_type": 4
+      },
+      "deepseek41.attention.indexer.candidate_block_size": {
+        "end_exclusive": 3145,
+        "source_end_exclusive": 3145,
+        "source_record_sha256": "964b652078ed14e24e7605c8b87b1d862cc5e630c017dd4c5a8c64aea49df6aa",
+        "source_start": 3080,
+        "start": 3080,
+        "value_start": 3141,
+        "wire_type": 4
+      },
+      "deepseek41.attention.indexer.candidate_source_layer": {
+        "end_exclusive": 3013,
+        "source_end_exclusive": 3013,
+        "source_record_sha256": "aaee2b6146289aed60a97a7a9d1a4593ba345e068009fbbb0ffd75bea72f4d3a",
+        "source_start": 2946,
+        "start": 2946,
+        "value_start": 3009,
+        "wire_type": 5
+      },
+      "deepseek41.attention.indexer.candidate_top_k_blocks": {
+        "end_exclusive": 3080,
+        "source_end_exclusive": 3080,
+        "source_record_sha256": "7251b50cd4aeca4dc51529313b84779890ae986379473fb621de04774f988eef",
+        "source_start": 3013,
+        "start": 3013,
+        "value_start": 3076,
+        "wire_type": 4
+      },
+      "deepseek41.attention.indexer.head_count": {
+        "end_exclusive": 2056,
+        "source_end_exclusive": 2056,
+        "source_record_sha256": "c5cc215d39668c9c799e762e56747651dde7e070628f93259bd86379475fe365",
+        "source_start": 2001,
+        "start": 2001,
+        "value_start": 2052,
+        "wire_type": 4
+      },
+      "deepseek41.attention.indexer.key_length": {
+        "end_exclusive": 2111,
+        "source_end_exclusive": 2111,
+        "source_record_sha256": "f8c1f9d8f076eb562e6b9c88790a49f46f0a6147a415d1ac3a13cdf8e866c184",
+        "source_start": 2056,
+        "start": 2056,
+        "value_start": 2107,
+        "wire_type": 4
+      },
+      "deepseek41.attention.indexer.source_layers": {
+        "end_exclusive": 2946,
+        "source_end_exclusive": 2946,
+        "source_record_sha256": "b1a38d225f5d090a16653406c23713a1773e3bd6c8aeff966fc9babacfe8d8b1",
+        "source_start": 2848,
+        "start": 2848,
+        "value_start": 2902,
+        "wire_type": 9
+      },
+      "deepseek41.attention.indexer.top_k": {
+        "end_exclusive": 2161,
+        "source_end_exclusive": 2161,
+        "source_record_sha256": "e710e5c4b857ff894832f2b02c3aa9924443048743840c796c0b1344cbab5549",
+        "source_start": 2111,
+        "start": 2111,
+        "value_start": 2157,
+        "wire_type": 4
+      },
+      "deepseek41.attention.key_length": {
+        "end_exclusive": 1160,
+        "source_end_exclusive": 1160,
+        "source_record_sha256": "2071b3ebac49512549cc0a2bb9e7eee447fe932f14285d9fe3ff0d69e06050dd",
+        "source_start": 1113,
+        "start": 1113,
+        "value_start": 1156,
+        "wire_type": 4
+      },
+      "deepseek41.attention.kv_source_layers": {
+        "end_exclusive": 2848,
+        "source_end_exclusive": 2848,
+        "source_record_sha256": "9ae52ddb0208c4fd677f5e2e4d77adcd0a56c2735b7ca299550a7b29168aa337",
+        "source_start": 2771,
+        "start": 2771,
+        "value_start": 2820,
+        "wire_type": 9
+      },
+      "deepseek41.attention.layer_norm_rms_epsilon": {
+        "end_exclusive": 985,
+        "source_end_exclusive": 985,
+        "source_record_sha256": "acccda370258552040c4bad33bddc483e73cbeb8747654354538c94fd2b1fee0",
+        "source_start": 926,
+        "start": 926,
+        "value_start": 981,
+        "wire_type": 6
+      },
+      "deepseek41.attention.output_group_count": {
+        "end_exclusive": 2216,
+        "source_end_exclusive": 2216,
+        "source_record_sha256": "386dafed8e8e9482e7e71706993440d9025b26add74639b94039229de7abf01f",
+        "source_start": 2161,
+        "start": 2161,
+        "value_start": 2212,
+        "wire_type": 4
+      },
+      "deepseek41.attention.output_lora_rank": {
+        "end_exclusive": 2269,
+        "source_end_exclusive": 2269,
+        "source_record_sha256": "ab4709e1cecdda65ee8f89540a78a6d29a4af2ebbc85037ecc44be71c932d0ff",
+        "source_start": 2216,
+        "start": 2216,
+        "value_start": 2265,
+        "wire_type": 4
+      },
+      "deepseek41.attention.q_lora_rank": {
+        "end_exclusive": 1337,
+        "source_end_exclusive": 1337,
+        "source_record_sha256": "5f9247d4e3f1c31b88dca210ac7f4104c545217a1280d861c3b5aea8e3078aa4",
+        "source_start": 1289,
+        "start": 1289,
+        "value_start": 1333,
+        "wire_type": 4
+      },
+      "deepseek41.attention.sliding_window": {
+        "end_exclusive": 1388,
+        "source_end_exclusive": 1388,
+        "source_record_sha256": "a8074c25f60872eb1a981bff7d01d76f96849e96d1d9a1a9ac22cd9ab107414d",
+        "source_start": 1337,
+        "start": 1337,
+        "value_start": 1384,
+        "wire_type": 4
+      },
+      "deepseek41.attention.value_length": {
+        "end_exclusive": 1209,
+        "source_end_exclusive": 1209,
+        "source_record_sha256": "01bb6f58f9599fb861b6659f7c0ac4479a98d1f6367bcc5eadf961ad268e6913",
+        "source_start": 1160,
+        "start": 1160,
+        "value_start": 1205,
+        "wire_type": 4
+      },
+      "deepseek41.block_count": {
+        "end_exclusive": 435,
+        "source_end_exclusive": 435,
+        "source_record_sha256": "09b25ed4af49dffece051a82afc6d57be5684a6c222a0e310f6d47236edd1093",
+        "source_start": 397,
+        "start": 397,
+        "value_start": 431,
+        "wire_type": 4
+      },
+      "deepseek41.context_length": {
+        "end_exclusive": 476,
+        "source_end_exclusive": 476,
+        "source_record_sha256": "f5418d1153376d8bac34781797130d0ff63c876b57aa4b646d9941963da03af1",
+        "source_start": 435,
+        "start": 435,
+        "value_start": 472,
+        "wire_type": 4
+      },
+      "deepseek41.dspark.block_size": {
+        "end_exclusive": 521741,
+        "source_end_exclusive": 521741,
+        "source_record_sha256": "4045b10a6c2f5dd6f0ff35f2bcaf06d2fa19fb65b559caf96281b9bcf6247fec",
+        "source_start": 521697,
+        "start": 521697,
+        "value_start": 521737,
+        "wire_type": 4
+      },
+      "deepseek41.dspark.expert_count": {
+        "end_exclusive": 521947,
+        "source_end_exclusive": 521947,
+        "source_record_sha256": "370ba0b1d0ef0ad4f5556d134b3eda1b60806903d27ea1cc881055b1ed080762",
+        "source_start": 521901,
+        "start": 521901,
+        "value_start": 521943,
+        "wire_type": 4
+      },
+      "deepseek41.dspark.expert_used_count": {
+        "end_exclusive": 521998,
+        "source_end_exclusive": 521998,
+        "source_record_sha256": "6582f68ad712e095357c31b31937e3e54e3c0cfc6bbc9dc3b6b6c7ce397258f4",
+        "source_start": 521947,
+        "start": 521947,
+        "value_start": 521994,
+        "wire_type": 4
+      },
+      "deepseek41.dspark.markov_rank": {
+        "end_exclusive": 521901,
+        "source_end_exclusive": 521901,
+        "source_record_sha256": "70a97cebdde991dcf910a722a22729744ef35a73d276a4f5e894bece173e80f0",
+        "source_start": 521856,
+        "start": 521856,
+        "value_start": 521897,
+        "wire_type": 4
+      },
+      "deepseek41.dspark.noise_token_id": {
+        "end_exclusive": 521789,
+        "source_end_exclusive": 521789,
+        "source_record_sha256": "e7d0505a60e71ce7ece00374a00714e2bd0f1cac60ee061c27cce0a0cc23bd7a",
+        "source_start": 521741,
+        "start": 521741,
+        "value_start": 521785,
+        "wire_type": 4
+      },
+      "deepseek41.dspark.target_layers": {
+        "end_exclusive": 521856,
+        "source_end_exclusive": 521856,
+        "source_record_sha256": "94b2bf1c3e14edc80e391b8b1b3f8b79980091fc54616c7b1382eb10021cd02d",
+        "source_start": 521789,
+        "start": 521789,
+        "value_start": 521832,
+        "wire_type": 9
+      },
+      "deepseek41.embedding_length": {
+        "end_exclusive": 519,
+        "source_end_exclusive": 519,
+        "source_record_sha256": "8ef2410ed3e3f8088729e09af701437be5733a73ee82b6a569a168926935dc56",
+        "source_start": 476,
+        "start": 476,
+        "value_start": 515,
+        "wire_type": 4
+      },
+      "deepseek41.embedding_length_out": {
+        "end_exclusive": 2771,
+        "source_end_exclusive": 2771,
+        "source_record_sha256": "c57c7ef5fe8bc567ab8e77f864c18e0f9aee909e6e087779b1e07148c4b8cd4a",
+        "source_start": 2724,
+        "start": 2724,
+        "value_start": 2767,
+        "wire_type": 4
+      },
+      "deepseek41.embedding_length_per_layer_input": {
+        "end_exclusive": 3344,
+        "source_end_exclusive": 3344,
+        "source_record_sha256": "1482826d4338e1b8a798da7645de132f77f1cb5f478a4c21d6bde1426bc04028",
+        "source_start": 3285,
+        "start": 3285,
+        "value_start": 3340,
+        "wire_type": 4
+      },
+      "deepseek41.engram.compressed_vocab_size": {
+        "end_exclusive": 4526,
+        "source_end_exclusive": 4526,
+        "source_record_sha256": "c398b40ebd4161c4827c5378b497cc592282724c4d98f08a289f223a4cc397cf",
+        "source_start": 4471,
+        "start": 4471,
+        "value_start": 4522,
+        "wire_type": 4
+      },
+      "deepseek41.engram.pad_token_id": {
+        "end_exclusive": 4471,
+        "source_end_exclusive": 4471,
+        "source_record_sha256": "95e30059121d015f48a482338fdff3169136f24d7e5bdf7f196dd3a7757a6d1d",
+        "source_start": 4425,
+        "start": 4425,
+        "value_start": 4467,
+        "wire_type": 4
+      },
+      "deepseek41.engram.token_map": {
+        "end_exclusive": 521697,
+        "source_end_exclusive": 521697,
+        "source_record_sha256": "4659c06872c7dd479a40725325c27f3fd5c9a3c583bb495081ccf0d849e00aad",
+        "source_start": 4526,
+        "start": 4526,
+        "value_start": 4565,
+        "wire_type": 9
+      },
+      "deepseek41.engram.vocab_size": {
+        "end_exclusive": 4425,
+        "source_end_exclusive": 4425,
+        "source_record_sha256": "acb0da29cf4eee9cf6e902f9ade19278c0eb0d8c90af7e9371a9417b7ec5bd71",
+        "source_start": 4381,
+        "start": 4381,
+        "value_start": 4421,
+        "wire_type": 4
+      },
+      "deepseek41.expert_count": {
+        "end_exclusive": 1024,
+        "source_end_exclusive": 1024,
+        "source_record_sha256": "c25c490df760db54f81349134ea0ac050306456c3f0822411069cb1e5281c4ae",
+        "source_start": 985,
+        "start": 985,
+        "value_start": 1020,
+        "wire_type": 4
+      },
+      "deepseek41.expert_feed_forward_length": {
+        "end_exclusive": 1441,
+        "source_end_exclusive": 1441,
+        "source_record_sha256": "5e48af6654f99cfcc94b45153ec036cedd6dd295421f62f87a8c5c77ac980a4a",
+        "source_start": 1388,
+        "start": 1388,
+        "value_start": 1437,
+        "wire_type": 4
+      },
+      "deepseek41.expert_gating_func": {
+        "end_exclusive": 1113,
+        "source_end_exclusive": 1113,
+        "source_record_sha256": "0706a890da3c00bf0fe148598741668d11db638fb0d943b2545ffbf843610450",
+        "source_start": 1068,
+        "start": 1068,
+        "value_start": 1109,
+        "wire_type": 4
+      },
+      "deepseek41.expert_shared_count": {
+        "end_exclusive": 1487,
+        "source_end_exclusive": 1487,
+        "source_record_sha256": "5fc8f93b8971d5657a948ec18ee088c1b1996ee1359c484dd1c53552f6588584",
+        "source_start": 1441,
+        "start": 1441,
+        "value_start": 1483,
+        "wire_type": 4
+      },
+      "deepseek41.expert_used_count": {
+        "end_exclusive": 1068,
+        "source_end_exclusive": 1068,
+        "source_record_sha256": "d5a1be0e5bd594a1a481fa26909ef94bc23f052304bc0d60d27572c70633c592",
+        "source_start": 1024,
+        "start": 1024,
+        "value_start": 1064,
+        "wire_type": 4
+      },
+      "deepseek41.expert_weights_norm": {
+        "end_exclusive": 1577,
+        "source_end_exclusive": 1577,
+        "source_record_sha256": "2e753f2acf0a56cb9e3cff833f925c6a685e682afcc6e22829e46c161b5f688e",
+        "source_start": 1534,
+        "start": 1534,
+        "value_start": 1576,
+        "wire_type": 7
+      },
+      "deepseek41.expert_weights_scale": {
+        "end_exclusive": 1534,
+        "source_end_exclusive": 1534,
+        "source_record_sha256": "e6c6bc139c75b532aaa99d41ab4008b8d861a741c10986fd146b96010071ae61",
+        "source_start": 1487,
+        "start": 1487,
+        "value_start": 1530,
+        "wire_type": 6
+      },
+      "deepseek41.hash_layer_count": {
+        "end_exclusive": 4381,
+        "source_end_exclusive": 4381,
+        "source_record_sha256": "34d53b66c8f2d487a80d4f6748260cc9df44736a1f114c787a5c0b81388942e7",
+        "source_start": 4338,
+        "start": 4338,
+        "value_start": 4377,
+        "wire_type": 4
+      },
+      "deepseek41.hyper_connection.count": {
+        "end_exclusive": 2610,
+        "source_end_exclusive": 2610,
+        "source_record_sha256": "5063c13488fe5dc5ecc39721dbb3e4f092e0588729939496b3adf1f972b63480",
+        "source_start": 2561,
+        "start": 2561,
+        "value_start": 2606,
+        "wire_type": 4
+      },
+      "deepseek41.hyper_connection.epsilon": {
+        "end_exclusive": 2724,
+        "source_end_exclusive": 2724,
+        "source_record_sha256": "74289dae140230c3d1f3fc248761a62e6b0c206e94f606af79672e33183b8d1a",
+        "source_start": 2673,
+        "start": 2673,
+        "value_start": 2720,
+        "wire_type": 6
+      },
+      "deepseek41.hyper_connection.sinkhorn_iterations": {
+        "end_exclusive": 2673,
+        "source_end_exclusive": 2673,
+        "source_record_sha256": "fd1ba3974acdf09a165fea0e49b6c81520e1fc4df93a6900be657f12e407186f",
+        "source_start": 2610,
+        "start": 2610,
+        "value_start": 2669,
+        "wire_type": 4
+      },
+      "deepseek41.ple.head_offsets": {
+        "end_exclusive": 3899,
+        "source_end_exclusive": 3899,
+        "source_record_sha256": "d5e7ca645d5683f91d26e023fc5b6c03a2b70ff00a901f86ce2f0fce1dc4988a",
+        "source_start": 3464,
+        "start": 3464,
+        "value_start": 3503,
+        "wire_type": 9
+      },
+      "deepseek41.ple.head_vocab_sizes": {
+        "end_exclusive": 4338,
+        "source_end_exclusive": 4338,
+        "source_record_sha256": "0f55d4a5253678a5763020224e0579efc773354eb436337e92f5cd1f62cfa1fa",
+        "source_start": 3899,
+        "start": 3899,
+        "value_start": 3942,
+        "wire_type": 9
+      },
+      "deepseek41.ple.heads_per_ngram": {
+        "end_exclusive": 3285,
+        "source_end_exclusive": 3285,
+        "source_record_sha256": "c8f2acc9a892daf5f1c03cfce8ee39a8b8043acefa7e733e0c1a965e4ace44b6",
+        "source_start": 3239,
+        "start": 3239,
+        "value_start": 3281,
+        "wire_type": 4
+      },
+      "deepseek41.ple.layer_multipliers": {
+        "end_exclusive": 3464,
+        "source_end_exclusive": 3464,
+        "source_record_sha256": "4f26bffaad2a17e7889c962bd688fb8d7f43d5e5615498e976222405de51fd8f",
+        "source_start": 3344,
+        "start": 3344,
+        "value_start": 3388,
+        "wire_type": 9
+      },
+      "deepseek41.ple.layers": {
+        "end_exclusive": 3198,
+        "source_end_exclusive": 3198,
+        "source_record_sha256": "fe90206f1ede9907985820bd05a0c17f2f05ee7aa8f73d422721de43494fd6e1",
+        "source_start": 3145,
+        "start": 3145,
+        "value_start": 3178,
+        "wire_type": 9
+      },
+      "deepseek41.ple.ngram_size": {
+        "end_exclusive": 3239,
+        "source_end_exclusive": 3239,
+        "source_record_sha256": "c7f2b195c943ccd2df60ec8bb8c644e947feddda7ab10037340606637b9ca12c",
+        "source_start": 3198,
+        "start": 3198,
+        "value_start": 3235,
+        "wire_type": 4
+      },
+      "deepseek41.rope.dimension_count": {
+        "end_exclusive": 1289,
+        "source_end_exclusive": 1289,
+        "source_record_sha256": "22d3b03df3f420fe13d64e8912c1065fdcc2ef6152a708f1292ca2b0d08d8e03",
+        "source_start": 1242,
+        "start": 1242,
+        "value_start": 1285,
+        "wire_type": 4
+      },
+      "deepseek41.rope.freq_base": {
+        "end_exclusive": 926,
+        "source_end_exclusive": 926,
+        "source_record_sha256": "108aaa2432382fd0dc1b07e9c8d44eb56e9f8ee8eaf57b10f0c1809dde7b645e",
+        "source_start": 885,
+        "start": 885,
+        "value_start": 922,
+        "wire_type": 6
+      },
+      "deepseek41.rope.scaling.factor": {
+        "end_exclusive": 714,
+        "source_end_exclusive": 714,
+        "source_record_sha256": "f06c38f8ecc75e4fb30dc1698f1cd1a38af7cf1aedd6deaca8ecadd30e6f59b7",
+        "source_start": 668,
+        "start": 668,
+        "value_start": 710,
+        "wire_type": 6
+      },
+      "deepseek41.rope.scaling.original_context_length": {
+        "end_exclusive": 777,
+        "source_end_exclusive": 777,
+        "source_record_sha256": "a7f03d9005a2e4d9783df39c939d08e10114fd55546fedc7a9162ef652354ad5",
+        "source_start": 714,
+        "start": 714,
+        "value_start": 773,
+        "wire_type": 4
+      },
+      "deepseek41.rope.scaling.type": {
+        "end_exclusive": 668,
+        "source_end_exclusive": 668,
+        "source_record_sha256": "e999a04bba046c05b98b7179bb5581397ec4d64c9eba398da4896ae4c745a4fc",
+        "source_start": 616,
+        "start": 616,
+        "value_start": 656,
+        "wire_type": 8
+      },
+      "deepseek41.rope.scaling.yarn_beta_fast": {
+        "end_exclusive": 831,
+        "source_end_exclusive": 831,
+        "source_record_sha256": "d1fd2e57816d1de9a3cd570a1145ae66d3d280e5cd0519985f01b2780dc30eb8",
+        "source_start": 777,
+        "start": 777,
+        "value_start": 827,
+        "wire_type": 6
+      },
+      "deepseek41.rope.scaling.yarn_beta_slow": {
+        "end_exclusive": 885,
+        "source_end_exclusive": 885,
+        "source_record_sha256": "7f1e4fc026b5df986f1672a9ed6691703a19a6f2049c7e3dd18d3b088a8152a7",
+        "source_start": 831,
+        "start": 831,
+        "value_start": 881,
+        "wire_type": 6
+      },
+      "deepseek41.swiglu_clamp_exp": {
+        "end_exclusive": 1788,
+        "source_end_exclusive": 1788,
+        "source_record_sha256": "0f59600a1c0978c04480b810f9f0e672190ce0689fdb49cbcc664d30903e22e2",
+        "source_start": 1577,
+        "start": 1577,
+        "value_start": 1616,
+        "wire_type": 9
+      },
+      "deepseek41.swiglu_clamp_shexp": {
+        "end_exclusive": 2001,
+        "source_end_exclusive": 2001,
+        "source_record_sha256": "8b6415ce1536fb3d2dd0b0b69f8370a83ea7f19568359d3a670746d50b0f6587",
+        "source_start": 1788,
+        "start": 1788,
+        "value_start": 1829,
+        "wire_type": 9
+      },
+      "general.architecture": {
+        "end_exclusive": 74,
+        "source_end_exclusive": 74,
+        "source_record_sha256": "4f78b9ca100486f32c6ee6be96cc63f9f0c765c9027663bb8fd8c2cf57950348",
+        "source_start": 24,
+        "start": 24,
+        "value_start": 56,
+        "wire_type": 8
+      },
+      "general.base_model.0.name": {
+        "end_exclusive": 522645,
+        "source_end_exclusive": 5762620,
+        "source_record_sha256": "a4a51647594d5a5a9b2c17438f497f655ff67c81c0fee1d2bb12239c26c7f60c",
+        "source_start": 5762551,
+        "start": 522576,
+        "value_start": 522613,
+        "wire_type": 8
+      },
+      "general.base_model.0.organization": {
+        "end_exclusive": 522709,
+        "source_end_exclusive": 5762684,
+        "source_record_sha256": "a600d62963c7cc02d871bce650c96c40f8b9660ddd2ad1505a0649f8955e656d",
+        "source_start": 5762620,
+        "start": 522645,
+        "value_start": 522690,
+        "wire_type": 8
+      },
+      "general.base_model.0.repo_url": {
+        "end_exclusive": 522817,
+        "source_end_exclusive": 5762792,
+        "source_record_sha256": "785715e5e237d43f52eb0f75877d0edf2952576dbfa44945f4e473fe5c5c3e8e",
+        "source_start": 5762684,
+        "start": 522709,
+        "value_start": 522750,
+        "wire_type": 8
+      },
+      "general.base_model.count": {
+        "end_exclusive": 522576,
+        "source_end_exclusive": 5762551,
+        "source_record_sha256": "e7f059e6aa97467f46968fa2d5c9ad80a45aacc54dd44208336f6e121febd80f",
+        "source_start": 5762511,
+        "start": 522536,
+        "value_start": 522572,
+        "wire_type": 4
+      },
+      "general.basename": {
+        "end_exclusive": 261,
+        "source_end_exclusive": 261,
+        "source_record_sha256": "e971c38bc662073f07f257533c6ea6c96880f508c92b0582d74825d4ac414fcf",
+        "source_start": 206,
+        "start": 206,
+        "value_start": 234,
+        "wire_type": 8
+      },
+      "general.file_type": {
+        "end_exclusive": 1242,
+        "source_end_exclusive": 1242,
+        "source_record_sha256": "ea23fde6b807d608c74b2818ceb1e4cb6d9eac1f9624a70573f8d23a614e45ea",
+        "source_start": 1209,
+        "start": 1209,
+        "value_start": 1238,
+        "wire_type": 4
+      },
+      "general.license": {
+        "end_exclusive": 346,
+        "source_end_exclusive": 346,
+        "source_record_sha256": "67088a58edc14c09a5d7cf09e0800700dafe1728aa54509fc36685d05d12dd68",
+        "source_start": 308,
+        "start": 308,
+        "value_start": 335,
+        "wire_type": 8
+      },
+      "general.name": {
+        "end_exclusive": 167,
+        "source_end_exclusive": 167,
+        "source_record_sha256": "376b610daf0a405dc36eed668c7143024effc8ef81af2b2b2ed8c8d3d02b3fdf",
+        "source_start": 111,
+        "start": 111,
+        "value_start": 135,
+        "wire_type": 8
+      },
+      "general.quantization_version": {
+        "end_exclusive": 522042,
+        "source_end_exclusive": 522042,
+        "source_record_sha256": "6b89b11acedc83ac8c821f018f373ae6c0f34dce8a2cb9b234ed3dccecfdc96d",
+        "source_start": 521998,
+        "start": 521998,
+        "value_start": 522038,
+        "wire_type": 4
+      },
+      "general.quantized_by": {
+        "end_exclusive": 522395,
+        "source_end_exclusive": 5762370,
+        "source_record_sha256": "b3c875ee1aef87f1cc0fe46fab85735a3fb6c23b7c2e100e8f3cc6b039978b82",
+        "source_start": 5762323,
+        "start": 522348,
+        "value_start": 522380,
+        "wire_type": 8
+      },
+      "general.repo_url": {
+        "end_exclusive": 522461,
+        "source_end_exclusive": 5762436,
+        "source_record_sha256": "0884f9df814e2ff6a49bd29a0ed94321a1bc9db286fbcd4903e71aa5cc251c3f",
+        "source_start": 5762370,
+        "start": 522395,
+        "value_start": 522423,
+        "wire_type": 8
+      },
+      "general.sampling.temp": {
+        "end_exclusive": 522498,
+        "source_end_exclusive": 5762473,
+        "source_record_sha256": "7a54b5905278972cfd40da60ef74513cf87c425dac19f2e44ae44f1ff00d574c",
+        "source_start": 5762436,
+        "start": 522461,
+        "value_start": 522494,
+        "wire_type": 6
+      },
+      "general.sampling.top_p": {
+        "end_exclusive": 522536,
+        "source_end_exclusive": 5762511,
+        "source_record_sha256": "f463e79f99a3119c05630a8ce1abe8b487455f4ec0959d761321abd841a0dece",
+        "source_start": 5762473,
+        "start": 522498,
+        "value_start": 522532,
+        "wire_type": 6
+      },
+      "general.size_label": {
+        "end_exclusive": 308,
+        "source_end_exclusive": 308,
+        "source_record_sha256": "9c1cd71421f1b3214ccbf64f0d6c8302e03e2828065f1fe93aa4481cbfcd2f1d",
+        "source_start": 261,
+        "start": 261,
+        "value_start": 291,
+        "wire_type": 8
+      },
+      "general.tags": {
+        "end_exclusive": 397,
+        "source_end_exclusive": 397,
+        "source_record_sha256": "6ec40b885bd51969864c7f43cff07c85051d4859a6c162997b114d9b18234ecc",
+        "source_start": 346,
+        "start": 346,
+        "value_start": 370,
+        "wire_type": 9
+      },
+      "general.type": {
+        "end_exclusive": 111,
+        "source_end_exclusive": 111,
+        "source_record_sha256": "09c0d4f71862452e1562fa2f27f3dd7c444eaa2297da77a87fe1449bd653cc90",
+        "source_start": 74,
+        "start": 74,
+        "value_start": 98,
+        "wire_type": 8
+      },
+      "general.version": {
+        "end_exclusive": 206,
+        "source_end_exclusive": 206,
+        "source_record_sha256": "bb56677ad5127f1ed8ad416663f4ebffb4078b20d74750b06665699f545cbe80",
+        "source_start": 167,
+        "start": 167,
+        "value_start": 194,
+        "wire_type": 8
+      },
+      "split.count": {
+        "end_exclusive": 522864,
+        "source_end_exclusive": 5762839,
+        "source_record_sha256": "94eb71e5f5aaf8fc1ae7cc822b31d91fc0bb923a2b5bc98c5bfa666997e86c55",
+        "source_start": 5762814,
+        "start": 522839,
+        "value_start": 522862,
+        "wire_type": 2
+      },
+      "split.no": {
+        "end_exclusive": 522839,
+        "source_end_exclusive": 5762814,
+        "source_record_sha256": "c2e53d0f47e743fe998704e63e31748a64f90f7c49000d5a121c8385a291084e",
+        "source_start": 5762792,
+        "start": 522817,
+        "value_start": 522837,
+        "wire_type": 2
+      },
+      "split.tensors.count": {
+        "end_exclusive": 522899,
+        "source_end_exclusive": 5762874,
+        "source_record_sha256": "e7c2e0ed56f54624868059c278be7165ef7fa6c33a21153a617334ff025b6a47",
+        "source_start": 5762839,
+        "start": 522864,
+        "value_start": 522895,
+        "wire_type": 5
+      },
+      "tokenizer.chat_template": {
+        "end_exclusive": 540614,
+        "source_end_exclusive": 5780589,
+        "source_record_sha256": "3b27d56657188b6fa73d845b81361f078006e32ef6a57f2447b2216388e88361",
+        "source_start": 5762874,
+        "start": 522899,
+        "value_start": 522934,
+        "wire_type": 8
+      },
+      "tokenizer.ggml.add_bos_token": {
+        "end_exclusive": 522307,
+        "source_end_exclusive": 5762282,
+        "source_record_sha256": "91e718cd6074cd2c196a3c70c3d0720bc0fb6d0ac32365e59570d7556c91a820",
+        "source_start": 5762241,
+        "start": 522266,
+        "value_start": 522306,
+        "wire_type": 7
+      },
+      "tokenizer.ggml.add_eos_token": {
+        "end_exclusive": 522348,
+        "source_end_exclusive": 5762323,
+        "source_record_sha256": "d4fc1a3c92b8b9d9456069121dab73c518d58f93632d91983ad51955f185e5f3",
+        "source_start": 5762282,
+        "start": 522307,
+        "value_start": 522347,
+        "wire_type": 7
+      },
+      "tokenizer.ggml.bos_token_id": {
+        "end_exclusive": 522176,
+        "source_end_exclusive": 5762151,
+        "source_record_sha256": "bfea6dc8537751ba0bc55ec7eca4fc3814d7f63c38b3bf256d49931af1d93c08",
+        "source_start": 5762108,
+        "start": 522133,
+        "value_start": 522172,
+        "wire_type": 4
+      },
+      "tokenizer.ggml.eos_token_id": {
+        "end_exclusive": 522219,
+        "source_end_exclusive": 5762194,
+        "source_record_sha256": "d29f6158db6b814a6b61323f71d2de5c83b9b57ba6c092166850118dc4e104a0",
+        "source_start": 5762151,
+        "start": 522176,
+        "value_start": 522215,
+        "wire_type": 4
+      },
+      "tokenizer.ggml.model": {
+        "end_exclusive": 522086,
+        "source_end_exclusive": 522086,
+        "source_record_sha256": "0f384efcbf1157be6c063ea506f81e0afa58f71c1ebde0c4f13952b45f2a37a3",
+        "source_start": 522042,
+        "start": 522042,
+        "value_start": 522074,
+        "wire_type": 8
+      },
+      "tokenizer.ggml.padding_token_id": {
+        "end_exclusive": 522266,
+        "source_end_exclusive": 5762241,
+        "source_record_sha256": "5431b69ffcdf73747e209649b6eb299421b3610dc63d4949b0cc30fa84a05598",
+        "source_start": 5762194,
+        "start": 522219,
+        "value_start": 522262,
+        "wire_type": 4
+      },
+      "tokenizer.ggml.pre": {
+        "end_exclusive": 522133,
+        "source_end_exclusive": 522133,
+        "source_record_sha256": "10a47b40e5d038146959df782d7078de55b56601652eba96bafb301b59672b1e",
+        "source_start": 522086,
+        "start": 522086,
+        "value_start": 522116,
+        "wire_type": 8
+      }
+    },
+    "restamps": [
+      {
+        "field": "metadata_count",
+        "new": 89,
+        "old": 92,
+        "range_half_open": [
+          16,
+          24
+        ]
+      }
+    ],
+    "sha256": "c7f117af8489bd0e2c98b98c8f26da9c5a43eb3126cc5f5a321c188bcc54e83a",
+    "size": 540614,
+    "split_fields": {
+      "split.count": 9,
+      "split.no": 0,
+      "split.tensors.count": 1043
+    },
+    "tensor_count": 0
+  },
+  "omitted_records": {
+    "tokenizer.ggml.merges": {
+      "source_end_exclusive": 5762108,
+      "source_record_sha256": "51243a08e4c0e0817a9eeac5cd1d324a5b244549f3d5b65f65a677d353c1e178",
+      "source_start": 3363042,
+      "wire_type": 9
+    },
+    "tokenizer.ggml.token_type": {
+      "source_end_exclusive": 3363042,
+      "source_record_sha256": "29694e63df35a8d6861d2584df03e85188b801b03b8c03d586c094cd284486b7",
+      "source_start": 2845873,
+      "wire_type": 9
+    },
+    "tokenizer.ggml.tokens": {
+      "source_end_exclusive": 2845873,
+      "source_record_sha256": "46ffd4e1849e37b88aa90e4df2377c9b62047ad8c41aa0c4837516eb5c94dae7",
+      "source_start": 522133,
+      "wire_type": 9
+    }
+  },
+  "purpose": "Complete derived 89-record metadata-only GGUF; NOT the unmodified 92-record source. Synthetic bodies are built by adr066_shards.rs.",
+  "retrieval": {
+    "method": "bounded GET Range, Accept-Encoding identity; reject non-206/mismatched Content-Range before body",
+    "ranges": [
+      {
+        "content_range": "bytes 0-23/5780589",
+        "range": "bytes=0-23",
+        "sha256": "3ec6a8f58f690eebb3c2bd63d98493f4e6c0580f62e98747c03dc7109721b7c8",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 24-65535/5780589",
+        "range": "bytes=24-65535",
+        "sha256": "8aa8dc53f1f31b9a8a715c5bfe087bfc9d52b692e52451428f744acf9e48643b",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 4577-521696/5780589",
+        "range": "bytes=4577-521696",
+        "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 521697-1048575/5780589",
+        "range": "bytes=521697-1048575",
+        "sha256": "c74a568bf50cfa6c1d6bb4a3daa13df2b1e52b57676f6b826d68f26f7e2b9e6f",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 1048576-2097151/5780589",
+        "range": "bytes=1048576-2097151",
+        "sha256": "410b7929513df05ea1f0863be99fc678394182703b45695075552125e350756f",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 2097152-3145727/5780589",
+        "range": "bytes=2097152-3145727",
+        "sha256": "d819f003687180b5ed0299b8735c45cfa489b65ac16e5f838d9bf2f7abf14f01",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 3145728-4194303/5780589",
+        "range": "bytes=3145728-4194303",
+        "sha256": "11965bf11791a55b2a241d14d9009b477594bac081431c938707828062a9e91f",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 4194304-5242879/5780589",
+        "range": "bytes=4194304-5242879",
+        "sha256": "47ae9f56964b5441e53f98c0128a7956b8e402e76f41c039dd7a9d5774a4ec7d",
+        "status": 206
+      },
+      {
+        "content_range": "bytes 5242880-5780588/5780589",
+        "range": "bytes=5242880-5780588",
+        "sha256": "a7f7fca44062ab62e9087bdd88a231d09cbb12c6d2cf72b45724aa5ea63028c1",
+        "status": 206
+      }
+    ],
+    "tensor_payload_bytes": 0
+  },
+  "schema": "mlx.adr066-l1-real-shard-metadata.v1",
+  "source": {
+    "identity_scope": "All bytes of the metadata-only member match its locked LFS SHA-256. No tensor payload was downloaded.",
+    "metadata_count": 92,
+    "prefix_range_inclusive": [
+      0,
+      521696
+    ],
+    "prefix_sha256": "f0be22d11dbde5b6f92624dc1c1ef61e60236697df82715f5911ac494b190ee1",
+    "revision": "8a6ec9cf118e785a362ea94ee123c61c70553be6",
+    "sha256": "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f",
+    "size": 5780589,
+    "tensor_count": 0,
+    "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/8a6ec9cf118e785a362ea94ee123c61c70553be6/UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf"
+  }
+}

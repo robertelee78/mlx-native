@@ -20,15 +20,17 @@ mod header;
 mod map_plan;
 mod microscaling;
 mod rows;
+mod shards;
+pub use shards::{GgufShardError, GgufShardInfo, GgufTensorSource};
 pub use rows::{GgufRowDecoder, GgufRowWorkspace, ENGRAM_ROW_WIDTH};
 pub use microscaling::{GgufTensorStorageInfo, GgufType43Rejection, ENGRAM_ENCODING_KEY};
 pub use header::{GgufHeaderLimits,GgufHeaderUsage};
-pub use map_plan::{GgufMappedTensorPlan,GgufMappedSegmentPlan,GgufTensorViewPlan};
+pub use map_plan::{GgufMappedTensorPlan,GgufMappedSegmentPlan,GgufTensorViewPlan,GgufExcludedTensorPlan};
 
-use std::collections::HashMap;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use half::{bf16, f16};
 use memmap2::{Mmap, MmapOptions};
@@ -167,6 +169,8 @@ pub struct TensorInfo {
     pub offset: u64,
     /// Total byte length of this tensor's data.
     pub byte_len: usize,
+    /// Zero-based physical shard whose data section owns this tensor.
+    pub shard_index: usize,
 }
 
 /// A parsed GGUF file, ready for lazy tensor loading.
@@ -177,13 +181,9 @@ pub struct TensorInfo {
 pub struct GgufFile {
     metadata: HashMap<String, MetadataValue>,
     tensors: HashMap<String, TensorInfo>,
-    /// Absolute byte offset in the file where tensor data begins.
-    tensor_data_offset: u64,
-    /// File length observed by the retained-FD header parser.
-    file_len: u64,
-    alignment: u64,
-    reader: Mutex<BufReader<std::fs::File>>,
+    sources: Vec<shards::Source>,
     bounded_header_usage:Option<GgufHeaderUsage>,
+    excluded_tensors: HashSet<String>,
 }
 
 /// File-backed Metal segments and typed tensor views for one GGUF/device pair.
@@ -198,6 +198,7 @@ pub struct GgufMappedTensorSet<'a> {
 }
 
 struct MappedTensorSegment {
+    shard_index: usize,
     file_start: usize,
     file_end: usize,
     buffer: MlxBuffer,
@@ -213,6 +214,8 @@ struct MappedTensorSegment {
 pub struct GgufMappedTensorStoragePlan {
     segment_physical_byte_lens: Vec<usize>,
     physical_byte_len: usize,
+    excluded_byte_len: usize,
+    excluded_tensor_count: usize,
 }
 
 impl GgufMappedTensorStoragePlan {
@@ -232,6 +235,8 @@ impl GgufMappedTensorStoragePlan {
         Ok(Self {
             segment_physical_byte_lens,
             physical_byte_len,
+            excluded_byte_len: 0,
+            excluded_tensor_count: 0,
         })
     }
 
@@ -239,6 +244,12 @@ impl GgufMappedTensorStoragePlan {
     pub fn physical_byte_len(&self) -> usize {
         self.physical_byte_len
     }
+
+    /// Logical packed bytes excluded from Metal, not a physical-RAM credit.
+    /// Shared-page prefix/tail bytes remain counted in physical_byte_len.
+    pub fn excluded_byte_len(&self) -> usize { self.excluded_byte_len }
+
+    pub fn excluded_tensor_count(&self) -> usize { self.excluded_tensor_count }
 
     /// Number of shared Metal resources in the plan.
     pub fn segment_count(&self) -> usize {
@@ -253,6 +264,7 @@ impl GgufMappedTensorStoragePlan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MappedTensorRange {
+    shard_index: usize,
     file_start: usize,
     file_end: usize,
     physical_byte_len: usize,
@@ -262,27 +274,21 @@ impl GgufMappedTensorSet<'_> {
     /// Return a typed view of a raw GGUF tensor without allocating or copying
     /// its payload.
     pub fn load_tensor(&self, name: &str) -> Result<MlxBuffer> {
+        self.gguf.require_included(name)?;
         let info = self.gguf.tensors.get(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
-        let file_start = self
-            .gguf
-            .tensor_data_offset
-            .checked_add(info.offset)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or_else(|| {
-                MlxError::InvalidArgument(format!(
-                    "tensor '{}' file offset does not fit this host",
-                    info.name
-                ))
-            })?;
+        let file_start = self.gguf.sources[info.shard_index].info.tensor_data_offset
+            .checked_add(info.offset).and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| MlxError::InvalidArgument(format!("tensor '{}' file offset does not fit this host", info.name)))?;
         let file_end = file_start.checked_add(info.byte_len).ok_or_else(|| {
             MlxError::InvalidArgument(format!("tensor '{}' file range overflow", info.name))
         })?;
         let segment = self
             .segments
             .iter()
-            .find(|segment| segment.file_start <= file_start && file_end <= segment.file_end)
+            .find(|segment| segment.shard_index == info.shard_index
+                && segment.file_start <= file_start && file_end <= segment.file_end)
             .ok_or_else(|| {
                 MlxError::InvalidArgument(format!(
                     "tensor '{}' is not contained in a mapped GGUF segment",
@@ -1391,10 +1397,7 @@ impl GgufFile {
     /// Returns `MlxError::IoError` if the file cannot be opened.
     /// Returns `MlxError::GgufParseError` if the file is not valid GGUF v3.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).map_err(|e| {
-            MlxError::IoError(format!("cannot open GGUF file '{}': {e}", path.display()))
-        })?;
-        Self::from_file(file)
+        shards::open(path)
     }
 
     /// Parse a GGUF v3 file from an already-open file handle.
@@ -1407,10 +1410,8 @@ impl GgufFile {
     pub fn from_file(mut file: std::fs::File) -> Result<Self> {
         file.seek(SeekFrom::Start(0))
             .map_err(|e| MlxError::IoError(format!("seek GGUF file start: {e}")))?;
-        let parsed = header::parse(BufReader::new(file), None)?;
-        Ok(Self {metadata:parsed.metadata,tensors:parsed.tensors,
-            tensor_data_offset:parsed.tensor_data_offset,file_len:parsed.file_len,alignment:parsed.alignment,reader:Mutex::new(parsed.reader),
-            bounded_header_usage:None})
+        let parsed = header::parse(std::io::BufReader::new(file), None)?;
+        Ok(shards::from_buffered(parsed, None))
     }
 
     /// Parse the same retained FD with explicit aggregate header budgets.
@@ -1420,9 +1421,7 @@ impl GgufFile {
         file.seek(SeekFrom::Start(0))
             .map_err(|e|MlxError::IoError(format!("seek GGUF file start: {e}")))?;
         let parsed=header::parse(file,Some(limits))?;
-        Ok(Self{metadata:parsed.metadata,tensors:parsed.tensors,
-            tensor_data_offset:parsed.tensor_data_offset,file_len:parsed.file_len,alignment:parsed.alignment,
-            reader:Mutex::new(BufReader::new(parsed.reader)),bounded_header_usage:Some(parsed.usage)})
+        Ok(shards::from_parsed(parsed, None, true))
     }
 
     /// Actual bounded-parser counters; None for the unchanged legacy entry.
@@ -1470,16 +1469,17 @@ impl GgufFile {
     /// This is header-only bookkeeping: no tensor is read, mapped or made resident.
     pub fn tensor_storage_info(&self, name: &str) -> Result<Option<GgufTensorStorageInfo>> {
         let Some(info) = self.tensors.get(name) else { return Ok(None); };
-        let data_len = self.file_len.checked_sub(self.tensor_data_offset)
+        let source = &self.sources[info.shard_index].info;
+        let data_len = source.file_len.checked_sub(source.tensor_data_offset)
             .ok_or_else(|| MlxError::GgufParseError("tensor data starts past EOF".into()))?;
-        let end = self.tensors.values().filter(|next| next.offset > info.offset)
+        let end = self.tensors.values().filter(|next| next.shard_index == info.shard_index && next.offset > info.offset)
             .map(|next| next.offset).min().unwrap_or(data_len);
         let extent_bytes = end.checked_sub(info.offset).filter(|_| end <= data_len)
             .ok_or_else(|| MlxError::GgufParseError(format!("tensor '{}' extent exceeds EOF", info.name)))?;
         Ok(Some(GgufTensorStorageInfo {
             wire_type_id: microscaling::wire_type_id(info.ggml_type),
             extent_bytes,
-            alignment: self.alignment,
+            alignment: source.alignment,
         }))
     }
 
@@ -1493,13 +1493,10 @@ impl GgufFile {
         self.metadata.len()
     }
 
-    /// Absolute byte offset (from the start of the file) where the
-    /// tensor data region begins. Add a [`TensorInfo::offset`] to this
-    /// to get the absolute on-disk offset of a tensor's first byte —
-    /// useful for tests that want to verify raw payload bytes without
-    /// going through `load_tensor` (which requires an `MlxDevice`).
+    /// Data section offset of physical shard zero (unchanged for single files).
+    /// For a merged tensor use tensor_source(name).range() or its shard_info.
     pub fn tensor_data_offset(&self) -> u64 {
-        self.tensor_data_offset
+        self.sources[0].info.tensor_data_offset
     }
 
     // -----------------------------------------------------------------------
@@ -1511,58 +1508,10 @@ impl GgufFile {
     /// This is a private helper that seeks to the tensor's location and reads
     /// `byte_len` bytes.
     fn read_tensor_bytes(&self, info: &TensorInfo) -> Result<Vec<u8>> {
-        let abs_offset = self
-            .tensor_data_offset
-            .checked_add(info.offset)
-            .ok_or_else(|| {
-                MlxError::GgufParseError(format!(
-                    "tensor '{}' absolute file offset overflow",
-                    info.name
-                ))
-            })?;
-        let byte_len = u64::try_from(info.byte_len).map_err(|_| {
-            MlxError::GgufParseError(format!(
-                "tensor '{}' byte length is not representable",
-                info.name
-            ))
-        })?;
-        let abs_end = abs_offset.checked_add(byte_len).ok_or_else(|| {
-            MlxError::GgufParseError(format!(
-                "tensor '{}' absolute file range overflow",
-                info.name
-            ))
-        })?;
-        let mut reader = self
-            .reader
-            .lock()
-            .map_err(|_| MlxError::GgufParseError("reader mutex poisoned".into()))?;
-        let file_len = reader
-            .get_ref()
-            .metadata()
-            .map_err(|error| {
-                MlxError::IoError(format!(
-                    "stat GGUF before reading tensor '{}': {error}",
-                    info.name
-                ))
-            })?
-            .len();
-        if abs_end > file_len {
-            return Err(MlxError::GgufParseError(format!(
-                "tensor '{}' range [{abs_offset}, {abs_end}) exceeds file length {file_len}",
-                info.name
-            )));
-        }
-
-        reader
-            .seek(SeekFrom::Start(abs_offset))
-            .map_err(|e| MlxError::IoError(format!("seek to tensor '{}': {e}", info.name)))?;
-
+        let source = self.tensor_source(&info.name)?;
         let mut buf = vec![0u8; info.byte_len];
-        reader.read_exact(&mut buf).map_err(|e| {
-            MlxError::IoError(format!(
-                "read tensor '{}' ({} bytes at offset {}): {e}",
-                info.name, info.byte_len, abs_offset
-            ))
+        source.read_exact_at(source.range().start, &mut buf).map_err(|e| {
+            MlxError::IoError(format!("read tensor '{}': {e}", info.name))
         })?;
 
         Ok(buf)
@@ -1617,7 +1566,7 @@ impl GgufFile {
     /// tensor would create aliased `MTLBuffer` resources. Independent mmap
     /// views retain file-backed paging while giving each resource a distinct
     /// address range.
-    fn tensor_mapping(&self, abs_offset: usize, byte_len: usize) -> Result<(Arc<Mmap>, usize)> {
+    fn tensor_mapping(&self, shard_index: usize, abs_offset: usize, byte_len: usize) -> Result<(Arc<Mmap>, usize)> {
         let page_size = host_page_size()?;
         let abs_end = abs_offset
             .checked_add(byte_len)
@@ -1627,16 +1576,11 @@ impl GgufFile {
         let mapping_len = offset_in_mapping.checked_add(byte_len).ok_or_else(|| {
             MlxError::InvalidArgument("GGUF tensor mapping length overflow".into())
         })?;
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| MlxError::GgufParseError("reader mutex poisoned".into()))?;
-        let file_len = reader
-            .get_ref()
-            .metadata()
+        let source = &self.sources[shard_index];
+        let file_len = source.file.metadata()
             .map_err(|e| MlxError::IoError(format!("stat GGUF before mapping: {e}")))?
             .len();
-        if u64::try_from(abs_end).map_or(true, |end| end > file_len) {
+        if u64::try_from(abs_end).map_or(true, |end| end > file_len || end > source.info.file_len) {
             return Err(MlxError::GgufParseError(format!(
                 "GGUF tensor range [{abs_offset}, {abs_end}) exceeds file length {file_len}"
             )));
@@ -1648,16 +1592,12 @@ impl GgufFile {
             MmapOptions::new()
                 .offset(aligned_start as u64)
                 .len(mapping_len)
-                .map(reader.get_ref())
+                .map(&source.file)
         }
         .map_err(|e| MlxError::IoError(format!("map GGUF tensor range: {e}")))?;
         Ok((Arc::new(mapping), offset_in_mapping))
     }
 
-    // All three entrypoints use this exact existing production range planner.
-    fn mapped_ranges(&self,page_size:usize,max_buffer_len:usize)->Result<Vec<MappedTensorRange>> {
-        plan_mapped_tensor_ranges(self.tensor_data_offset,self.tensors.values().collect(),page_size,max_buffer_len)
-    }
 
     /// Pure exact coalesced plan under caller-supplied geometry, no Device/mmap.
     /// These limits are assumptions, not observed hardware capability. Returned
@@ -1678,7 +1618,7 @@ impl GgufFile {
         let max_buffer_len = usize::try_from(device.max_buffer_length())
             .map_err(|_| MlxError::InvalidArgument("Metal buffer limit exceeds usize".into()))?;
         let ranges = self.mapped_ranges(page_size, max_buffer_len)?;
-        GgufMappedTensorStoragePlan::from_ranges(&ranges)
+        self.storage_summary(&ranges)
     }
 
     /// Map all GGUF tensor payloads into the minimum practical number of
@@ -1692,12 +1632,12 @@ impl GgufFile {
         let max_buffer_len = usize::try_from(device.metal_device().max_buffer_length())
             .map_err(|_| MlxError::InvalidArgument("Metal buffer limit exceeds usize".into()))?;
         let ranges = self.mapped_ranges(page_size, max_buffer_len)?;
-        let storage_plan = GgufMappedTensorStoragePlan::from_ranges(&ranges)?;
+        let storage_plan = self.storage_summary(&ranges)?;
 
         let mut segments = Vec::with_capacity(ranges.len());
         for range in ranges {
             let data_len = range.file_end - range.file_start;
-            let (mapping, offset_in_mapping) = self.tensor_mapping(range.file_start, data_len)?;
+            let (mapping, offset_in_mapping) = self.tensor_mapping(range.shard_index, range.file_start, data_len)?;
             let buffer = device.map_file_buffer(
                 mapping,
                 offset_in_mapping,
@@ -1713,6 +1653,7 @@ impl GgufFile {
                 )));
             }
             segments.push(MappedTensorSegment {
+                shard_index: range.shard_index,
                 file_start: range.file_start,
                 file_end: range.file_end,
                 buffer,
@@ -1737,6 +1678,7 @@ impl GgufFile {
     ///
     /// Returns an error if the tensor name is not found, or if reading fails.
     pub fn load_tensor(&self, name: &str, device: &MlxDevice) -> Result<MlxBuffer> {
+        self.require_included(name)?;
         let info = self.tensors.get(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
@@ -1834,22 +1776,16 @@ impl GgufFile {
     /// dropped. It must only be bound as a kernel input; GPU writes to the
     /// read-only mapped pages are unsupported.
     pub fn load_tensor_mapped(&self, name: &str, device: &MlxDevice) -> Result<MlxBuffer> {
+        self.require_included(name)?;
         let info = self.tensors.get(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
         let dtype = raw_tensor_dtype(info.ggml_type);
-        let abs_offset = self
-            .tensor_data_offset
-            .checked_add(info.offset)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or_else(|| {
-                MlxError::InvalidArgument(format!(
-                    "tensor '{}' file offset does not fit this host",
-                    info.name
-                ))
-            })?;
+        let abs_offset = self.sources[info.shard_index].info.tensor_data_offset
+            .checked_add(info.offset).and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| MlxError::InvalidArgument(format!("tensor '{}' file offset does not fit this host", info.name)))?;
 
-        let (mapping, offset_in_mapping) = self.tensor_mapping(abs_offset, info.byte_len)?;
+        let (mapping, offset_in_mapping) = self.tensor_mapping(info.shard_index, abs_offset, info.byte_len)?;
         device.map_file_buffer(
             mapping,
             offset_in_mapping,
@@ -1870,6 +1806,7 @@ impl GgufFile {
     /// Returns an error if the tensor name is not found, reading fails, or
     /// dequantization encounters malformed data.
     pub fn load_tensor_f32(&self, name: &str, device: &MlxDevice) -> Result<MlxBuffer> {
+        self.require_included(name)?;
         let info = self.tensors.get(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
@@ -2016,6 +1953,7 @@ fn plan_mapped_tensor_ranges(
             range_physical_byte_len = merged_physical_byte_len;
         } else {
             ranges.push(MappedTensorRange {
+                shard_index: 0,
                 file_start: range_start,
                 file_end: range_end,
                 physical_byte_len: range_physical_byte_len,
@@ -2031,6 +1969,7 @@ fn plan_mapped_tensor_ranges(
         }
     }
     ranges.push(MappedTensorRange {
+        shard_index: 0,
         file_start: range_start,
         file_end: range_end,
         physical_byte_len: range_physical_byte_len,
@@ -2085,12 +2024,6 @@ fn host_page_size() -> Result<usize> {
     Ok(size as usize)
 }
 
-/// Round `offset` up to the next multiple of `alignment`.
-fn align_offset(offset: u64, alignment: u64) -> u64 {
-    let mask = alignment - 1;
-    (offset + mask) & !mask
-}
-
 #[cfg(test)]
 mod mapped_storage_plan_tests {
     use super::*;
@@ -2102,6 +2035,7 @@ mod mapped_storage_plan_tests {
             ggml_type: GgmlType::F32,
             offset,
             byte_len,
+            shard_index: 0,
         }
     }
 
@@ -2130,6 +2064,7 @@ mod mapped_storage_plan_tests {
         assert_eq!(
             ranges,
             [MappedTensorRange {
+                shard_index: 0,
                 file_start: 100,
                 file_end: 5_200,
                 physical_byte_len: 8_192,
@@ -2153,11 +2088,13 @@ mod mapped_storage_plan_tests {
             ranges,
             [
                 MappedTensorRange {
+                    shard_index: 0,
                     file_start: 100,
                     file_end: 8_392,
                     physical_byte_len: 12_288,
                 },
                 MappedTensorRange {
+                    shard_index: 0,
                     file_start: 12_388,
                     file_end: 12_488,
                     physical_byte_len: 4_096,
