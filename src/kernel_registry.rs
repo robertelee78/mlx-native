@@ -125,12 +125,16 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 35] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 39] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
     crate::ops::block_merge_2x2::register,
     crate::ops::deepseek_moe_routing::register,
+    crate::ops::deepseek41_compressor::register,
+    crate::ops::deepseek41_indexer::register,
+    crate::ops::deepseek41_moe_activation::register,
+    crate::ops::deepseek41_moe_routing::register,
     crate::ops::deepseek_tail_rope::register,
     crate::ops::dflash2_af4g64_staged::register,
     crate::ops::dflash2_attention_pack::register,
@@ -912,6 +916,7 @@ impl KernelRegistry {
         let moe_mm_id_map0_src: &'static str = include_str!("shaders/moe_mm_id_map0.metal");
         sources.insert("moe_mm_id_map0_ne20_1".into(), moe_mm_id_map0_src);
         sources.insert("moe_mm_id_map0_ne20_2".into(), moe_mm_id_map0_src);
+        sources.insert("moe_mm_id_map0_ne20_3".into(), moe_mm_id_map0_src);
         sources.insert("moe_mm_id_map0_ne20_4".into(), moe_mm_id_map0_src);
         sources.insert("moe_mm_id_map0_ne20_5".into(), moe_mm_id_map0_src);
         sources.insert("moe_mm_id_map0_ne20_6".into(), moe_mm_id_map0_src);

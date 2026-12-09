@@ -23,7 +23,7 @@ use crate::kernel_registry::KernelRegistry;
 
 /// Supported `ne20` (n_expert_used) specializations. Mirrors the
 /// reference `kernel_mul_mm_id_map0_ne20_{N}` host_name set.
-pub const SUPPORTED_NE20: &[u32] = &[1, 2, 4, 5, 6, 8, 10, 16, 22];
+pub const SUPPORTED_NE20: &[u32] = &[1, 2, 3, 4, 5, 6, 8, 10, 16, 22];
 
 /// Parameter layout — bytewise identical to the `MoeMmIdMap0Params` struct
 /// in `shaders/moe_mm_id_map0.metal`, which itself mirrors the peer
@@ -47,6 +47,7 @@ fn kernel_name_for(ne20: u32) -> Result<&'static str> {
     match ne20 {
         1 => Ok("moe_mm_id_map0_ne20_1"),
         2 => Ok("moe_mm_id_map0_ne20_2"),
+        3 => Ok("moe_mm_id_map0_ne20_3"),
         4 => Ok("moe_mm_id_map0_ne20_4"),
         5 => Ok("moe_mm_id_map0_ne20_5"),
         6 => Ok("moe_mm_id_map0_ne20_6"),
@@ -214,7 +215,7 @@ mod tests {
         // Pinned reference specialization set. Drift here means the
         // iter B main-kernel port
         // also needs to track new specializations.
-        assert_eq!(SUPPORTED_NE20, &[1u32, 2, 4, 5, 6, 8, 10, 16, 22]);
+        assert_eq!(SUPPORTED_NE20, &[1u32, 2, 3, 4, 5, 6, 8, 10, 16, 22]);
     }
 
     #[test]
@@ -223,7 +224,7 @@ mod tests {
             let name = kernel_name_for(ne20).expect("supported ne20 should resolve");
             assert!(name.starts_with("moe_mm_id_map0_ne20_"));
         }
-        assert!(kernel_name_for(3).is_err());
+        assert_eq!(kernel_name_for(3).unwrap(), "moe_mm_id_map0_ne20_3");
         assert!(kernel_name_for(0).is_err());
     }
 

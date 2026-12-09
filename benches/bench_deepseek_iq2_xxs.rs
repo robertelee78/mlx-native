@@ -12,6 +12,10 @@
 //! per command buffer) does not mask kernel time. Each line reports the
 //! median, p10 and p90 of 20 samples (after 5 warmups), and effective
 //! GB/s over the weight bytes the routed experts touch.
+//!
+//! `--quick` retains the expert dimensions and decode-slot cells, with five
+//! warmed samples and one dispatch per sample, omitting the large prefill
+//! cells. Its wall times include command-buffer overhead, not peak bandwidth.
 
 use mlx_native::{
     quantized_matmul_id_ggml_mv_with_policy, quantized_matmul_id_ggml_pooled_pair_with_policy,
@@ -21,9 +25,10 @@ use mlx_native::{
 
 const EXPERTS: u32 = 256;
 const TOP_K: u32 = 6;
-const WARMUP: usize = 5;
-const SAMPLES: usize = 20;
-const DISPATCHES_PER_SAMPLE: usize = 16;
+struct Timing {
+    samples: usize,
+    dispatches: usize,
+}
 
 struct Shape {
     ggml_type: GgmlType,
@@ -86,21 +91,25 @@ fn report(label: &str, mut samples: Vec<f64>, bytes: usize) {
     );
 }
 
-fn time(device: &MlxDevice, mut encode: impl FnMut(&mut mlx_native::CommandEncoder)) -> Vec<f64> {
-    for _ in 0..WARMUP {
+fn time(
+    device: &MlxDevice,
+    timing: &Timing,
+    mut encode: impl FnMut(&mut mlx_native::CommandEncoder),
+) -> Vec<f64> {
+    for _ in 0..5 {
         let mut encoder = device.command_encoder().expect("encoder");
         encode(&mut encoder);
         encoder.commit_and_wait().expect("warmup");
     }
-    (0..SAMPLES)
+    (0..timing.samples)
         .map(|_| {
             let mut encoder = device.command_encoder().expect("encoder");
             let started = std::time::Instant::now();
-            for _ in 0..DISPATCHES_PER_SAMPLE {
+            for _ in 0..timing.dispatches {
                 encode(&mut encoder);
             }
             encoder.commit_and_wait().expect("sample");
-            started.elapsed().as_secs_f64() * 1e6 / DISPATCHES_PER_SAMPLE as f64
+            started.elapsed().as_secs_f64() * 1e6 / timing.dispatches as f64
         })
         .collect()
 }
@@ -112,6 +121,7 @@ fn bench_mv(
     shape: &Shape,
     n_tokens: u32,
     top_k: u32,
+    timing: &Timing,
 ) {
     let weight = buffer(device, EXPERTS as usize * shape.expert_bytes(), DType::U8);
     let input = buffer(device, (n_tokens * shape.k) as usize * 4, DType::F32);
@@ -123,7 +133,7 @@ fn bench_mv(
     let (ids, distinct) = ids(device, n_tokens, top_k);
     let params = shape.params(n_tokens, top_k);
     let policy = GgmlRoutingPolicy::default();
-    let samples = time(device, |encoder| {
+    let samples = time(device, timing, |encoder| {
         quantized_matmul_id_ggml_mv_with_policy(
             encoder, registry, device, &input, &weight, &ids, &output, &params, &policy,
         )
@@ -143,7 +153,13 @@ fn bench_mv(
     );
 }
 
-fn bench_pair(device: &MlxDevice, registry: &mut KernelRegistry, shape: &Shape, tokens: u32) {
+fn bench_pair(
+    device: &MlxDevice,
+    registry: &mut KernelRegistry,
+    shape: &Shape,
+    tokens: u32,
+    timing: &Timing,
+) {
     let gate = buffer(device, EXPERTS as usize * shape.expert_bytes(), DType::U8);
     let up = buffer(device, EXPERTS as usize * shape.expert_bytes(), DType::U8);
     let input = buffer(device, (tokens * shape.k) as usize * 4, DType::F32);
@@ -154,7 +170,7 @@ fn bench_pair(device: &MlxDevice, registry: &mut KernelRegistry, shape: &Shape, 
     let params = shape.params(tokens, TOP_K);
     let policy = GgmlRoutingPolicy::default();
     let mut scratch = IdMmScratch::alloc(device, EXPERTS, tokens).expect("scratch");
-    let samples = time(device, |encoder| {
+    let samples = time(device, timing, |encoder| {
         quantized_matmul_id_ggml_pooled_pair_with_policy(
             encoder,
             registry,
@@ -182,6 +198,30 @@ fn bench_pair(device: &MlxDevice, registry: &mut KernelRegistry, shape: &Shape, 
 }
 
 fn main() {
+    assert!(
+        std::env::var_os("MLX_PROFILE_CB").is_none(),
+        "MLX_PROFILE_CB must be unset for timing runs"
+    );
+    let mut quick = false;
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--quick" if !quick => quick = true,
+            "--bench" => {}
+            _ => panic!("usage: bench_deepseek_iq2_xxs [--quick]"),
+        }
+    }
+    let timing = if quick {
+        eprintln!("quick: five warmed wall-time samples; command-buffer overhead included; no peak or matched-clock claim");
+        Timing {
+            samples: 5,
+            dispatches: 1,
+        }
+    } else {
+        Timing {
+            samples: 20,
+            dispatches: 16,
+        }
+    };
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
     let iq2_gate_up = Shape {
@@ -207,6 +247,7 @@ fn main() {
             &iq2_gate_up,
             slots,
             TOP_K,
+            &timing,
         );
         bench_mv(
             &device,
@@ -215,6 +256,7 @@ fn main() {
             &q2_gate_up,
             slots,
             TOP_K,
+            &timing,
         );
         bench_mv(
             &device,
@@ -223,9 +265,12 @@ fn main() {
             &q2_down,
             slots * TOP_K,
             1,
+            &timing,
         );
     }
-    for tokens in [512u32, 4096] {
-        bench_pair(&device, &mut registry, &iq2_gate_up, tokens);
+    if !quick {
+        for tokens in [512u32, 4096] {
+            bench_pair(&device, &mut registry, &iq2_gate_up, tokens, &timing);
+        }
     }
 }
