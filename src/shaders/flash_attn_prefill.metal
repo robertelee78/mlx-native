@@ -1346,7 +1346,8 @@ template <
     typename AccumType,
     typename OutT,
     bool ScaleScores,
-    int VForm>
+    int VForm,
+    bool RoundProbabilities = false>
 METAL_FUNC void attention_impl(
     const device T* Q,
     const device T* K,
@@ -1959,6 +1960,19 @@ METAL_FUNC void attention_impl(
     // Update O
     Otile.template row_bin_op<MulOp>(factor);
 
+    // The BF16 flash reference rounds unnormalized exp(score-max) for
+    // the PV producer, but retains the F32 denominator computed above.
+    // Keep this opt-in: legacy entry points use F32 probabilities.
+    if constexpr (RoundProbabilities) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < decltype(Stile)::kElemsPerFrag; ++j) {
+          Stile.val_frags[i][j] = AccumType(T(Stile.val_frags[i][j]));
+        }
+      }
+    }
+
     // Load V into registers
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2054,7 +2068,9 @@ template <
     int WM,
     int WN,
     typename MaskType = float,
-    typename AccumType = float>
+    typename AccumType = float,
+    bool ScaleScores = BD == 128,
+    bool RoundProbabilities = false>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -2076,7 +2092,7 @@ template <
   threadgroup T Q_smem[tgp_geometry::tgp_mem_q];
   threadgroup T KV_smem[tgp_geometry::tgp_mem_s];
 
-  attention_impl<T, BQ, BK, BD, WM, WN, MaskType, AccumType, T, BD == 128, PFA_V_STAGED>(
+  attention_impl<T, BQ, BK, BD, WM, WN, MaskType, AccumType, T, ScaleScores, PFA_V_STAGED, RoundProbabilities>(
       Q, K, V, O, params, mask_params, mask, blk, nullptr, nullptr,
       Q_smem, KV_smem, nullptr, simd_lane_id, simd_group_id, tid);
 }
@@ -2177,6 +2193,9 @@ instantiate_flash_attn_prefill("flash_attn_prefill_f16_d512_boolmask",  half,   
 // then cast to bf16 before this kernel.
 instantiate_flash_attn_prefill("flash_attn_prefill_bf16_d64",          bfloat16_t, 32, 16, 64, 4, 1, bfloat16_t)
 instantiate_flash_attn_prefill("flash_attn_prefill_bf16_d64_boolmask", bfloat16_t, 32, 16, 64, 4, 1, bool)
+// Preserve Q/K BF16 values; scaling in F32 avoids a second Q rounding.
+instantiate_kernel("flash_attn_prefill_bf16_d64_postscale",
+    attention, bfloat16_t, 32, 16, 64, 4, 1, bfloat16_t, float, true, true)
 instantiate_flash_attn_prefill("flash_attn_prefill_f16_d64",           half,       32, 16, 64, 4, 1, half)
 instantiate_flash_attn_prefill("flash_attn_prefill_f16_d64_boolmask",  half,       32, 16, 64, 4, 1, bool)
 

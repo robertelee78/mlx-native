@@ -41,6 +41,28 @@ Reach for **[candle](https://github.com/huggingface/candle)** instead if you nee
 
 **Active development, pre-1.0.** API may change between minor versions (`0.x.0 → 0.(x+1).0` signals breaking changes). Public functions and structs evolve as new model families are added. Patch versions (`0.x.y → 0.x.(y+1)`) are non-breaking.
 
+### V4.1 vision operation inventory
+
+`ops::deepseek41_vision` supplies operation-level contracts, not a model graph.
+Its F32 activation views may carry explicitly BF16-rounded values; callers
+preserve each completed producer boundary rather than narrowing through F16.
+Outputs must be writable, in-bounds and disjoint from their inputs.
+
+| Vision operation | Native route |
+|---|---|
+| Patch-14 embedding, QKV, output, MLP and aligner projections | Existing F32/BF16 dense kernels; F16 weights use `dispatch_dense_matvec_f16w_f32io` per row to preserve activation range |
+| Linear biases, residual sums and completed BF16 boundaries | Existing row-bias, elementwise-add and cast APIs |
+| RMSNorm, width 1024, F32 scales | `dispatch_rms_norm_with_precision` |
+| QKV split and head-layout permutations | Existing `qkv_split` and `transpose` APIs |
+| Split-full-head 2D RoPE, 16 heads × 64 | `dispatch_deepseek41_vision_rope`, including source-grid slices |
+| Full bidirectional attention | `dispatch_flash_attn_prefill_bf16_d64_postscale`, head-major, noncausal; F32 score scaling, BF16 exp probabilities for PV, F32 denominator |
+| SiLU then multiply, intermediate 2816 | `dispatch_deepseek41_vision_swiglu_bf16`, rounding both producers |
+| Padded channel-major 3×3 aligner gather | `dispatch_deepseek41_vision_unfold3x3` |
+| Default-erf GELU, width 5120 | `dispatch_deepseek41_vision_gelu`, not the legacy tanh approximation |
+
+These routes do not establish image preprocessing, full-model quality,
+performance or serving admission.
+
 ### Migrating to 0.27
 
 `gguf::TensorInfo` now records `shard_index`. Single-file struct literals
@@ -128,6 +150,11 @@ fixed here, and their cause and relevance to ordinary execution remain open.
 Unqualified experimental rewrites are not included in this release.
 
 ### Changelog — unreleased
+
+- **v0.27.1 / V4.1 vision operations** — adds precise split-head RoPE,
+  padded 3×3 unfold, default-erf GELU and BF16-boundary SwiGLU. An additive
+  D64 BF16 flash route scales F32 scores without re-rounding Q; legacy
+  attention entry points keep their existing arithmetic.
 
 - **v0.27.0 / V4.1 native primitives** — adds MXFP4 expert MV/MM,
   selected CPU table-row decoding, reference-exact BF16 activation

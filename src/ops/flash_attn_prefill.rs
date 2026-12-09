@@ -15,6 +15,7 @@
 //! |---|---|---|
 //! | `flash_attn_prefill_bf16_d64`            | bf16 | bf16 additive |
 //! | `flash_attn_prefill_bf16_d64_boolmask`   | bf16 | bool |
+//! | `flash_attn_prefill_bf16_d64_postscale` | bf16 | bf16 additive; scale F32 scores |
 //! | `flash_attn_prefill_f16_d64`             | f16  | f16 additive |
 //! | `flash_attn_prefill_f16_d64_boolmask`    | f16  | bool |
 //!
@@ -153,6 +154,8 @@ const K_F16_D512: &str = "flash_attn_prefill_f16_d512";
 const K_F16_D512_BOOLMASK: &str = "flash_attn_prefill_f16_d512_boolmask";
 /// D=64, bf16 I/O, bf16 additive mask (BERT family).
 const K_BF16_D64: &str = "flash_attn_prefill_bf16_d64";
+/// D=64 BF16 with scale applied to F32 scores, never re-rounded Q.
+const K_BF16_D64_POSTSCALE: &str = "flash_attn_prefill_bf16_d64_postscale";
 /// D=64, bf16 I/O, bool (`is_attended`) mask.
 const K_BF16_D64_BOOLMASK: &str = "flash_attn_prefill_bf16_d64_boolmask";
 /// D=64, f16 I/O, f16 additive mask.
@@ -178,6 +181,7 @@ const ALL_KERNEL_NAMES: &[&str] = &[
     K_F16_D512,
     K_F16_D512_BOOLMASK,
     K_BF16_D64,
+    K_BF16_D64_POSTSCALE,
     K_BF16_D64_BOOLMASK,
     K_F16_D64,
     K_F16_D64_BOOLMASK,
@@ -1890,6 +1894,31 @@ pub fn dispatch_flash_attn_prefill_bf16_d64(
 ) -> Result<()> {
     dispatch_flash_attn_prefill_bf16_d64_or_d128(
         encoder, device, registry, q, k, v, mask, out, params, layout, 64, K_BF16_D64,
+    )
+}
+
+/// D=64 BF16 attention with F32 score scaling after Q·Kᵀ.
+///
+/// Unlike the legacy D=64 route, this does not round scaled Q back to BF16.
+/// Use when the reference preserves the original Q/K producer boundaries.
+/// Unnormalized exp probabilities are BF16-rounded for PV; the denominator
+/// remains F32, matching the BF16 flash reference's producer boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_flash_attn_prefill_bf16_d64_postscale(
+    encoder: &mut CommandEncoder,
+    device: &MlxDevice,
+    registry: &mut KernelRegistry,
+    q: &MlxBuffer,
+    k: &MlxBuffer,
+    v: &MlxBuffer,
+    mask: Option<&MlxBuffer>,
+    out: &MlxBuffer,
+    params: &FlashAttnPrefillParams,
+    layout: FlashAttnPrefillLayout,
+) -> Result<()> {
+    dispatch_flash_attn_prefill_bf16_d64_or_d128(
+        encoder, device, registry, q, k, v, mask, out, params, layout, 64,
+        K_BF16_D64_POSTSCALE,
     )
 }
 
