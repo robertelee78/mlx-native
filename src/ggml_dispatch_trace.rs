@@ -229,7 +229,7 @@ fn validate_dense_dispatches(
                             ))
                         }
                     };
-                    (kind.kernel_name(), align, threads, Vec::new())
+                    (kind.kernel_name()?, align, threads, Vec::new())
                 }
                 _ => {
                     return Err(MlxError::InvalidArgument(
@@ -381,15 +381,15 @@ fn validate_dense_dispatches(
         GgmlKernelRoute::DenseMmSimdgroup | GgmlKernelRoute::DenseMmDeviceSelected => {
             let dispatch = require_one(dispatches)?;
             let (resolved, kernel, grid, shmem) = if dispatch.pipeline.kernel_name
-                == request.ggml_type.mm_kernel_name()
+                == request.ggml_type.mm_kernel_name()?
             {
                 (
                     GgmlResolvedKernelRoute::DenseMmSimdgroup,
-                    request.ggml_type.mm_kernel_name(),
+                    request.ggml_type.mm_kernel_name()?,
                     [div_ceil_u64(m, 32), div_ceil_u64(n, 64), 1],
                     vec![(0, 8192)],
                 )
-            } else if dispatch.pipeline.kernel_name == request.ggml_type.mm_tensor_kernel_name() {
+            } else if dispatch.pipeline.kernel_name == request.ggml_type.mm_tensor_kernel_name()? {
                 if request.routing.allow_dense_large_tile_mm && dense_mm_large_tile_shape(m as u32)
                 {
                     return Err(MlxError::InvalidArgument(
@@ -398,7 +398,7 @@ fn validate_dense_dispatches(
                 }
                 (
                     GgmlResolvedKernelRoute::DenseMmTensorV1,
-                    request.ggml_type.mm_tensor_kernel_name(),
+                    request.ggml_type.mm_tensor_kernel_name()?,
                     [div_ceil_u64(m, 32), div_ceil_u64(n, 64), 1],
                     vec![(0, 8192)],
                 )
@@ -416,7 +416,7 @@ fn validate_dense_dispatches(
                     [div_ceil_u64(m, 32), div_ceil_u64(n, 64), 1],
                     vec![(0, 4096)],
                 )
-            } else if dispatch.pipeline.kernel_name == request.ggml_type.mm_tensor_v2_kernel_name()
+            } else if dispatch.pipeline.kernel_name == request.ggml_type.mm_tensor_v2_kernel_name()?
             {
                 if !request.routing.allow_dense_large_tile_mm
                     || !dense_mm_large_tile_shape(m as u32)
@@ -427,7 +427,7 @@ fn validate_dense_dispatches(
                 }
                 (
                     GgmlResolvedKernelRoute::DenseMmTensorV2,
-                    request.ggml_type.mm_tensor_v2_kernel_name(),
+                    request.ggml_type.mm_tensor_v2_kernel_name()?,
                     [div_ceil_u64(m, 128), div_ceil_u64(n, 64), 1],
                     vec![(0, 4096)],
                 )
@@ -724,7 +724,7 @@ mod tests {
             routing,
         );
         let capability = ggml_capability(small_tile_request);
-        let kernel = GgmlType::Q8_0.mm_tensor_v2_kernel_name();
+        let kernel = GgmlType::Q8_0.mm_tensor_v2_kernel_name().unwrap();
         let dispatch = fake_dispatch(
             kernel,
             &single_batch_pipeline_label(kernel),
@@ -745,7 +745,7 @@ mod tests {
             GgmlRoutingPolicy::default(),
         );
         let large_tile_capability = ggml_capability(large_tile_request);
-        let v1_kernel = GgmlType::Q8_0.mm_tensor_kernel_name();
+        let v1_kernel = GgmlType::Q8_0.mm_tensor_kernel_name().unwrap();
         let v1_dispatch = fake_dispatch(
             v1_kernel,
             &single_batch_pipeline_label(v1_kernel),

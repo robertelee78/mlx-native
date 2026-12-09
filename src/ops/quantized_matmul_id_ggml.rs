@@ -134,8 +134,8 @@ pub struct GgmlQuantizedMatmulIdParams {
 
 impl GgmlType {
     /// Metal kernel function name for the mat-vec `_id` variant.
-    fn id_kernel_name(self) -> &'static str {
-        match self {
+    fn id_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mv_id_q4_0_f32",
             GgmlType::Q5_0 => "kernel_mul_mv_id_q5_0_f32",
             GgmlType::Q8_0 => "kernel_mul_mv_id_q8_0_f32",
@@ -149,8 +149,9 @@ impl GgmlType {
             // ADR-022 Phase 1 —Q5_1 / IQ4_NL mv_id ports.
             GgmlType::Q5_1 => "kernel_mul_mv_id_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mv_id_iq4_nl_f32",
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mv" });
             }
             // ADR-033 §Pi Task #16 SHIPPED 2026-05-22 — mirrors IQ4_NL
             // _id geometry (N_SIMDGROUP=2, N_DST=4, (8, 8, 8) launch).
@@ -158,13 +159,13 @@ impl GgmlType {
             // ADR-066 N-IQ2XXS — port of the peer's IQ2_XXS mv layout
             // (N_R0 = 4, N_SG = 2, grid/sign tables in threadgroup memory).
             GgmlType::IQ2_XXS => "kernel_mul_mv_id_iq2_xxs_f32",
-        }
+        })
     }
 
     /// Metal kernel function name for the mat-mat `_id` variant (ADR-011
     /// Phase 3 Wave P3a peer port of `kernel_mul_mm_id_<q>_f32`).
-    fn id_mm_kernel_name(self) -> &'static str {
-        match self {
+    fn id_mm_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mm_id_q4_0_f32",
             GgmlType::Q5_0 => "kernel_mul_mm_id_q5_0_f32",
             GgmlType::Q8_0 => "kernel_mul_mm_id_q8_0_f32",
@@ -179,8 +180,9 @@ impl GgmlType {
             // ADR-022 Phase 1 —Q5_1 / IQ4_NL mm_id ported.
             GgmlType::Q5_1 => "kernel_mul_mm_id_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32",
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mm" });
             }
             // ADR-033 §Pi Task #20 — IQ4_XS mm_id ported (simdgroup MMA
             // path). Tensor-API variant is not yet ported; tests fall
@@ -188,13 +190,13 @@ impl GgmlType {
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_f32",
             // ADR-066 N-IQ2XXS — simdgroup MMA mm_id.
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32",
-        }
+        })
     }
 
     /// Tensor-API variant of the mm_id kernel (ADR-011 Phase 3 Wave
     /// P3b-tensor).
-    fn id_mm_tensor_kernel_name(self) -> &'static str {
-        match self {
+    fn id_mm_tensor_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mm_id_q4_0_tensor_f32",
             GgmlType::Q5_0 => "kernel_mul_mm_id_q5_0_tensor_f32",
             GgmlType::Q8_0 => "kernel_mul_mm_id_q8_0_tensor_f32",
@@ -208,8 +210,9 @@ impl GgmlType {
             // ADR-022 Phase 1 —Q5_1 / IQ4_NL tensor-API mm_id ported.
             GgmlType::Q5_1 => "kernel_mul_mm_id_q5_1_tensor_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32",
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_tensor_mm" });
             }
             // ADR-033 §Pi Task #20 tensor-API — IQ4_XS tensor-API mm_id
             // SHIPPED 2026-05-22 to close the prefill perf gap vs the
@@ -217,12 +220,12 @@ impl GgmlType {
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_tensor_f32",
             // ADR-066 N-IQ2XXS — tensor-API mm_id.
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32",
-        }
+        })
     }
 
     /// Compact-schedule (`_c`) simdgroup mm_id kernel (ADR-063 P2).
-    fn id_mm_compact_kernel_name(self) -> &'static str {
-        match self {
+    fn id_mm_compact_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mm_id_q4_0_f32_c",
             GgmlType::Q5_0 => "kernel_mul_mm_id_q5_0_f32_c",
             GgmlType::Q8_0 => "kernel_mul_mm_id_q8_0_f32_c",
@@ -235,15 +238,16 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32_c",
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_f32_c",
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32_c",
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_mm" });
             }
-        }
+        })
     }
 
     /// Compact-schedule (`_c`) tensor-API mm_id kernel (ADR-063 P2).
-    fn id_mm_tensor_compact_kernel_name(self) -> &'static str {
-        match self {
+    fn id_mm_tensor_compact_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mm_id_q4_0_tensor_f32_c",
             GgmlType::Q5_0 => "kernel_mul_mm_id_q5_0_tensor_f32_c",
             GgmlType::Q8_0 => "kernel_mul_mm_id_q8_0_tensor_f32_c",
@@ -256,10 +260,11 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32_c",
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_tensor_f32_c",
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32_c",
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_tensor_mm" });
             }
-        }
+        })
     }
 }
 
@@ -1584,7 +1589,7 @@ fn dispatch_id_mv(
     } else if use_q8_0_id_nr2 {
         "kernel_mul_mv_id_q8_0_f32_nr2"
     } else {
-        params.ggml_type.id_kernel_name()
+        params.ggml_type.id_kernel_name()?
     };
     let pipeline = registry.get_pipeline(kernel_name, device.metal_device())?;
 
@@ -1627,6 +1632,9 @@ fn dispatch_id_mv(
         | GgmlType::F16
         | GgmlType::BF16
         | GgmlType::I16
+        | GgmlType::MXFP4
+        | GgmlType::MXFP8
+        | GgmlType::F8_E4M3
         | GgmlType::I32 => {
             return Err(MlxError::InvalidArgument(format!(
                 "quantized_matmul_id_ggml does not support {:?}",
@@ -3842,22 +3850,18 @@ fn dispatch_id_mm_with_layout(
         routing.expert_tensor_mm,
         routing.q5_0_tensor_mm,
     ) && probe_tensor_mm_id(registry, device)?;
-    // Fall through to the simdgroup variant when the per-type tensor
-    // kernel isn't shipped — e.g. IQ4_XS (ADR-033 §Pi Task #20 shipped
-    // the simdgroup variant only; tensor-API variant deferred as a
-    // perf optimization).
     let tensor_name = if compact {
-        params.ggml_type.id_mm_tensor_compact_kernel_name()
+        params.ggml_type.id_mm_tensor_compact_kernel_name()?
     } else {
-        params.ggml_type.id_mm_tensor_kernel_name()
+        params.ggml_type.id_mm_tensor_kernel_name()?
     };
-    let tensor_path = use_tensor && tensor_name != "unsupported";
+    let tensor_path = use_tensor;
     let mm_kernel_name = if tensor_path {
         tensor_name
     } else if compact {
-        params.ggml_type.id_mm_compact_kernel_name()
+        params.ggml_type.id_mm_compact_kernel_name()?
     } else {
-        params.ggml_type.id_mm_kernel_name()
+        params.ggml_type.id_mm_kernel_name()?
     };
     let half_tile_skip = compact
         && match options.half_tile_skip {

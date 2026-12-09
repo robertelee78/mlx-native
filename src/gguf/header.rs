@@ -25,7 +25,7 @@ pub struct GgufHeaderUsage {
 }
 pub(super) struct Parsed<R> {
  pub metadata:HashMap<String,MetadataValue>,pub tensors:HashMap<String,TensorInfo>,
- pub tensor_data_offset:u64,pub reader:R,pub usage:GgufHeaderUsage,
+ pub tensor_data_offset:u64,pub file_len:u64,pub alignment:u64,pub reader:R,pub usage:GgufHeaderUsage,
 }
 fn bad(message:&str)->MlxError{MlxError::GgufParseError(message.into())}
 struct HeaderReader<R> {inner:R,limits:Option<GgufHeaderLimits>,usage:GgufHeaderUsage}
@@ -181,8 +181,13 @@ pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Resul
             shape.reverse();
 
             let ggml_type_id = read_u32(&mut reader)?;
-            let ggml_type = ggml_type_from_u32(ggml_type_id)
-                .map_err(|e| if reader.limits.is_some(){bad(&format!("bounded tensor type/shape: {e}"))}else{MlxError::GgufParseError(format!("tensor '{name}': {e}"))})?;
+            // Wire 43 is provisional until every offset and EOF is known.
+            let ggml_type = if ggml_type_id == GGML_TYPE_COLLIDING_FP8 {
+                GgmlType::F8_E4M3
+            } else {
+                ggml_type_from_u32(ggml_type_id)
+                    .map_err(|e| if reader.limits.is_some(){bad(&format!("bounded tensor type/shape: {e}"))}else{MlxError::GgufParseError(format!("tensor '{name}': {e}"))})?
+            };
 
             let offset = read_u64(&mut reader)?;
             let byte_len = compute_byte_len(&shape, ggml_type)
@@ -212,6 +217,36 @@ pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Resul
             .map_err(|e| MlxError::GgufParseError(format!("stream_position: {e}")))?;
         let tensor_data_offset=if reader.limits.is_some(){pos.checked_add(alignment-1).map(|n|n/alignment*alignment).ok_or_else(||bad("header alignment overflow"))?}else{align_offset(pos,alignment)};
 
-        Ok(Parsed{metadata,tensors,tensor_data_offset,reader:reader.inner,usage:reader.usage})
+        // Seek only: bounded entrypoints still read exactly the header bytes.
+        let file_len = reader.seek(SeekFrom::End(0))
+            .map_err(|e| bad(&format!("seek GGUF EOF: {e}")))?;
+        reader.seek(SeekFrom::Start(pos)).map_err(|e| bad(&format!("restore GGUF header cursor: {e}")))?;
+        if tensors.values().any(|info| info.ggml_type == GgmlType::F8_E4M3) {
+            let mut ordered = reader.vector::<&mut TensorInfo>(tensor_count)?;
+            ordered.extend(tensors.values_mut());
+            ordered.sort_unstable_by_key(|info| info.offset);
+            for i in 0..ordered.len() {
+                let next_offset = ordered.get(i + 1).map(|info| info.offset);
+                let end = match next_offset {
+                    Some(offset) => tensor_data_offset.checked_add(offset),
+                    None => Some(file_len),
+                };
+                let info = &mut ordered[i];
+                if info.ggml_type != GgmlType::F8_E4M3 { continue; }
+                let extent = tensor_data_offset.checked_add(info.offset)
+                    .zip(end).and_then(|(start,end)| end.checked_sub(start).filter(|_| end <= file_len));
+                let extent = extent.filter(|_| info.offset % alignment == 0
+                    && next_offset.map_or(true, |offset| offset % alignment == 0)).ok_or_else(|| {
+                    microscaling::layout_error(&info.name, 0, GgufType43Rejection::InvalidExtent)
+                })?;
+                let (kind, bytes) = microscaling::classify_type43(
+                    &info.name, &info.shape, extent, alignment, metadata.get(ENGRAM_ENCODING_KEY)
+                )?;
+                info.ggml_type = kind;
+                info.byte_len = bytes;
+            }
+        }
+
+        Ok(Parsed{metadata,tensors,tensor_data_offset,file_len,alignment,reader:reader.inner,usage:reader.usage})
 }
 #[cfg(test)]mod tests;

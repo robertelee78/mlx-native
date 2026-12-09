@@ -178,10 +178,10 @@ fn missing_tensor_header_sends_every_row_count_to_the_simdgroup_kernel() {
                 ggml_type,
                 m,
             );
-            assert_eq!(kernel, ggml_type.mm_kernel_name(), "{label}");
+            assert_eq!(kernel, ggml_type.mm_kernel_name().unwrap(), "{label}");
             let (forced_kernel, forced_bits) =
                 dense_mm(&device, &mut simdgroup, &simdgroup_policy(), ggml_type, m);
-            assert_eq!(forced_kernel, ggml_type.mm_kernel_name(), "{label}");
+            assert_eq!(forced_kernel, ggml_type.mm_kernel_name().unwrap(), "{label}");
             assert!(
                 bits == forced_bits,
                 "{label}: differs from the simdgroup kernel"
@@ -206,7 +206,7 @@ fn default_policy_dense_mm_encodes_on_this_device() {
                 ggml_type,
                 m,
             );
-            if kernel != ggml_type.mm_kernel_name() {
+            if kernel != ggml_type.mm_kernel_name().unwrap() {
                 continue;
             }
             fell_back += 1;

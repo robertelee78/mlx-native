@@ -18,6 +18,8 @@
 
 mod header;
 mod map_plan;
+mod microscaling;
+pub use microscaling::{GgufTensorStorageInfo, GgufType43Rejection, ENGRAM_ENCODING_KEY};
 pub use header::{GgufHeaderLimits,GgufHeaderUsage};
 pub use map_plan::{GgufMappedTensorPlan,GgufMappedSegmentPlan,GgufTensorViewPlan};
 
@@ -82,11 +84,13 @@ const GGML_TYPE_Q4_K: u32 = 12;
 const GGML_TYPE_Q5_K: u32 = 13;
 const GGML_TYPE_Q6_K: u32 = 14;
 const GGML_TYPE_IQ2_XXS: u32 = 16;
-const GGML_TYPE_I16: u32 = 17;
+const GGML_TYPE_I16: u32 = 25;
 const GGML_TYPE_IQ4_NL: u32 = 20;
 const GGML_TYPE_IQ4_XS: u32 = 23;
 const GGML_TYPE_I32: u32 = 26;
 const GGML_TYPE_BF16: u32 = 30;
+const GGML_TYPE_MXFP4: u32 = 39;
+const GGML_TYPE_COLLIDING_FP8: u32 = 43;
 
 /// IQ4_NL non-linear codebook constants. 16 signed entries selected by
 /// 4-bit indices in `block_iq4_nl::qs`. Verified byte-equal with
@@ -173,6 +177,9 @@ pub struct GgufFile {
     tensors: HashMap<String, TensorInfo>,
     /// Absolute byte offset in the file where tensor data begins.
     tensor_data_offset: u64,
+    /// File length observed by the retained-FD header parser.
+    file_len: u64,
+    alignment: u64,
     reader: Mutex<BufReader<std::fs::File>>,
     bounded_header_usage:Option<GgufHeaderUsage>,
 }
@@ -411,6 +418,10 @@ fn ggml_type_from_u32(id: u32) -> Result<GgmlType> {
         GGML_TYPE_IQ4_XS => Ok(GgmlType::IQ4_XS),
         GGML_TYPE_I32 => Ok(GgmlType::I32),
         GGML_TYPE_BF16 => Ok(GgmlType::BF16),
+        GGML_TYPE_MXFP4 => Ok(GgmlType::MXFP4),
+        GGML_TYPE_COLLIDING_FP8 => Err(MlxError::GgufParseError(
+            "wire 43 requires tensor extent and encoding-marker classification".into(),
+        )),
         other => Err(MlxError::GgufParseError(format!(
             "unsupported GGML type ID {other}"
         ))),
@@ -1357,6 +1368,7 @@ fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Re
         GgmlType::IQ4_NL => dequantize_iq4_nl(data, output),
         GgmlType::IQ4_XS => dequantize_iq4_xs(data, output),
         GgmlType::IQ2_XXS => dequantize_iq2_xxs(data, output),
+        GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => microscaling::decode(data, ggml_type, output),
     }
 }
 
@@ -1395,7 +1407,7 @@ impl GgufFile {
             .map_err(|e| MlxError::IoError(format!("seek GGUF file start: {e}")))?;
         let parsed = header::parse(BufReader::new(file), None)?;
         Ok(Self {metadata:parsed.metadata,tensors:parsed.tensors,
-            tensor_data_offset:parsed.tensor_data_offset,reader:Mutex::new(parsed.reader),
+            tensor_data_offset:parsed.tensor_data_offset,file_len:parsed.file_len,alignment:parsed.alignment,reader:Mutex::new(parsed.reader),
             bounded_header_usage:None})
     }
 
@@ -1407,7 +1419,7 @@ impl GgufFile {
             .map_err(|e|MlxError::IoError(format!("seek GGUF file start: {e}")))?;
         let parsed=header::parse(file,Some(limits))?;
         Ok(Self{metadata:parsed.metadata,tensors:parsed.tensors,
-            tensor_data_offset:parsed.tensor_data_offset,
+            tensor_data_offset:parsed.tensor_data_offset,file_len:parsed.file_len,alignment:parsed.alignment,
             reader:Mutex::new(BufReader::new(parsed.reader)),bounded_header_usage:Some(parsed.usage)})
     }
 
@@ -1450,6 +1462,23 @@ impl GgufFile {
     /// Look up info for a specific tensor by name.
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name)
+    }
+
+    /// Original wire identity and extent to the next tensor offset or EOF.
+    /// This is header-only bookkeeping: no tensor is read, mapped or made resident.
+    pub fn tensor_storage_info(&self, name: &str) -> Result<Option<GgufTensorStorageInfo>> {
+        let Some(info) = self.tensors.get(name) else { return Ok(None); };
+        let data_len = self.file_len.checked_sub(self.tensor_data_offset)
+            .ok_or_else(|| MlxError::GgufParseError("tensor data starts past EOF".into()))?;
+        let end = self.tensors.values().filter(|next| next.offset > info.offset)
+            .map(|next| next.offset).min().unwrap_or(data_len);
+        let extent_bytes = end.checked_sub(info.offset).filter(|_| end <= data_len)
+            .ok_or_else(|| MlxError::GgufParseError(format!("tensor '{}' extent exceeds EOF", info.name)))?;
+        Ok(Some(GgufTensorStorageInfo {
+            wire_type_id: microscaling::wire_type_id(info.ggml_type),
+            extent_bytes,
+            alignment: self.alignment,
+        }))
     }
 
     /// Number of tensors in the file.
@@ -1760,6 +1789,9 @@ impl GgufFile {
             | GgmlType::I16
             | GgmlType::Q5_1
             | GgmlType::IQ4_NL
+            | GgmlType::MXFP4
+            | GgmlType::MXFP8
+            | GgmlType::F8_E4M3
             // ADR-033 §Pi 2026-05-22 — IQ4_XS uses the same opaque-U8
             // on-device storage as the other quantized blocks; the
             // Metal matmul kernel reads them directly. (Kernel port:
@@ -2021,6 +2053,9 @@ fn raw_tensor_dtype(ggml_type: GgmlType) -> DType {
         | GgmlType::I16
         | GgmlType::Q5_1
         | GgmlType::IQ4_NL
+        | GgmlType::MXFP4
+        | GgmlType::MXFP8
+        | GgmlType::F8_E4M3
         | GgmlType::IQ4_XS
         | GgmlType::IQ2_XXS => DType::U8,
     }
