@@ -173,6 +173,20 @@ typedef struct {
     uint8_t qs[QK4_0 / 2];  // 16 bytes
 } block_iq4_nl;
 
+// GGML wire 39: one E8M0 scale and 32 E2M1 codes (17 bytes).
+typedef struct {
+    uint8_t e;
+    uint8_t qs[16];
+} block_mxfp4;
+
+constant int8_t mxfp4_doubled[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+inline float mxfp4_half_scale(uint8_t e) {
+    return as_type<float>(e < 2 ? (0x00200000u << e) : (uint(e - 1) << 23));
+}
+
 // IQ4_NL non-linear codebook (frozen by the GGUF format).
 // Any drift breaks every IQ4_NL GGUF on disk; do not edit without
 // updating the host-side `KVALUES_IQ4_NL` in src/gguf/mod.rs in lock-step.
@@ -1324,6 +1338,57 @@ kernel void kernel_mul_mv_id_iq4_nl_f32(
         if (tiisg == 0 && first_row + row < p.ne01) {
             dst[output_row * p.ne0 + first_row + row] = tot;
         }
+    }
+}
+
+// Same 16-block lane partition and four rows per SIMD group as IQ4_NL.
+// Decode in F32 before reduction; never round the E8M0 scale to half.
+kernel void kernel_mul_mv_id_mxfp4_f32(
+    device const char * src0 [[buffer(0)]],
+    device const float * src1 [[buffer(1)]],
+    device float * dst [[buffer(2)]],
+    device const uint * ids [[buffer(3)]],
+    constant GgmlMatvecIdParams & p [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]]
+) {
+    const int output_row = tgpig.y;
+    if (output_row >= p.ne1) return;
+    const uint expert_id = ids[output_row];
+    const int first_row = (tgpig.x * N_SIMDGROUP + sgitg) * N_DST;
+    if (poison_invalid_expert_id(
+            dst, p, expert_id, output_row, first_row, N_DST, tiisg == 0)) return;
+    const int nb = p.ne00 / 32;
+    device const block_mxfp4 * x = (device const block_mxfp4 *)(
+        src0 + expert_id * p.expert_stride);
+    device const float * y = src1 + (output_row / p.top_k) * p.ne10;
+    const int ix = tiisg / 2;
+    const int il = (tiisg % 2) * 8;
+    float sums[N_DST] = {0.f};
+    for (int ib = ix; ib < nb; ib += 16) {
+        float yl[16];
+        for (int i = 0; i < 8; ++i) {
+            yl[i] = y[ib * 32 + il + i];
+            yl[i + 8] = y[ib * 32 + il + i + 16];
+        }
+        for (int row = 0; row < N_DST; ++row) {
+            if (first_row + row >= p.ne01) continue;
+            device const block_mxfp4 * b = x + (first_row + row) * nb + ib;
+            const float d = mxfp4_half_scale(b->e);
+            float dot = 0.f;
+            for (int i = 0; i < 8; ++i) {
+                const uint q = b->qs[il + i];
+                dot += yl[i] * float(mxfp4_doubled[q & 15]);
+                dot += yl[i + 8] * float(mxfp4_doubled[q >> 4]);
+            }
+            sums[row] += d * dot;
+        }
+    }
+    for (int row = 0; row < N_DST; ++row) {
+        const float sum = simd_sum(sums[row]);
+        if (tiisg == 0 && first_row + row < p.ne01)
+            dst[output_row * p.ne0 + first_row + row] = sum;
     }
 }
 

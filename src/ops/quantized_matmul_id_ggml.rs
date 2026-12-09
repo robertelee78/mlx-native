@@ -149,8 +149,9 @@ impl GgmlType {
             // ADR-022 Phase 1 —Q5_1 / IQ4_NL mv_id ports.
             GgmlType::Q5_1 => "kernel_mul_mv_id_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mv_id_iq4_nl_f32",
+            GgmlType::MXFP4 => "kernel_mul_mv_id_mxfp4_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+            | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mv" });
             }
             // ADR-033 §Pi Task #16 SHIPPED 2026-05-22 — mirrors IQ4_NL
@@ -180,8 +181,9 @@ impl GgmlType {
             // ADR-022 Phase 1 —Q5_1 / IQ4_NL mm_id ported.
             GgmlType::Q5_1 => "kernel_mul_mm_id_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32",
+            GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+            | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mm" });
             }
             // ADR-033 §Pi Task #20 — IQ4_XS mm_id ported (simdgroup MMA
@@ -210,8 +212,9 @@ impl GgmlType {
             // ADR-022 Phase 1 —Q5_1 / IQ4_NL tensor-API mm_id ported.
             GgmlType::Q5_1 => "kernel_mul_mm_id_q5_1_tensor_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32",
+            GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+            | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_tensor_mm" });
             }
             // ADR-033 §Pi Task #20 tensor-API — IQ4_XS tensor-API mm_id
@@ -238,8 +241,9 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32_c",
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_f32_c",
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32_c",
+            GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+            | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_mm" });
             }
         })
@@ -260,8 +264,9 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32_c",
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_tensor_f32_c",
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32_c",
+            GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+            | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_tensor_mm" });
             }
         })
@@ -271,8 +276,8 @@ impl GgmlType {
 #[inline]
 fn has_mm_id_map0(top_k: u32) -> bool {
     // Exact template set used by the production models currently supported:
-    // top-k 6 is DeepSeek-V4; 1 and 8 retain the existing Gemma/Qwen paths.
-    matches!(top_k, 1 | 6 | 8)
+    // Top-3 serves DSpark; the original top-1/6/8 instantiations are unchanged.
+    matches!(top_k, 1 | 3 | 6 | 8)
 }
 
 fn required_expert_weight_bytes(
@@ -1619,7 +1624,7 @@ fn dispatch_id_mv(
         | GgmlType::IQ4_NL
         // ADR-033 §Pi Task #16 — IQ4_XS mv_id mirrors IQ4_NL's
         // (N_SIMDGROUP=2, N_DST=4, NWG=2) launch geometry.
-        | GgmlType::IQ4_XS => (8u64, 8u64, 8usize),
+        | GgmlType::IQ4_XS | GgmlType::MXFP4 => (8u64, 8u64, 8usize),
         GgmlType::Q2_K => (2u64, 32u64, 8usize),
         GgmlType::Q3_K => (2u64, 32u64, 4usize),
         // Q4_K, Q5_K, and Q6_K all use the 2-row-per-threadgroup (2, 32)
@@ -1632,7 +1637,6 @@ fn dispatch_id_mv(
         | GgmlType::F16
         | GgmlType::BF16
         | GgmlType::I16
-        | GgmlType::MXFP4
         | GgmlType::MXFP8
         | GgmlType::F8_E4M3
         | GgmlType::I32 => {
@@ -3013,6 +3017,7 @@ fn encode_legacy_map0(
 ) -> Result<()> {
     let map0_kernel_name = match params.top_k {
         1 => "kernel_mul_mm_id_map0_ne20_1",
+        3 => "kernel_mul_mm_id_map0_ne20_3",
         6 => "kernel_mul_mm_id_map0_ne20_6",
         8 => "kernel_mul_mm_id_map0_ne20_8",
         other => {
@@ -3576,6 +3581,7 @@ fn encode_compact_map0(
 ) -> Result<()> {
     let kernel_name = match params.top_k {
         1 => "kernel_mul_mm_id_map0c_ne20_1",
+        3 => "kernel_mul_mm_id_map0c_ne20_3",
         6 => "kernel_mul_mm_id_map0c_ne20_6",
         8 => "kernel_mul_mm_id_map0c_ne20_8",
         other => {
@@ -3685,12 +3691,13 @@ fn dispatch_id_mm_with_layout(
         | GgmlType::Q5_1
         | GgmlType::IQ4_NL
         | GgmlType::IQ4_XS
-        | GgmlType::IQ2_XXS => {}
+        | GgmlType::IQ2_XXS
+        | GgmlType::MXFP4 => {}
         other => {
-            return Err(MlxError::InvalidArgument(format!(
-                "dispatch_id_mm_for_test does not support {:?}",
-                other
-            )));
+            return Err(MlxError::UnsupportedGgmlOperation {
+                ggml_type: other,
+                operation: "expert_mm",
+            });
         }
     }
     if params.n_tokens == 0
@@ -3732,7 +3739,7 @@ fn dispatch_id_mm_with_layout(
     // P3b-tensor.2 — added ne20_1 alongside ne20_8 (Gemma 4 MoE down).
     if !has_mm_id_map0(params.top_k) {
         return Err(MlxError::InvalidArgument(format!(
-            "dispatch_id_mm_for_test: top_k {} has no map0 instantiation (need 1, 6, or 8)",
+            "dispatch_id_mm_for_test: top_k {} has no map0 instantiation (need 1, 3, 6, or 8)",
             params.top_k
         )));
     }

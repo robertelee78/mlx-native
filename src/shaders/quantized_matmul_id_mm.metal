@@ -190,6 +190,21 @@ typedef struct {
     uint16_t qs[QK_K/8];
 } block_iq2_xxs;
 
+typedef struct { uint8_t e; uint8_t qs[16]; } block_mxfp4;
+constant int8_t mxfp4_doubled_mm[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+template <typename type4x4>
+void dequantize_mxfp4(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
+    const uint e = xb->e;
+    const float d = as_type<float>(e < 2 ? (0x00200000u << e) : ((e - 1) << 23));
+    for (int i = 0; i < 16; ++i) {
+        const uint q = (xb->qs[i] >> (4 * il)) & 15;
+        reg[i / 4][i % 4] = d * float(mxfp4_doubled_mm[q]);
+    }
+}
+
 // BEGIN GENERATED iq2xxs
 // Generated from src/quant/iq_tables.rs by tests/iq_tables.rs
 // (MLX_BLESS_IQ_TABLES=1). Do not edit by hand.
@@ -655,6 +670,12 @@ kernel void hf2q_mul_mm_id_map0_impl<1>(
     device const char *, device char *, device char *,
     threadgroup char *, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_map0_ne20_3")]]
+kernel void hf2q_mul_mm_id_map0_impl<3>(
+    constant GgmlMatmulIdMm_Map0Params &,
+    device const char *, device char *, device char *,
+    threadgroup char *, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_map0_ne20_6")]]
 kernel void hf2q_mul_mm_id_map0_impl<6>(
     constant GgmlMatmulIdMm_Map0Params &,
@@ -922,6 +943,12 @@ kernel void hf2q_mul_mm_id_map0c_impl(
 
 template [[host_name("kernel_mul_mm_id_map0c_ne20_1")]]
 kernel void hf2q_mul_mm_id_map0c_impl<1>(
+    constant GgmlMatmulIdMm_Map0cParams &,
+    device const char *, device char *, device char *,
+    threadgroup char *, ushort, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_map0c_ne20_3")]]
+kernel void hf2q_mul_mm_id_map0c_impl<3>(
     constant GgmlMatmulIdMm_Map0cParams &,
     device const char *, device char *, device char *,
     threadgroup char *, ushort, ushort, ushort, ushort);
@@ -1372,6 +1399,12 @@ kernel void hf2q_mul_mm_id_impl<block_iq2_xxs, QK_NL, dequantize_iq2_xxs>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_mxfp4_f32")]]
+kernel void hf2q_mul_mm_id_impl<block_mxfp4, 2, dequantize_mxfp4>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 // ADR-063 P2 — compact-schedule (`_c`) instantiations of every mm_id type.
 template [[host_name("kernel_mul_mm_id_q4_0_f32_c")]]
 kernel void hf2q_mul_mm_id_impl<block_q4_0, 2, dequantize_q4_0, true>(
@@ -1441,6 +1474,12 @@ kernel void hf2q_mul_mm_id_impl<block_iq4_xs, QK_NL, dequantize_iq4_xs, true>(
 
 template [[host_name("kernel_mul_mm_id_iq2_xxs_f32_c")]]
 kernel void hf2q_mul_mm_id_impl<block_iq2_xxs, QK_NL, dequantize_iq2_xxs, true>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_mxfp4_f32_c")]]
+kernel void hf2q_mul_mm_id_impl<block_mxfp4, 2, dequantize_mxfp4, true>(
     constant GgmlMatmulIdMm_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
