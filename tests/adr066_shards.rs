@@ -687,3 +687,6 @@ fn excluded_shared_page_tensor_creates_no_view_allocation_or_residency_entry() {
     fs::remove_file(&path).unwrap();
     assert_eq!(included.as_logical_slice::<f32>().unwrap(), [3.5]);
 }
+
+#[path = "common/adr066_shard_owners.rs"]
+mod retained_shard_owners;
