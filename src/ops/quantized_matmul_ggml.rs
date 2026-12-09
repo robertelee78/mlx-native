@@ -244,9 +244,9 @@ pub enum GgmlType {
     Q5_K,
     /// 6-bit super-block quantization. 256 values per block, 210 bytes per block.
     Q6_K,
-    /// 16-bit signed integer (1 element per block, 2 bytes per block).
-    /// Recognized for GGUF header parsing; dequant depends on per-tensor
-    /// scale metadata (ADR-013 Decision 12). No matmul kernel.
+    /// 16-bit signed integer (canonical GGML wire ID 25).
+    /// One element per two-byte block, decoded by numeric cast to F32.
+    /// Control/storage type; no matmul kernel.
     I16,
     /// 32-bit signed integer (GGML type ID 26). Used by DeepSeek-V4 hash
     /// router tables; loaded as raw `DType::I32`, not a matmul weight.
@@ -273,6 +273,15 @@ pub enum GgmlType {
     /// plus expert-routed `mv_id`/`mm_id` kernels; no dense kernel.
     #[serde(rename = "iq2_xxs")]
     IQ2_XXS,
+    /// E2M1 codes and E8M0 scale, wire 39: 17 bytes per 32 values.
+    #[serde(rename = "mxfp4")]
+    MXFP4,
+    /// Marked fork wire 43: one E8M0 scale and 32 E4M3 codes.
+    #[serde(rename = "mxfp8")]
+    MXFP8,
+    /// Unscaled E4M3, upstream wire 43: one byte per value.
+    #[serde(rename = "f8_e4m3")]
+    F8_E4M3,
 }
 
 impl GgmlType {
@@ -296,6 +305,8 @@ impl GgmlType {
             GgmlType::IQ4_NL => QK4_NL,
             GgmlType::IQ4_XS => QK6_K, // super-block size = QK_K = 256
             GgmlType::IQ2_XXS => QK6_K,
+            GgmlType::MXFP4 | GgmlType::MXFP8 => 32,
+            GgmlType::F8_E4M3 => 1,
         }
     }
 
@@ -319,16 +330,20 @@ impl GgmlType {
             GgmlType::IQ4_NL => BLOCK_IQ4_NL_BYTES,
             GgmlType::IQ4_XS => BLOCK_IQ4_XS_BYTES,
             GgmlType::IQ2_XXS => BLOCK_IQ2_XXS_BYTES,
+            GgmlType::MXFP4 => 17,
+            GgmlType::MXFP8 => 33,
+            GgmlType::F8_E4M3 => 1,
         }
     }
 
     /// Metal kernel function name for the matrix-vector (mv) kernel
     /// — used for `m <= MM_ROUTING_THRESHOLD`.
-    pub(crate) fn kernel_name(self) -> &'static str {
-        match self {
+    pub(crate) fn kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             // Scalar/non-quantized types are not applicable to this dispatch.
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mv" });
             }
             GgmlType::Q4_0 => "kernel_mul_mv_q4_0_f32",
             GgmlType::Q5_0 => "kernel_mul_mv_q5_0_f32",
@@ -349,19 +364,20 @@ impl GgmlType {
             // kernel via tests/iq4_xs_metal_parity.rs.
             GgmlType::IQ4_XS => "kernel_mul_mv_iq4_xs_f32",
             // ADR-066 N-IQ2XXS: expert-routed kernels only; no dense mv.
-            GgmlType::IQ2_XXS => "unsupported",
-        }
+            GgmlType::IQ2_XXS => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mv" }),
+        })
     }
 
     /// Metal kernel function name for the matrix-matrix (mm) kernel
     /// — used for `m > MM_ROUTING_THRESHOLD`.  Peer port of the
     /// `kernel_mul_mm_<qtype>_f32` template (ADR-011 Phase 3).
-    pub(crate) fn mm_kernel_name(self) -> &'static str {
-        match self {
+    pub(crate) fn mm_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             // ADR-022 Phase 2 — Q5_K dense mm ported.
             // ADR-022 Phase 3 — Q4_K dense mm ported.
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mm" });
             }
             GgmlType::Q2_K => "kernel_mul_mm_q2_K_f32",
             GgmlType::Q3_K => "kernel_mul_mm_q3_K_f32",
@@ -374,20 +390,21 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_iq4_nl_f32",
             // ADR-033 §Pi 2026-05-22 — Metal mm kernel port pending (Task #16).
-            GgmlType::IQ4_XS | GgmlType::IQ2_XXS => "unsupported",
-        }
+            GgmlType::IQ4_XS | GgmlType::IQ2_XXS => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mm" }),
+        })
     }
 
     /// Metal kernel function name for the tensor-API matrix-matrix
     /// variant (ADR-011 Phase 3 Wave P3b-tensor).  On M3+ this path uses
     /// `mpp::tensor_ops::matmul2d<>` which hits the hardware tensor cores
     /// for 2-3× the FLOP throughput of the simdgroup MMA variant.
-    pub(crate) fn mm_tensor_kernel_name(self) -> &'static str {
-        match self {
+    pub(crate) fn mm_tensor_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
             // ADR-022 Phase 2: Q5_K tensor mm landed.
             // ADR-022 Phase 3: Q4_K tensor mm landed.
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_mm" });
             }
             GgmlType::Q2_K => "kernel_mul_mm_q2_K_tensor_f32",
             GgmlType::Q3_K => "kernel_mul_mm_q3_K_tensor_f32",
@@ -400,18 +417,19 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_q5_1_tensor_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_iq4_nl_tensor_f32",
             // ADR-033 §Pi 2026-05-22 — Metal tensor mm port pending (Task #16).
-            GgmlType::IQ4_XS | GgmlType::IQ2_XXS => "unsupported",
-        }
+            GgmlType::IQ4_XS | GgmlType::IQ2_XXS => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_mm" }),
+        })
     }
 
     /// ADR-029 H28-A — V2 large-tile tensor mm-kernel names.
     /// 64 (M tile) × 128 (N tile) output tile, direct-device B-read (no
     /// shmem staging), 4 simdgroups.  Peer port of the modern tensor
     /// kernel layout.
-    pub(crate) fn mm_tensor_v2_kernel_name(self) -> &'static str {
-        match self {
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => {
-                "unsupported"
+    pub(crate) fn mm_tensor_v2_kernel_name(self) -> Result<&'static str> {
+        Ok(match self {
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_v2_mm" });
             }
             GgmlType::Q2_K => "kernel_mul_mm_q2_K_tensor_v2_f32",
             GgmlType::Q3_K => "kernel_mul_mm_q3_K_tensor_v2_f32",
@@ -424,8 +442,8 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_q5_1_tensor_v2_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_iq4_nl_tensor_v2_f32",
             // ADR-033 §Pi 2026-05-22 — Metal tensor-v2 mm port pending (Task #16).
-            GgmlType::IQ4_XS | GgmlType::IQ2_XXS => "unsupported",
-        }
+            GgmlType::IQ4_XS | GgmlType::IQ2_XXS => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_v2_mm" }),
+        })
     }
 }
 
@@ -1908,7 +1926,7 @@ fn dispatch_mv_batched(
     } else if use_q8_0_nr2 {
         "kernel_mul_mv_q8_0_f32_nr2"
     } else {
-        params.ggml_type.kernel_name()
+        params.ggml_type.kernel_name()?
     };
     // ADR-029 H93: PSO-specialize batch divisors (ne12/r2/r3) at
     // function-constant slots 700/701/702. Peer-grounded port.
@@ -2640,11 +2658,11 @@ fn dispatch_mm_impl(
     let mut kernel_name = if use_q4_short_tile {
         DenseQ4Route::Tensor64x32.kernel_name()
     } else if use_v2_large_tile {
-        params.ggml_type.mm_tensor_v2_kernel_name()
+        params.ggml_type.mm_tensor_v2_kernel_name()?
     } else if use_tensor {
-        params.ggml_type.mm_tensor_kernel_name()
+        params.ggml_type.mm_tensor_kernel_name()?
     } else {
-        params.ggml_type.mm_kernel_name()
+        params.ggml_type.mm_kernel_name()?
     };
     let pipeline = match registry.get_pipeline_with_constants(
         kernel_name,
@@ -2658,7 +2676,7 @@ fn dispatch_mm_impl(
             // successful activation, an unexpected lookup failure must not
             // make a request less executable than the compatibility path.
             use_q4_short_tile = false;
-            kernel_name = params.ggml_type.mm_tensor_v2_kernel_name();
+            kernel_name = params.ggml_type.mm_tensor_v2_kernel_name()?;
             registry.get_pipeline_with_constants(
                 kernel_name,
                 device.metal_device(),

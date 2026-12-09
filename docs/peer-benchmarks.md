@@ -32,6 +32,34 @@ pinned reference commit", it is one of:
 | `f9e832c10e9444cb168ddcb579cc62c154f3068b` | Q3_K kernel port |
 | `da4495332` | ADR-029 iter-162 H93 peer-grounded Q-kernel port |
 | `6ea215d17` | flash-attn / mat-vec peer ports |
+| `3c809f44383bcebc318b8cddd8c6d11aaa861e9b` | ADR-066 baseline MXFP4 and F8_E4M3 scalar decoding (reference A) |
+| `4c4de092d03c1be09101c03adde849b0d7a93a40` | ADR-066 fork MXFP8 scalar decoding (reference B) |
+
+### ADR-066 baseline storage provenance
+
+The baseline CPU storage codecs and `tests/support/storage_reference.c`
+derive from the MIT-licensed scalar/dequantization routines in:
+
+- Reference A: [ggml-org/llama.cpp at `3c809f4`](https://github.com/ggml-org/llama.cpp/tree/3c809f44383bcebc318b8cddd8c6d11aaa861e9b/ggml/src).
+  `ggml-impl.h` SHA256 `c84c8f9e3c246504602f5cd388ba54e36691e46bf150e4d70ae857bb823c985f`;
+  `ggml-quants.c` SHA256 `bcda33625707fdfcb1367cdd2bb1a2f017430162ec9623abc84ad17459698f73`.
+- Reference B: [unslothai/llama.cpp at `4c4de09`](https://github.com/unslothai/llama.cpp/tree/4c4de092d03c1be09101c03adde849b0d7a93a40/ggml/src).
+  `ggml-impl.h` SHA256 `7bb6f965854445fc53206300931e5b45bbea8e878f2858a858995720f300fd31`;
+  `ggml-quants.c` SHA256 `bfb2b340b80c0f4e5772ca5594325ef2ed576d99b3a23e3d84777e21c3a737d9`.
+
+The legal notice is `LICENSE-MIT-llamacpp`. The independent C fixture generator
+retains these revisions and hashes. Its deterministic 545-record fixture covers
+all FP8 codes, all E8M0 scales and seeded blocks. MXFP4's half-scale construction
+and the fork MXFP8 `0xff` NaN scale remain deliberately distinct. These are
+storage contracts, not converter source-value admission or execution support.
+
+Reproduce the fixture without a model or Metal device:
+
+```sh
+clang -std=c11 -O0 tests/support/storage_reference.c -o /tmp/storage-reference
+/tmp/storage-reference > /tmp/adr066-storage.txt
+cmp /tmp/adr066-storage.txt tests/fixtures/adr066_storage.txt
+```
 
 ## Structural diff — MoE matmul (from the 2026-04-27 W-5b.13 audit)
 

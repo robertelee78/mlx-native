@@ -376,7 +376,7 @@ fn i16_dequant_via_mlx_native_matches_simple_cast() {
         bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
     }
 
-    // Build minimal GGUF with type=17 (I16), shape=[5].
+    // Build minimal GGUF with canonical type=25 (I16), shape=[5].
     let mut buf = Vec::new();
     buf.extend_from_slice(b"GGUF");
     buf.extend_from_slice(&3u32.to_le_bytes());
@@ -387,7 +387,7 @@ fn i16_dequant_via_mlx_native_matches_simple_cast() {
     buf.extend_from_slice(name.as_bytes());
     buf.extend_from_slice(&1u32.to_le_bytes());
     buf.extend_from_slice(&5u64.to_le_bytes());
-    buf.extend_from_slice(&17u32.to_le_bytes()); // I16
+    buf.extend_from_slice(&25u32.to_le_bytes()); // I16
     buf.extend_from_slice(&0u64.to_le_bytes());
     while buf.len() % 32 != 0 {
         buf.push(0);

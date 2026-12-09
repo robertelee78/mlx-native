@@ -79,6 +79,21 @@ pub enum MlxError {
     #[error("GGUF parse error: {0}")]
     GgufParseError(String),
 
+    /// Wire 43 has colliding formats; geometry and an optional marker must agree.
+    #[error("GGUF wire 43 tensor '{tensor}' extent {extent_bytes}: {reason:?}")]
+    GgufType43Layout {
+        tensor: String,
+        extent_bytes: u64,
+        reason: crate::gguf::GgufType43Rejection,
+    },
+
+    /// Storage is recognized, but this exact native operation has no kernel.
+    #[error("GGML operation {operation} is unsupported for {ggml_type:?}")]
+    UnsupportedGgmlOperation {
+        ggml_type: crate::ops::quantized_matmul_ggml::GgmlType,
+        operation: &'static str,
+    },
+
     /// A kernel family cannot run on this host and the entry point that was
     /// called has no other kernel to run instead.
     ///
