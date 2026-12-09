@@ -19,6 +19,8 @@
 mod header;
 mod map_plan;
 mod microscaling;
+mod rows;
+pub use rows::{GgufRowDecoder, GgufRowWorkspace, ENGRAM_ROW_WIDTH};
 pub use microscaling::{GgufTensorStorageInfo, GgufType43Rejection, ENGRAM_ENCODING_KEY};
 pub use header::{GgufHeaderLimits,GgufHeaderUsage};
 pub use map_plan::{GgufMappedTensorPlan,GgufMappedSegmentPlan,GgufTensorViewPlan};
