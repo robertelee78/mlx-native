@@ -188,7 +188,9 @@ fn main() {
         // long-context position encoding remains source-reference stable.
         // V4.1 activation quantization also requires IEEE rounding, signed
         // zero and subnormal behavior on both compilation origins.
-        if stem == "deepseek_tail_rope" || stem == "deepseek41_activation_quant" {
+        if stem == "deepseek_tail_rope" || stem == "deepseek41_activation_quant"
+            || stem == "deepseek41_vision"
+        {
             command.args([
                 "-fno-fast-math",
                 "-fmetal-math-mode=safe",

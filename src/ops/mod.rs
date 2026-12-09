@@ -16,6 +16,7 @@ pub mod deepseek41_compressor;
 pub mod deepseek41_indexer;
 pub mod deepseek41_moe_activation;
 pub mod deepseek41_moe_routing;
+pub mod deepseek41_vision;
 pub mod deepseek_activation_quant;
 pub mod deepseek_compressor;
 pub mod deepseek_hyper_connection;
