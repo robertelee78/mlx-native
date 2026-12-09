@@ -1,6 +1,6 @@
 //! Reused IQ storage kernels must resolve without the embedded metallib.
 //! A separate binary owns the environment switch before its first lookup.
-use mlx_native::{KernelPipelineOrigin, KernelRegistry, MlxDevice};
+use mlx_native::{KernelPipelineOrigin, KernelRegistry, MlxDevice, MlxError};
 use sha2::{Digest, Sha256};
 
 #[path = "support/expert_source_inputs.rs"]
@@ -57,6 +57,7 @@ fn baseline_iq_kernels_resolve_from_registered_source() {
             expert_source_inputs::EXPERT_TENSOR_MM_SOURCE,
         ),
     ];
+    let mut tensor_unavailable = Vec::new();
     for (name, source) in kernels {
         let (pipeline, label) = if name == "kernel_mul_mv_iq4_xs_f32" {
             (
@@ -71,7 +72,19 @@ fn baseline_iq_kernels_resolve_from_registered_source() {
         } else {
             (registry.get_pipeline(name, device.metal_device()), name)
         };
-        pipeline.unwrap_or_else(|error| panic!("{name} failed to resolve from source: {error}"));
+        match pipeline {
+            Ok(_) => {}
+            // Match the established runtime-source capability exception:
+            // old SDKs lack the optional header, not the portable IQ kernels.
+            Err(MlxError::ShaderCompilationError { message, .. })
+                if source.contains("#include <metal_tensor>")
+                    && message.contains("fatal error: 'metal_tensor' file not found") =>
+            {
+                tensor_unavailable.push(name);
+                continue;
+            }
+            Err(error) => panic!("{name} failed to resolve from source: {error}"),
+        }
         let identity = registry.pipeline_identity(label).unwrap();
         assert_eq!(
             identity.origin,
@@ -85,5 +98,16 @@ fn baseline_iq_kernels_resolve_from_registered_source() {
             "{name}"
         );
         assert!(identity.embedded_metallib_sha256.is_none(), "{name}");
+    }
+    #[cfg(mlx_native_has_metal_tensor_artifact)]
+    assert!(
+        tensor_unavailable.is_empty(),
+        "tensor artifact present but runtime compile refused: {tensor_unavailable:?}"
+    );
+    if !tensor_unavailable.is_empty() {
+        eprintln!(
+            "optional <metal_tensor> capability unavailable; source resolved but not compiled for: {}",
+            tensor_unavailable.join(", ")
+        );
     }
 }
