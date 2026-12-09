@@ -441,13 +441,14 @@ fn quantized_matmul_type(ggml_type: GgmlType) -> bool {
             | GgmlType::IQ4_NL
             | GgmlType::IQ4_XS
             | GgmlType::IQ2_XXS
+            | GgmlType::MXFP4
     )
 }
 
 /// Block types whose only native kernels are expert-routed (`mv_id`/`mm_id`).
-/// ADR-066 N-IQ2XXS ships no dense IQ2_XXS mv or mm kernel.
+/// IQ2_XXS and MXFP4 ship no dense mv or mm kernel.
 fn expert_only_type(ggml_type: GgmlType) -> bool {
-    ggml_type == GgmlType::IQ2_XXS
+    matches!(ggml_type, GgmlType::IQ2_XXS | GgmlType::MXFP4)
 }
 
 fn dense_kernel_missing(request: &GgmlCapabilityRequest) -> Option<GgmlCapability> {
@@ -570,7 +571,15 @@ fn validate_common(request: &GgmlCapabilityRequest) -> Option<GgmlCapability> {
             "M, N, and K must all be non-zero",
         ));
     }
-    if matches!(request.ggml_type, GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3) {
+    let mxfp4_expert = request.ggml_type == GgmlType::MXFP4
+        && matches!(request.invocation,
+            GgmlInvocation::ExpertAutoAllocated { .. }
+            | GgmlInvocation::ExpertForceMv { .. }
+            | GgmlInvocation::ExpertPooled { .. }
+            | GgmlInvocation::ExpertPooledPair { .. }
+            | GgmlInvocation::ExpertPooledSlottedReusingSchedule { .. });
+    if matches!(request.ggml_type, GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3)
+        && !mxfp4_expert {
         return Some(GgmlCapability::unsupported(
             request,
             GgmlRejectionCode::UnsupportedOperation,
@@ -1117,7 +1126,7 @@ pub(crate) fn plan_expert_auto_route(
     force_mv: bool,
     routing: &GgmlRoutingPolicy,
 ) -> ExpertAutoPlan {
-    if !force_mv && n_tokens > routing.expert_mm_threshold && matches!(top_k, 1 | 6 | 8) && k >= 32
+    if !force_mv && n_tokens > routing.expert_mm_threshold && matches!(top_k, 1 | 3 | 6 | 8) && k >= 32
     {
         ExpertAutoPlan::Mm
     } else {
@@ -1191,7 +1200,7 @@ fn expert(
             );
         }
     };
-    let has_map = matches!(shape.top_k, 1 | 6 | 8);
+    let has_map = matches!(shape.top_k, 1 | 3 | 6 | 8);
     let mm_eligible = plan_expert_auto_route(
         shape.n_tokens,
         shape.top_k,

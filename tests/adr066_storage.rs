@@ -523,6 +523,15 @@ fn every_operation_refuses_storage_without_a_kernel() {
                 embed_dim: 256,
             },
         ] {
+            // N2 admits only the ordinary expert entrypoints for MXFP4.
+            if kind == GgmlType::MXFP4 && matches!(invocation,
+                GgmlInvocation::ExpertAutoAllocated { .. }
+                | GgmlInvocation::ExpertForceMv { .. }
+                | GgmlInvocation::ExpertPooled { .. }
+                | GgmlInvocation::ExpertPooledPair { .. }
+                | GgmlInvocation::ExpertPooledSlottedReusingSchedule { .. }) {
+                continue;
+            }
             let decision = ggml_capability(GgmlCapabilityRequest {
                 schema_version: GGML_CAPABILITY_SCHEMA_VERSION,
                 invocation,

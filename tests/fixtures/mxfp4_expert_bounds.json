@@ -1,0 +1,49 @@
+{
+  "schema": "adr066-n2-primitive-proof-v1",
+  "work_key": "robertelee78/hf2q:ADR-066:N2",
+  "attempt": "v0135-n2-1",
+  "native_base": "04c6829da0e1186355f9a9d82ad557b9854d286b",
+  "frozen_before_first_metal_run": true,
+  "scope": "Native expert primitive closure only; not B6 full-forward or served qualification",
+  "geometry": {
+    "profiles": ["Main", "Dspark", "SyntheticMain", "SyntheticDspark"],
+    "main": {"experts":384,"top_k":6,"hidden":5120,"intermediate":2304},
+    "dspark": {"experts":128,"top_k":3,"hidden":5120,"intermediate":2304},
+    "directions": ["hidden_to_intermediate", "intermediate_to_hidden"],
+    "mv_tokens": [1,2,3,4,5,6,7,8,9,16,31,32,33,64,512,4096],
+    "mm_tokens": [33,47,48,49,63,64,512,4096],
+    "mm_tile": {"n":64,"m":32,"k":32,"threads":128,"shared_bytes":8192},
+    "schedules": ["UniformGrid", "CompactTiles"],
+    "mv": {"simdgroups":2,"rows_per_simdgroup":4,"threads":[8,8,1],"shared_bytes":0},
+    "compact_half_tiles": ["production", "disabled", "forced"]
+  },
+  "fixture_domain": {
+    "scale_byte_min":118,"scale_byte_max":125,
+    "decoded_weight_nonzero_min":0.0009765625,"decoded_weight_max_abs":1.5,
+    "input_min":-4,"input_max":4,"input_nonzero_min_abs":0.00006103515625,
+    "all_fp4_codes":true,"negative_zero_decodes_positive_zero":true,
+    "storage_oracle":"Existing independently generated adr066_storage.txt covers all 256 scale bytes and all 16 codes; finite-range matmul fixtures use the same CPU decoder",
+    "outside_domain":"No finite-relative-error claim for F16 staging overflow/underflow or FP32 overflow/subnormal products outside this declared fixture domain"
+  },
+  "bounds": {
+    "form":"abs(got - f64_dot) <= coefficient * sum(abs(f64(w)*f64(x)))",
+    "mv_coefficient":0.0003053,
+    "mm_coefficient":0.002,
+    "derivation":"F32 gamma(5120) = (5120*2^-24)/(1-5120*2^-24) < 0.0003053. MXFP4 fixture weights are exactly representable normal F16 values. Simdgroup MM stages weights in F16 and inputs in F32; tensor MM additionally rounds normal inputs to F16, relative error <= 2^-11. gamma(5120)*(1+2^-11)+2^-11 < 0.000795 < inherited 0.002 native IQ2XXS MM closure. MV's 16-term block sums, block scale and SIMD reduction have fewer rounding stages than gamma(5120). Bounds are fixed independently of candidate output.",
+    "bitwise":"Forced MV batch versus individual rows; compact versus uniform within the same numerical path; pair versus individual projections; slotted versus flattened within the same path; schedule reuse versus fresh schedule"
+  },
+  "edge_cases":["zero input","cancellation","low/high nibble","all signs and negative-zero code","expert zero and last","shared hot expert and idle experts","invalid expert ID poison","duplicate expert ID MM poison","padded expert stride","partial M tiles","slotted down input","paired gate/up single shared map","schedule reuse","both metallib origins"],
+  "source_anchors_sha256": {
+    "src/shaders/quantized_matmul_id_ggml.metal":"5813229b4e2e548b161a25221632d649c0a11c8ebf29e4eccade1f5ac4244d78",
+    "src/shaders/quantized_matmul_id_mm.metal":"2baf7a6544c412572fb0af59c6e017aab64d8b69cf00d81a9f09c3f8e05ea3a6",
+    "src/shaders/quantized_matmul_id_mm_tensor.metal":"bdc55e17bc7d27455e0fdb13fde15ddc743b657381e7e11863329fc5b57354b1",
+    "tests/iq2_xxs_deepseek.rs":"911a6e4469390f293132f7c2193206508f21dc2797e7a5af51f3137700d6e266",
+    "tests/support/deepseek_expert.rs":"ff8de4528113de9a36709a5c087cee8f6846445b5e4592655a337e49fd14f9c7",
+    "src/ops/deepseek41.rs":"3f2f222c607d043f0cbab6930026aad784ac0ec30f8691173034bc1e50b864bc",
+    "src/gguf/microscaling.rs":"32cb37e8591a71446127048d9722533b1a84701e1493451ca030849539e1cda4",
+    "tests/fixtures/adr066_storage.txt":"7c8515d314cc8f227096d5c3a0b02289b59488f561915237cb6e28443a04d49a",
+    "tests/support/storage_reference.c":"c7ba62c9d8b2935507c12f341cd838287129e55d6e40f5c64f95c220bc898713"
+  },
+  "oracle_reference":"3c809f44383bcebc318b8cddd8c6d11aaa861e9b; existing frozen scalar C bodies and fixture only, never production dependency",
+  "microbench":{"warmups":5,"samples":5,"calls_per_sample":4,"decode_tokens":[1,2,4],"prefill_tokens":[512,4096],"projections":["mv gate/up","mv down flattened","mm paired gate/up","mm slotted down"],"measurement":"wall microseconds per completed call, median/min/max; a pair call contains one map and two projections; source and binary/platform identities supplied by parent receipt"}
+}

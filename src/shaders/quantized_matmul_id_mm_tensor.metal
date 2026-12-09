@@ -135,6 +135,21 @@ typedef struct {
     uint16_t qs[QK_K/8];
 } block_iq2_xxs;
 
+typedef struct { uint8_t e; uint8_t qs[16]; } block_mxfp4;
+constant int8_t mxfp4_doubled_tensor[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+template <typename type4x4>
+void dq_mxfp4_id(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
+    const uint e = xb->e;
+    const float d = as_type<float>(e < 2 ? (0x00200000u << e) : ((e - 1) << 23));
+    for (int i = 0; i < 16; ++i) {
+        const uint q = (xb->qs[i] >> (4 * il)) & 15;
+        reg[i / 4][i % 4] = d * float(mxfp4_doubled_tensor[q]);
+    }
+}
+
 // BEGIN GENERATED iq2xxs
 // Generated from src/quant/iq_tables.rs by tests/iq_tables.rs
 // (MLX_BLESS_IQ_TABLES=1). Do not edit by hand.
@@ -832,6 +847,12 @@ kernel void hf2q_mul_mm_id_tensor_impl<block_iq2_xxs, QK_NL, dq_iq2_xxs_id>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_mxfp4_tensor_f32")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_mxfp4, 2, dq_mxfp4_id>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_q5_K_tensor_f32")]]
 kernel void hf2q_mul_mm_id_tensor_impl<block_q5_K, QK_NL, dq_q5_K_id>(
     constant GgmlMatmulIdMmTensor_MmParams &,
@@ -845,6 +866,12 @@ kernel void hf2q_mul_mm_id_tensor_impl<block_q4_K, QK_NL, dq_q4_K_id>(
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
 // ADR-063 P2 — compact-schedule (`_c`) instantiations of every mm_id type.
+template [[host_name("kernel_mul_mm_id_mxfp4_tensor_f32_c")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_mxfp4, 2, dq_mxfp4_id, true>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_q4_0_tensor_f32_c")]]
 kernel void hf2q_mul_mm_id_tensor_impl<block_q4_0, 2, dq_q4_0_id, true>(
     constant GgmlMatmulIdMmTensor_MmParams &,
