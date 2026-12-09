@@ -32,6 +32,6 @@ fn fixed(tensors:u64,metadata:u64)->Vec<u8>{let mut b=Vec::new();b.extend(GGUF_M
  let mut f=OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();let mut bytes=fixed(0,0);bytes.resize(32,0);bytes.extend(b"PAYLOAD_MUST_NOT_BE_READ");f.write_all(&bytes).unwrap();f.flush().unwrap();
  let mut l=limits();l.max_read_bytes=24;let parsed=GgufFile::from_file_with_limits(f,l).unwrap();assert_eq!(parsed.bounded_header_usage().unwrap().read_bytes,24);assert_eq!(parsed.tensor_data_offset(),32);
  // Inspect the retained underlying FD cursor, not BufReader's logical position.
- assert_eq!(parsed.reader.lock().unwrap().get_mut().stream_position().unwrap(),24);
+ assert_eq!((&parsed.sources[0].file).stream_position().unwrap(),24);
  drop(parsed);std::fs::remove_file(path).unwrap();
 }

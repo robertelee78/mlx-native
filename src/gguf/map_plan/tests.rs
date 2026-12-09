@@ -1,11 +1,11 @@
 use super::*;
 use std::io::Cursor;
-fn info(name:&str,offset:u64,bytes:usize)->TensorInfo{TensorInfo{name:name.into(),shape:vec![bytes/4],ggml_type:GgmlType::F32,offset,byte_len:bytes}}
+fn info(name:&str,offset:u64,bytes:usize)->TensorInfo{TensorInfo{name:name.into(),shape:vec![bytes/4],ggml_type:GgmlType::F32,offset,byte_len:bytes,shard_index:0}}
 fn file(infos:Vec<TensorInfo>,data_offset:u64)->GgufFile{
  // Host-only synthetic parsed directory; no Device/file contents needed for
  // the exact same production geometry function. No physical identity claim.
  let f=std::fs::File::open("/dev/null").unwrap();
- GgufFile{metadata:HashMap::new(),tensors:infos.into_iter().map(|i|(i.name.clone(),i)).collect(),tensor_data_offset:data_offset,file_len:0,alignment:32,reader:Mutex::new(BufReader::new(f)),bounded_header_usage:None}
+ GgufFile{metadata:HashMap::new(),tensors:infos.into_iter().map(|i|(i.name.clone(),i)).collect(),sources:vec![shards::Source{info:GgufShardInfo{index:0,path:None,tensor_data_offset:data_offset,file_len:0,alignment:32},file:f}],bounded_header_usage:None,excluded_tensors:HashSet::new()}
 }
 #[test]fn pure_plan_matches_production_ranges_prefix_tail_views_and_page_union(){
  let g=file(vec![info("third",12288,100),info("first",0,100),info("second",8192,100)],100);

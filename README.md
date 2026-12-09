@@ -41,6 +41,22 @@ Reach for **[candle](https://github.com/huggingface/candle)** instead if you nee
 
 **Active development, pre-1.0.** API may change between minor versions (`0.x.0 → 0.(x+1).0` signals breaking changes). Public functions and structs evolve as new model families are added. Patch versions (`0.x.y → 0.x.(y+1)`) are non-breaking.
 
+### Migrating to 0.27
+
+`gguf::TensorInfo` now records `shard_index`. Single-file struct literals
+must provide `shard_index: 0`; parsed split-set tensors retain their actual
+physical owner. `tensor_data_offset()` remains the first shard's offset,
+not a flattened address. Use `GgufFile::tensor_source(name).range()` for
+the tensor's absolute range in its owning retained source.
+
+`GgufFile::open` discovers and validates a complete set from its
+`-00001-of-NNNNN.gguf` entry. Configure `with_tensor_exclusions` before
+loading or mapping: excluded names refuse every Metal load/view path while
+bounded CPU reads remain available through `tensor_source`. Exclusions do
+not revoke previously obtained buffers. Storage plans report excluded
+logical bytes separately from page-rounded Metal roots; incidental shared
+pages remain charged, not credited as reclaimed memory.
+
 ### Migrating to 0.24
 
 Prepared Q4_K/Q6_K expert consumers now borrow opaque `GroupedM8ExpertPlanes`,
@@ -112,6 +128,12 @@ fixed here, and their cause and relevance to ordinary execution remain open.
 Unqualified experimental rewrites are not included in this release.
 
 ### Changelog — unreleased
+
+- **v0.27.0 / V4.1 native primitives** — adds MXFP4 expert MV/MM,
+  selected CPU table-row decoding, reference-exact BF16 activation
+  quantization, and split GGUF loading with named residency exclusions.
+  The public shard ownership field requires the minor-version migration
+  above. These capabilities do not admit or qualify a complete V4.1 model.
 
 - **v0.24.0 / canonical expert ownership** — a consuming, checked batch producer
   returns source-free completed Q4_K/Q6_K expert planes. Shared legacy arithmetic
@@ -288,6 +310,17 @@ BF16 source bits are preserved. Other formats use the canonical F32 decoder
 followed by BF16 round-to-nearest, ties-to-even. The CPU-only example
 `cargo run --release --locked --example engram_rows_cpu -- 98304 5 bytes`
 measures synthetic selected-row decoding, not SSD throughput or model serving.
+
+### V4.1 activation quantization
+
+`DeepSeek41ActivationQuantLayout` validates the format, row count and
+supported width for FP8 E4M3/E8M0 block-32, unrotated MXFP4 block-32, or
+compressed-KV FP4/E4M3 block-16. The encoded and in-place fake-quantization
+dispatches consume physical BF16 buffers with caller-owned output/status
+storage. Initialize the sticky U32 status to zero and inspect it after
+checked command completion; nonfinite input sets bit zero. Valid finite
+extrema retain the reference's reconstruction behavior, including infinity
+where applicable. Activation planes are not GGUF weight blocks.
 
 ## GPU operations
 

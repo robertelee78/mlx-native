@@ -186,7 +186,9 @@ fn main() {
         // diverge materially between Apple GPU generations at that range.
         // Keep this tiny, latency-insensitive kernel on precise FP32 math so
         // long-context position encoding remains source-reference stable.
-        if stem == "deepseek_tail_rope" {
+        // V4.1 activation quantization also requires IEEE rounding, signed
+        // zero and subnormal behavior on both compilation origins.
+        if stem == "deepseek_tail_rope" || stem == "deepseek41_activation_quant" {
             command.args([
                 "-fno-fast-math",
                 "-fmetal-math-mode=safe",

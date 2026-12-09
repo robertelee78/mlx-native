@@ -145,6 +145,10 @@ pub use residency::{
 pub use gguf::{GgufFile, GgufMappedTensorStoragePlan, MetadataValue, TensorInfo};
 
 // Re-export ops.
+pub use ops::deepseek41_activation_quant::{
+    dispatch_deepseek41_activation_fake_quant_bf16, dispatch_deepseek41_activation_quant_bf16,
+    DeepSeek41ActivationFormat, DeepSeek41ActivationQuantLayout,
+};
 pub use ops::dense_bf16_auto::{
     calibrate_dense_bf16_routes, dense_matmul_bf16_f32_auto,
     trace_dense_matmul_bf16_f32_auto, DenseBf16BaseShape, DenseBf16CalibrationBatchReceipt,

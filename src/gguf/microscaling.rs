@@ -42,7 +42,7 @@ pub(super) fn classify_type43(
     let marked = match marker {
         None => None,
         Some(MetadataValue::String(value)) => Some(match value.as_str() {
-            "mxfp8" => GgmlType::MXFP8,
+            "mxfp8" | "mxfp8_e4m3_e8m0_32" => GgmlType::MXFP8,
             "f8_e4m3" => GgmlType::F8_E4M3,
             _ => {
                 return Err(layout_error(

@@ -96,6 +96,9 @@ impl<R:Read> HeaderReader<R>{
 }
 
 pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Result<Parsed<R>>{
+ parse_with_encoding(inner, limits, None)
+}
+pub(super) fn parse_with_encoding<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>,encoding:Option<&MetadataValue>)->Result<Parsed<R>>{
  if limits.is_some_and(|l|l.max_read_bytes==0||l.max_nesting_depth>64){return Err(bad("invalid bounded header read/depth limits"));}
  let mut reader=HeaderReader{inner,limits,usage:GgufHeaderUsage::default()};
         // --- Header ---
@@ -194,7 +197,7 @@ pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Resul
                 .map_err(|e| if reader.limits.is_some(){bad(&format!("bounded tensor type/shape: {e}"))}else{MlxError::GgufParseError(format!("tensor '{name}': {e}"))})?;
 
             if tensors.contains_key(&name) {
-                return Err(if reader.limits.is_some(){bad("duplicate tensor name in bounded GGUF directory")}else{MlxError::GgufParseError(format!("duplicate tensor name '{name}' in GGUF directory"))});
+                return Err(GgufShardError::DuplicateTensor { name }.into());
             }
             reader.charge(name.len())?; // second retained name buffer, BEFORE clone
             tensors.insert(
@@ -205,6 +208,7 @@ pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Resul
                     ggml_type,
                     offset,
                     byte_len,
+                    shard_index: 0,
                 },
             );
         }
@@ -215,7 +219,7 @@ pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Resul
         let pos = reader
             .stream_position()
             .map_err(|e| MlxError::GgufParseError(format!("stream_position: {e}")))?;
-        let tensor_data_offset=if reader.limits.is_some(){pos.checked_add(alignment-1).map(|n|n/alignment*alignment).ok_or_else(||bad("header alignment overflow"))?}else{align_offset(pos,alignment)};
+        let tensor_data_offset=pos.checked_add(alignment-1).map(|n|n/alignment*alignment).ok_or_else(||bad("header alignment overflow"))?;
 
         // Seek only: bounded entrypoints still read exactly the header bytes.
         let file_len = reader.seek(SeekFrom::End(0))
@@ -240,8 +244,17 @@ pub(super) fn parse<R:Read+Seek>(inner:R,limits:Option<GgufHeaderLimits>)->Resul
                     microscaling::layout_error(&info.name, 0, GgufType43Rejection::InvalidExtent)
                 })?;
                 let (kind, bytes) = microscaling::classify_type43(
-                    &info.name, &info.shape, extent, alignment, metadata.get(ENGRAM_ENCODING_KEY)
+                    &info.name, &info.shape, extent, alignment, metadata.get(ENGRAM_ENCODING_KEY).or(encoding)
                 )?;
+                if metadata.contains_key(ENGRAM_ENCODING_KEY) {
+                    if let Some(inherited) = encoding {
+                        let (inherited_kind, _) = microscaling::classify_type43(
+                            &info.name, &info.shape, extent, alignment, Some(inherited))?;
+                        if inherited_kind != kind {
+                            return Err(microscaling::layout_error(&info.name, extent, GgufType43Rejection::EncodingExtentMismatch));
+                        }
+                    }
+                }
                 info.ggml_type = kind;
                 info.byte_len = bytes;
             }

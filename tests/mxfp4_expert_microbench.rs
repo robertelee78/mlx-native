@@ -75,7 +75,7 @@ fn report(
 fn mxfp4_served_shape_microbench() {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
-    require_tensor(&mut registry, &device);
+    let tensor_available = tensor_available(&mut registry, &device);
     for profile in [DeepSeek41Shape::Main, DeepSeek41Shape::Dspark] {
         {
             let shape = Shape::new(profile, false);
@@ -136,7 +136,10 @@ fn mxfp4_served_shape_microbench() {
                 let params = shape.params(tokens, shape.top_k());
                 let mut scratch =
                     IdMmScratch::alloc(&device, shape.experts() as u32, tokens as u32).unwrap();
-                for tensor in [false, true] {
+                for tensor in [false, true]
+                    .into_iter()
+                    .filter(|&tensor| !tensor || tensor_available)
+                {
                     for schedule in SCHEDULES {
                         let routing = policy(tensor, schedule);
                         let mm = mm_name(tensor, schedule);
@@ -253,7 +256,10 @@ fn mxfp4_served_shape_microbench() {
             let params = shape.params(tokens, shape.top_k());
             let mut scratch =
                 IdMmScratch::alloc(&device, shape.experts() as u32, tokens as u32).unwrap();
-            for tensor in [false, true] {
+            for tensor in [false, true]
+                .into_iter()
+                .filter(|&tensor| !tensor || tensor_available)
+            {
                 for schedule in SCHEDULES {
                     let routing = policy(tensor, schedule);
                     execute(

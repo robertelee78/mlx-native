@@ -192,10 +192,68 @@ pub fn mm_name(tensor: bool, schedule: ExpertMmSchedule) -> String {
     )
 }
 
-pub fn require_tensor(registry: &mut KernelRegistry, device: &MlxDevice) {
-    registry
-        .get_pipeline("kernel_mul_mm_id_q4_0_tensor_f32", device.metal_device())
-        .expect("N2 tensor qualification requires a tensor-capable host; no silent fallback");
+pub fn tensor_available(registry: &mut KernelRegistry, device: &MlxDevice) -> bool {
+    // Inspect the real auto-probed expert route. Only production-classified
+    // unavailability permits its simdgroup fallback; compiler faults remain
+    // errors instead of being hidden by get_pipeline(...).is_ok().
+    let k = GgmlType::MXFP4.block_values() as usize;
+    let weight_bytes = 64 * GgmlType::MXFP4.block_bytes() as usize;
+    let input = f32_buffer(device, &vec![0.0; 33 * k]);
+    let weight = device
+        .alloc_buffer(weight_bytes, DType::U8, vec![weight_bytes])
+        .unwrap();
+    let ids = u32_buffer(device, &vec![0; 33]);
+    let out = output(device, 33 * 64);
+    let params = GgmlQuantizedMatmulIdParams {
+        n_tokens: 33,
+        top_k: 1,
+        n: 64,
+        k: k as u32,
+        n_experts: 1,
+        expert_stride: weight_bytes as u64,
+        ggml_type: GgmlType::MXFP4,
+    };
+    let mut encoder = device.command_encoder().expect("tensor probe encoder");
+    encoder.start_capture();
+    let result = mlx_native::quantized_matmul_id_ggml_with_policy(
+        &mut encoder,
+        registry,
+        device,
+        &input,
+        &weight,
+        &ids,
+        &out,
+        &params,
+        &policy(true, ExpertMmSchedule::UniformGrid),
+    );
+    let nodes = encoder.take_capture().expect("tensor probe capture");
+    let available = match result {
+        Ok(()) => {
+            let has_kernel =
+                |name: &str| {
+                    nodes.iter().any(|node| matches!(
+                node, CapturedNode::Dispatch { pipeline, .. } if pipeline.label() == name
+            ))
+                };
+            let tensor = has_kernel("kernel_mul_mm_id_mxfp4_tensor_f32");
+            assert!(
+                tensor || has_kernel("kernel_mul_mm_id_mxfp4_f32"),
+                "tensor probe did not select an expert MM route"
+            );
+            tensor
+        }
+        Err(mlx_native::MlxError::Unavailable { .. }) => false,
+        Err(error) => panic!("unexpected tensor probe failure: {error}"),
+    };
+    if !available {
+        assert!(
+            std::env::var("MLX_MM_ID_TEST_ALLOW_NO_TENSOR").as_deref() == Ok("1"),
+            "tensor mm_id unavailable on {}: set MLX_MM_ID_TEST_ALLOW_NO_TENSOR=1 to run the simdgroup path only",
+            device.name(),
+        );
+        eprintln!("RECORDED SKIP: MXFP4 tensor mm_id unavailable; simdgroup and MV remain covered");
+    }
+    available
 }
 
 fn assert_origin(registry: &KernelRegistry, name: &str) {
