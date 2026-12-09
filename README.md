@@ -79,6 +79,11 @@ not revoke previously obtained buffers. Storage plans report excluded
 logical bytes separately from page-rounded Metal roots; incidental shared
 pages remain charged, not credited as reclaimed memory.
 
+`try_clone_shard_file(index)` clones the parser's retained source rather than
+reopening its pathname, including metadata-only members. Use it when a
+whole-set fingerprint must describe the same files as tensor loading.
+Clones share seek positions; concurrent consumers should use positioned reads.
+
 ### Migrating to 0.24
 
 Prepared Q4_K/Q6_K expert consumers now borrow opaque `GroupedM8ExpertPlanes`,
@@ -150,6 +155,10 @@ fixed here, and their cause and relevance to ordinary execution remain open.
 Unqualified experimental rewrites are not included in this release.
 
 ### Changelog — unreleased
+
+- **v0.27.2 / retained shard identity** — exposes retained source clones,
+  including metadata-only members, for source-bound set fingerprints.
+  No tensor arithmetic or residency policy changes.
 
 - **v0.27.1 / V4.1 vision operations** — adds precise split-head RoPE,
   padded 3×3 unfold, default-erf GELU and BF16-boundary SwiGLU. An additive

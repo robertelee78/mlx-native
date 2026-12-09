@@ -346,6 +346,20 @@ impl GgufFile {
     pub fn shard_info(&self, index: usize) -> Option<&GgufShardInfo> {
         self.sources.get(index).map(|s| &s.info)
     }
+    /// Clone the exact retained physical source, including metadata-only shards.
+    ///
+    /// Never reopens the descriptive pathname. The handle preserves the source's
+    /// access rights, survives replacement/unlink, and outlives this parser.
+    /// Like File::try_clone, it shares the seek position; use positioned reads
+    /// for concurrent access.
+    pub fn try_clone_shard_file(&self, index: usize) -> Result<File> {
+        let source = self.sources.get(index).ok_or_else(|| {
+            MlxError::InvalidArgument(format!("GGUF shard index {index} is out of range"))
+        })?;
+        source.file.try_clone().map_err(|error| {
+            MlxError::IoError(format!("clone retained GGUF shard {index}: {error}"))
+        })
+    }
     /// Add sticky named exclusions before creating device resources. This does
     /// not revoke buffers previously returned to a caller. Unknown names fail
     /// instead of silently admitting a misspelled table. Host reads remain valid.
