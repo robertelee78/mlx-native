@@ -160,6 +160,8 @@ impl GgmlType {
             // ADR-066 N-IQ2XXS — port of the peer's IQ2_XXS mv layout
             // (N_R0 = 4, N_SG = 2, grid/sign tables in threadgroup memory).
             GgmlType::IQ2_XXS => "kernel_mul_mv_id_iq2_xxs_f32",
+            GgmlType::IQ3_XXS => "kernel_mul_mv_id_iq3_xxs_f32",
+            GgmlType::IQ2_S => "kernel_mul_mv_id_iq2_s_f32",
         })
     }
 
@@ -192,6 +194,8 @@ impl GgmlType {
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_f32",
             // ADR-066 N-IQ2XXS — simdgroup MMA mm_id.
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32",
+            GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_f32",
+            GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_f32",
         })
     }
 
@@ -223,6 +227,8 @@ impl GgmlType {
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_tensor_f32",
             // ADR-066 N-IQ2XXS — tensor-API mm_id.
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32",
+            GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_tensor_f32",
+            GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_tensor_f32",
         })
     }
 
@@ -241,6 +247,8 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32_c",
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_f32_c",
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32_c",
+            GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_f32_c",
+            GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
@@ -264,6 +272,8 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32_c",
             GgmlType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_tensor_f32_c",
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32_c",
+            GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_tensor_f32_c",
+            GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_tensor_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
@@ -1512,6 +1522,7 @@ pub const MM_ID_ROUTING_THRESHOLD: u32 = 32;
 /// Threadgroup memory for `kernel_mul_mv_id_iq2_xxs_f32`: the 256-entry
 /// `iq2xxs_grid` (256 × 8 B) followed by the 128 `ksigns_iq2xs` bytes.
 const IQ2_XXS_MV_ID_SHARED_BYTES: u64 = 256 * 8 + 128;
+const IQ3_XXS_MV_ID_SHARED_BYTES: u64 = 256 * 4 + 128;
 
 /// ADR-013 P19 H11 (2026-05-01) — runtime override for the mm_id routing
 /// threshold via `HF2Q_MM_ID_ROUTING_THRESHOLD` env. Setting it to a very
@@ -1632,7 +1643,7 @@ fn dispatch_id_mv(
         // 1 row per simdgroup; same kmask scale-decode).
         GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => (2u64, 32u64, 2usize),
         // ADR-066 N-IQ2XXS — two simdgroups of 32 lanes, four rows each.
-        GgmlType::IQ2_XXS => (32u64, 2u64, 8usize),
+        GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => (32u64, 2u64, 8usize),
         GgmlType::F32
         | GgmlType::F16
         | GgmlType::BF16
@@ -1671,9 +1682,12 @@ fn dispatch_id_mv(
     let threadgroups = metal::MTLSize::new(div_ceil(n, align) as u64, m as u64, 1);
     let threads_per_tg = metal::MTLSize::new(nth0, nth1, 1);
 
-    if matches!(params.ggml_type, GgmlType::IQ2_XXS) {
-        // The IQ2_XXS kernel stages the 256-entry grid (2,048 B) and the
-        // 128 sign bytes in threadgroup memory once per threadgroup.
+    if matches!(params.ggml_type, GgmlType::IQ2_XXS | GgmlType::IQ3_XXS) {
+        let shared_bytes = if params.ggml_type == GgmlType::IQ3_XXS {
+            IQ3_XXS_MV_ID_SHARED_BYTES
+        } else {
+            IQ2_XXS_MV_ID_SHARED_BYTES
+        };
         encoder.encode_threadgroups_with_args_and_shared(
             pipeline,
             &[
@@ -1683,7 +1697,7 @@ fn dispatch_id_mv(
                 (3, KernelArg::Buffer(ids)),
                 (4, KernelArg::Bytes(as_bytes(&gpu_params))),
             ],
-            &[(0, IQ2_XXS_MV_ID_SHARED_BYTES)],
+            &[(0, shared_bytes)],
             threadgroups,
             threads_per_tg,
         );
@@ -3692,6 +3706,8 @@ fn dispatch_id_mm_with_layout(
         | GgmlType::IQ4_NL
         | GgmlType::IQ4_XS
         | GgmlType::IQ2_XXS
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ2_S
         | GgmlType::MXFP4 => {}
         other => {
             return Err(MlxError::UnsupportedGgmlOperation {

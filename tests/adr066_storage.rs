@@ -111,7 +111,7 @@ fn wire_id_geometry_and_serde_contracts_are_distinct() {
     );
     assert_eq!(test_only_ggml_type_from_u32(25).unwrap(), GgmlType::I16);
     assert_eq!(test_only_ggml_type_from_u32(26).unwrap(), GgmlType::I32);
-    for id in [17, 18, 19, 21, 22, 29] {
+    for id in [17, 19, 21, 29] {
         assert!(
             test_only_ggml_type_from_u32(id).is_err(),
             "unimplemented IQ wire {id}"
@@ -415,6 +415,8 @@ fn native_scalars_controls_and_existing_iq_storage_remain_admitted() {
             (25, GgmlType::I16, 4, 8),
             (26, GgmlType::I32, 4, 16),
             (16, GgmlType::IQ2_XXS, 256, 66),
+            (18, GgmlType::IQ3_XXS, 256, 98),
+            (22, GgmlType::IQ2_S, 256, 82),
             (23, GgmlType::IQ4_XS, 256, 136),
             (39, GgmlType::MXFP4, 32, 17),
         ] {
