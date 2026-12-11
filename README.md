@@ -584,6 +584,28 @@ for name in gguf.tensor_names() {
 }
 ```
 
+## Verification and publication
+
+Automatic CI checks the reference naming policy and package hygiene. It does
+not establish Metal correctness or release readiness. Before publication, the
+release owner runs the affected primitive and caller tests on suitable Apple
+Silicon, checks the declared Rust minimum and semver compatibility, and verifies
+the exact packaged sources and consumers. Retain source, archive, binary and
+device identities, actual execution origins, results and unresolved failures.
+
+The full MXFP4 paired cases remain unchanged. Their largest working set exceeds
+the tested 7 GiB hosted M1 VM's capacity; use capacity-qualified owned hardware:
+
+```sh
+env -u MLX_MM_ID_TEST_ALLOW_NO_TENSOR cargo +1.96.0 test --locked \
+  --test mxfp4_experts mxfp4_pair_ -- --test-threads=1 --nocapture
+```
+
+Run applicable consumers against the extracted release archive as well. An
+unavailable device or an unrun case is not qualification. The manual
+[`publish-package` workflow](.github/workflows/publish-package.yml) publishes
+only the exact source, version and archive checksum validated beforehand.
+
 ## Third-party licenses
 
 This crate includes Metal kernels and dispatch code derived from:
