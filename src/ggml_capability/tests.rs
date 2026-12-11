@@ -395,6 +395,41 @@ fn iq2_xxs_is_expert_only() {
 }
 
 #[test]
+fn n3_iq_formats_admit_v41_experts_without_claiming_dense_kernels() {
+    for ggml_type in [GgmlType::IQ3_XXS, GgmlType::IQ2_S] {
+        for (k, n) in [(5_120, 2_304), (2_304, 5_120)] {
+            let matrix_bytes = ggml_matrix_bytes(ggml_type, n, k).unwrap();
+            let mut request = dense_request(1, GgmlWorkloadClass::DecodeSingle);
+            request.ggml_type = ggml_type;
+            for tokens in [1, 64] {
+                request.workload = if tokens == 1 {
+                    GgmlWorkloadClass::DecodeSingle
+                } else {
+                    GgmlWorkloadClass::Prompt
+                };
+                request.invocation = GgmlInvocation::DenseAuto { m: tokens, n, k };
+                assert_eq!(ggml_capability(request).rejection_code,
+                    Some(GgmlRejectionCode::UnsupportedType));
+                let shape = GgmlExpertShape {
+                    n_tokens: tokens, n, k, top_k: 8, n_experts: 384,
+                    expert_stride_bytes: matrix_bytes,
+                    ids_are_distinct_per_token: true, ids_within_expert_range: true,
+                };
+                request.invocation = GgmlInvocation::ExpertAutoAllocated { shape };
+                let capability = ggml_capability(request);
+                assert!(capability.executable);
+                assert_eq!(capability.minimum_total_weight_bytes, 384 * matrix_bytes);
+                assert_eq!(capability.route, Some(if tokens == 1 {
+                    GgmlKernelRoute::ExpertMv
+                } else {
+                    GgmlKernelRoute::ExpertMmDeviceSelected
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn fused_gate_up_is_a_two_weight_atomic_operation() {
     let mut request = dense_request(1, GgmlWorkloadClass::DecodeSingle);
     request.invocation = GgmlInvocation::DenseGateUpSiluPair {

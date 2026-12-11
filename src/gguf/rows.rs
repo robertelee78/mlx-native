@@ -52,6 +52,8 @@ impl GgufRowDecoder {
             | GgmlType::Q6_K
             | GgmlType::Q5_K
             | GgmlType::IQ4_NL
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ2_S
             | GgmlType::BF16 => {}
             _ => {
                 return Err(MlxError::UnsupportedDtype(format!(

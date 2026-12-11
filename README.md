@@ -34,12 +34,27 @@ Reach for **[candle](https://github.com/huggingface/candle)** instead if you nee
 
 - **Apple Silicon only.** No CPU, no CUDA, no WASM. If you need to ship cross-platform, this is the wrong layer.
 - **No autograd.** A growing set of backward + optimizer kernels exists — SiLU / RMSNorm / softmax / log / row-sum / embedding-scatter / exp / divide / sqrt / outer-product / conv1d-depthwise-causal / MoE-weighted-sum / MoE-SwiGLU backward, differentiable affine qdq, Adam step, and `flash_attn_train` (forward + backward through attention with dQ/dK/dV) — but you wire the training loop yourself; there is no `Var` / `VarMap` / autodiff / `Module` system.
-- **GGML matmul coverage is the inference subset, not the full set.** Q2_K, Q3_K, Q4_0, Q5_0, Q8_0, and Q6_K have dense mat-vec / mat-mat plus expert-routed variants; the production shapes also use tensor-core paths where implemented. Q4_K and Q5_K have dense mat-vec / mat-mat plus expert-routed (`mm_id`) variants. Q5_1 and IQ4_NL have dense and expert-routed variants. Unquantized GGUF F32, F16, and BF16 retain native typed storage and use the corresponding dense and expert-ID kernels; direct dense embedding gather supports all three. Q4_1, Q8_1, and Q8_K are not supported in the Metal matmul path. MLX-format affine quantization supports 4 / 6 / 8-bit (no 3-bit).
+- **GGML matmul coverage is the inference subset, not the full set.** Q2_K, Q3_K, Q4_0, Q5_0, Q8_0, and Q6_K have dense mat-vec / mat-mat plus expert-routed variants; the production shapes also use tensor-core paths where implemented. Q4_K and Q5_K have dense mat-vec / mat-mat plus expert-routed (`mm_id`) variants. Q5_1 and IQ4_NL have dense and expert-routed variants. IQ2_XXS, IQ3_XXS and IQ2_S are expert-only: mat-vec, simdgroup mat-mat and tensor mat-mat, not dense kernels. Unquantized GGUF F32, F16, and BF16 retain native typed storage and use the corresponding dense and expert-ID kernels; direct dense embedding gather supports all three. Q4_1, Q8_1, and Q8_K are not supported in the Metal matmul path. MLX-format affine quantization supports 4 / 6 / 8-bit (no 3-bit).
 - **No high-level model code.** This is a kernel library; the consumer (e.g. hf2q) builds the actual transformer forward pass.
 
 ## Status
 
 **Active development, pre-1.0.** API may change between minor versions (`0.x.0 → 0.(x+1).0` signals breaking changes). Public functions and structs evolve as new model families are added. Patch versions (`0.x.y → 0.x.(y+1)`) are non-breaking.
+
+### Migrating to 0.28
+
+IQ3_XXS and IQ2_S add CPU decoding and expert-routed GPU operations, not dense
+matmul support. This is a breaking pre-1.0 release:
+
+- The Rust discriminants of `GgmlType::MXFP4`, `MXFP8` and `F8_E4M3` change
+  from 17/18/19 to 19/20/21. Rust enum casts are not GGUF wire IDs; preserve
+  explicit wire-format mappings rather than serializing these discriminants.
+- Replace `quant::iq_tables::render_metal_iq2xxs_tables` with
+  `render_metal_iq_tables`. The renderer now emits the complete shared IQ block.
+- Replace `METAL_IQ2XXS_BEGIN` / `METAL_IQ2XXS_END` with
+  `METAL_IQ_TABLES_BEGIN` / `METAL_IQ_TABLES_END` when updating generated blocks.
+
+The old renderer and marker names are removed, without compatibility aliases.
 
 ### V4.1 vision operation inventory
 
@@ -371,8 +386,8 @@ where applicable. Activation planes are not GGUF weight blocks.
 - `sdpa_decode` — Tiled decode-path SDPA with N_SG=4 simdgroups
 
 ### Matrix multiplication
-- **GGUF formats**: F32, F16, BF16 typed storage plus Q2_K, Q3_K, Q4_0, Q5_0, Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, IQ4_NL, IQ4_XS, IQ2_XXS blocks — mat-vec + mul_mm kernels where implemented (reference inference subset — see `docs/peer-benchmarks.md`; tensor-core paths where implemented). Codec compatibility does not imply bitwise-identical matrix arithmetic with the reference.
-- **GGUF expert-routed (`mm_id`)**: Q2_K, Q3_K, Q4_0, Q5_0, Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, IQ4_NL, IQ4_XS, IQ2_XXS (top_k>1 MoE mat-vec + tensor-mm where implemented). IQ2_XXS is expert-only: `mv_id`, simdgroup `mm_id` and tensor `mm_id`, with no dense kernel; its CPU dequant is bit-exact against the reference, and its codebook tables come from one Rust source (`mlx_native::quant::iq_tables`) that generates the Metal copies (`MLX_BLESS_IQ_TABLES=1 cargo test --test iq_tables` rewrites them)
+- **GGUF formats**: F32, F16, BF16 typed storage plus Q2_K, Q3_K, Q4_0, Q5_0, Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, IQ4_NL, IQ4_XS, IQ2_XXS, IQ3_XXS, IQ2_S blocks — mat-vec + mul_mm kernels where implemented (reference inference subset — see `docs/peer-benchmarks.md`; tensor-core paths where implemented). Codec compatibility does not imply bitwise-identical matrix arithmetic with the reference.
+- **GGUF expert-routed (`mm_id`)**: Q2_K, Q3_K, Q4_0, Q5_0, Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, IQ4_NL, IQ4_XS, IQ2_XXS, IQ3_XXS, IQ2_S (top_k>1 MoE mat-vec + tensor-mm where implemented). IQ2_XXS, IQ3_XXS and IQ2_S are expert-only: `mv_id`, simdgroup `mm_id` and tensor `mm_id`, including compact schedules, with no dense kernel. Their CPU codecs follow the pinned scalar reference; IQ3_XXS uses canonical wire ID 18 (98 bytes/256 values), IQ2_S uses ID 22 (82 bytes/256). The IQ codebooks come from one Rust source (`mlx_native::quant::iq_tables`) that generates the Metal copies (`MLX_BLESS_IQ_TABLES=1 cargo test --locked --test iq_tables` rewrites them).
 - **MXFP4 experts**: `mv_id`, simdgroup `mm_id` and tensor `mm_id` consume
   E2M1/E8M0 blocks directly, including paired gate/up over one routing map,
   slotted down projections, and uniform or compact schedules. MXFP4 remains
@@ -425,8 +440,8 @@ the dense, batched, permuted-output, fused gate/up, expert schedule, and
 embedding route for an exact public entry point, shape, workload regime, and
 explicit routing policy. Correct but non-specialized fallbacks are explicit—
 for example, prompt-shaped dense IQ4_XS is executable through matvec but has no
-dense-MM route, and IQ2_XXS reports dense requests as unsupported because only
-its expert routes have kernels. The matching `*_with_policy` dispatch APIs consume that exact
+dense-MM route, and the expert-only IQ formats report dense requests as unsupported.
+The matching `*_with_policy` dispatch APIs consume that exact
 policy rather than rereading environment overrides. Use
 `ggml_routing_policy_from_environment()` once at model load when compatibility
 with the legacy environment-backed entry points is required; serialize that
@@ -592,6 +607,11 @@ release owner runs the affected primitive and caller tests on suitable Apple
 Silicon, checks the declared Rust minimum and semver compatibility, and verifies
 the exact packaged sources and consumers. Retain source, archive, binary and
 device identities, actual execution origins, results and unresolved failures.
+
+Release profiles retain symbols in the consumer and build-tool artifacts.
+Rust before 1.98 can misalign Mach-O string pools when stripping; macOS 27's
+loader rejects affected proc-macro dylibs even when their signatures verify.
+These profiles preserve the linker's alignment without changing optimization.
 
 The full MXFP4 paired cases remain unchanged. Their largest working set exceeds
 the tested 7 GiB hosted M1 VM's capacity; use capacity-qualified owned hardware:
