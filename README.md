@@ -41,6 +41,21 @@ Reach for **[candle](https://github.com/huggingface/candle)** instead if you nee
 
 **Active development, pre-1.0.** API may change between minor versions (`0.x.0 → 0.(x+1).0` signals breaking changes). Public functions and structs evolve as new model families are added. Patch versions (`0.x.y → 0.x.(y+1)`) are non-breaking.
 
+### Migrating to 0.28
+
+IQ3_XXS and IQ2_S add CPU decoding and expert-routed GPU operations, not dense
+matmul support. This is a breaking pre-1.0 release:
+
+- The Rust discriminants of `GgmlType::MXFP4`, `MXFP8` and `F8_E4M3` change
+  from 17/18/19 to 19/20/21. Rust enum casts are not GGUF wire IDs; preserve
+  explicit wire-format mappings rather than serializing these discriminants.
+- Replace `quant::iq_tables::render_metal_iq2xxs_tables` with
+  `render_metal_iq_tables`. The renderer now emits the complete shared IQ block.
+- Replace `METAL_IQ2XXS_BEGIN` / `METAL_IQ2XXS_END` with
+  `METAL_IQ_TABLES_BEGIN` / `METAL_IQ_TABLES_END` when updating generated blocks.
+
+The old renderer and marker names are removed, without compatibility aliases.
+
 ### V4.1 vision operation inventory
 
 `ops::deepseek41_vision` supplies operation-level contracts, not a model graph.
