@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Reference naming policy regression
+        run: bash scripts/test_reference_policy.sh
       - name: Reference naming policy
         run: bash scripts/check_reference_policy.sh
       - name: Package hygiene

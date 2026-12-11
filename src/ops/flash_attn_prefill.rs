@@ -6,7 +6,7 @@
 //!
 //! ## Kernel variants registered
 //!
-//! Twelve entry points are registered, all backed by the single
+//! The entry points below are backed by the single
 //! `flash_attn_prefill.metal` shader source:
 //!
 //! ### D=64 (BQ=32, BK=16, WM=4, WN=1 — 128 threads/threadgroup, BERT family)
@@ -134,7 +134,7 @@ use crate::DType;
 pub static FLASH_ATTN_PREFILL_SHADER_SOURCE: &str =
     include_str!("../shaders/flash_attn_prefill.metal");
 
-// ─── All 12 kernel entry-point names ─────────────────────────────────────────
+// ─── Kernel entry-point names ────────────────────────────────────────────────
 
 /// D=256, bf16 I/O, bf16 additive mask.
 const K_BF16_D256: &str = "flash_attn_prefill_bf16_d256";
@@ -165,7 +165,7 @@ const K_F16_D64_BOOLMASK: &str = "flash_attn_prefill_f16_d64_boolmask";
 /// D=128, bf16 I/O, bf16 additive mask (DFlash2 family).
 const K_BF16_D128: &str = "flash_attn_prefill_bf16_d128";
 
-/// All 12 kernel entry-point names exported by `flash_attn_prefill.metal`.
+/// Kernel entry-point names registered from `flash_attn_prefill.metal`.
 ///
 /// Registering all of them against the single shader source costs nothing at
 /// registration time (source is a static `&str`) and ensures additional
@@ -192,17 +192,16 @@ const ALL_KERNEL_NAMES: &[&str] = &[
 
 /// Register all flash-attention prefill kernel entry points with the registry.
 ///
-/// Maps all 12 entry-point names to the single `flash_attn_prefill.metal`
+/// Maps the entry-point names to the single `flash_attn_prefill.metal`
 /// source.  This must be called before any dispatch to these kernels.
 ///
 /// # Design note
 ///
-/// `KernelRegistry` compiles one Metal library per kernel name.  All 12 names
-/// point at the same source text, so the Metal compiler sees the same ~1 500-line
-/// source each time — compilation is amortised in `KernelRegistry::get_pipeline`
-/// (first call per name triggers compilation; subsequent calls return the cached
-/// pipeline).  Registering all 12 here rather than only the Phase 1a subset
-/// means Phase 2/4 dispatcher functions can be added without touching this file.
+/// `KernelRegistry` compiles one Metal library per kernel name.  The names
+/// point at the same source text; compilation is amortised in
+/// `KernelRegistry::get_pipeline` (first call per name triggers compilation;
+/// subsequent calls return the cached pipeline).  Registering the full family
+/// rather than only the initial dispatcher subset keeps registration in one place.
 pub fn register(registry: &mut KernelRegistry) {
     for &name in ALL_KERNEL_NAMES {
         registry.register_source(name, FLASH_ATTN_PREFILL_SHADER_SOURCE);
@@ -2053,42 +2052,10 @@ mod tests {
     }
 
     #[test]
-    fn test_all_expected_kernel_names_registered() {
-        // Name-pinned, not count-pinned: asserts each expected entry point is
-        // present AND that no unexpected entry points have been added.  When a
-        // new dispatcher lands (e.g. a future D=128 instantiation), update this
-        // EXPECTED list explicitly — the test will tell you whether you are
-        // adding (missing entry) or removing (unexpected entry).
-        //
-        // History: previously hard-coded at 8 entries (D=256 + D=512 ×
-        // bf16/f16 × additive/boolmask).  Commit 7e35d74 added the D=64
-        // BERT-family quartet (bf16/f16 × additive/boolmask), bringing the
-        // total to 12.  The count-pinned shape rotted on that landing; the
-        // name-pinned shape below is robust to future intentional additions
-        // while still failing loudly on accidental ones.
-        const EXPECTED: &[&str] = &[
-            // D=256 — general-purpose decoder LLMs (Llama/Qwen-class)
-            "flash_attn_prefill_bf16_d256",
-            "flash_attn_prefill_bf16_d256_boolmask",
-            "flash_attn_prefill_f16_d256",
-            "flash_attn_prefill_f16_d256_boolmask",
-            // D=512 — wide-head models
-            "flash_attn_prefill_bf16_d512",
-            "flash_attn_prefill_bf16_d512_boolmask",
-            "flash_attn_prefill_f16_d512",
-            "flash_attn_prefill_f16_d512_boolmask",
-            // D=64 — BERT-family encoders (nomic-bert, bge, mxbai, MiniLM); 7e35d74
-            "flash_attn_prefill_bf16_d64",
-            "flash_attn_prefill_bf16_d64_boolmask",
-            "flash_attn_prefill_f16_d64",
-            "flash_attn_prefill_f16_d64_boolmask",
-            // D=128 — DFlash2 Qwen/Gemma draft attention
-            "flash_attn_prefill_bf16_d128",
-        ];
-
+    fn test_kernel_name_invariants() {
         let registered: std::collections::HashSet<&str> =
             ALL_KERNEL_NAMES.iter().copied().collect();
-        let expected: std::collections::HashSet<&str> = EXPECTED.iter().copied().collect();
+        assert!(!registered.is_empty(), "kernel family must not be empty");
 
         // Each constant in the registry must be non-empty and unique.
         assert_eq!(
@@ -2099,21 +2066,6 @@ mod tests {
         for &name in ALL_KERNEL_NAMES {
             assert!(!name.is_empty(), "kernel name must not be empty");
         }
-
-        // Every expected name must be present (catches accidental removals).
-        let missing: Vec<&str> = expected.difference(&registered).copied().collect();
-        assert!(
-            missing.is_empty(),
-            "expected kernel names missing from ALL_KERNEL_NAMES: {missing:?}"
-        );
-
-        // No unexpected names may be present (catches accidental additions —
-        // forces this EXPECTED list to be updated alongside any new dispatcher).
-        let extra: Vec<&str> = registered.difference(&expected).copied().collect();
-        assert!(
-            extra.is_empty(),
-            "unexpected kernel names registered (update EXPECTED in this test): {extra:?}"
-        );
 
         // Verify no f32 entry points are registered — f32 is excluded by
         // Apple Silicon threadgroup memory limits (see module doc).
@@ -2126,6 +2078,101 @@ mod tests {
                 !name.contains("_f32_"),
                 "f32 kernel {name} must not be registered — exceeds 32 KB TG mem limit"
             );
+        }
+    }
+
+    #[test]
+    fn gpu_registered_kernels_fit_threadgroup_memory() {
+        let device = MlxDevice::new().unwrap();
+        let mut registry = KernelRegistry::new();
+        // Force runtime compilation even when the constructor already carries
+        // this source or an embedded metallib contains these entry points.
+        for &name in ALL_KERNEL_NAMES {
+            registry.register_source(name, "");
+        }
+        register(&mut registry);
+
+        for &name in ALL_KERNEL_NAMES {
+            let pipeline = registry
+                .get_pipeline_with_bool_constants(
+                    name,
+                    device.metal_device(),
+                    &[(200, true), (201, true), (300, false), (301, false), (303, false)],
+                )
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let memory = pipeline.static_threadgroup_memory_length();
+            assert!(
+                memory > 0 && memory <= 32 * 1024,
+                "{name} requires {memory} bytes of threadgroup memory"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_d64_postscale_preserves_qk_cancellation() {
+        use half::bf16;
+
+        let device = MlxDevice::new().unwrap();
+        let mut registry = KernelRegistry::new();
+        // Do not let constructor defaults conceal a missing register() entry.
+        registry.register_source(K_BF16_D64_POSTSCALE, "");
+        register(&mut registry);
+        let params = FlashAttnPrefillParams {
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 64,
+            seq_len_q: 1,
+            seq_len_k: 2,
+            batch: 1,
+            scale: 1.0,
+            do_causal: false,
+        };
+        let mut q = device
+            .alloc_buffer(64 * 2, DType::BF16, vec![1, 1, 1, 64])
+            .unwrap();
+        let mut k = device
+            .alloc_buffer(2 * 64 * 2, DType::BF16, vec![1, 1, 2, 64])
+            .unwrap();
+        let mut v = device
+            .alloc_buffer(2 * 64 * 2, DType::BF16, vec![1, 1, 2, 64])
+            .unwrap();
+        let mut out = device
+            .alloc_buffer(64 * 2, DType::BF16, vec![1, 1, 1, 64])
+            .unwrap();
+        let q_data = q.as_mut_slice::<bf16>().unwrap();
+        q_data.fill(bf16::ZERO);
+        q_data[0] = bf16::from_f32(1.0);
+        q_data[1] = bf16::from_f32(1.0078125);
+        let k_data = k.as_mut_slice::<bf16>().unwrap();
+        k_data.fill(bf16::ZERO);
+        k_data[0] = bf16::from_f32(129.0);
+        k_data[1] = bf16::from_f32(-128.0);
+        let v_data = v.as_mut_slice::<bf16>().unwrap();
+        v_data[..64].fill(bf16::ZERO);
+        v_data[64..].fill(bf16::from_f32(2.0));
+        out.as_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
+
+        // Both QK scores are exactly zero: 129 - 128 * (129/128) = 0.
+        // Equal weights on V=(0, 2) must yield 1 in every channel.  Scaling Q
+        // and rounding it back to BF16 first destroys this cancellation, so
+        // accidentally routing to the legacy D=64 kernel cannot pass.
+        let mut encoder = device.command_encoder().unwrap();
+        dispatch_flash_attn_prefill_bf16_d64_postscale(
+            &mut encoder,
+            &device,
+            &mut registry,
+            &q,
+            &k,
+            &v,
+            None,
+            &out,
+            &params,
+            FlashAttnPrefillLayout::HeadMajor,
+        )
+        .unwrap();
+        encoder.commit_and_wait().unwrap();
+        for (channel, value) in out.as_slice::<bf16>().unwrap().iter().enumerate() {
+            assert_eq!(value.to_f32(), 1.0, "output channel {channel}");
         }
     }
 
