@@ -61,6 +61,47 @@ clang -std=c11 -O0 tests/support/storage_reference.c -o /tmp/storage-reference
 cmp /tmp/adr066-storage.txt tests/fixtures/adr066_storage.txt
 ```
 
+### ADR-066 N3 IQ storage and expert-kernel provenance
+
+IQ3_XXS and IQ2_S follow reference A at
+`3c809f44383bcebc318b8cddd8c6d11aaa861e9b`. Their scalar oracle is compiled
+from its unmodified `ggml-quants.c`, SHA256
+`bcda33625707fdfcb1367cdd2bb1a2f017430162ec9623abc84ad17459698f73`,
+with contraction, fast math and vectorization disabled. The source table header,
+`ggml-common.h`, has SHA256
+`0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c`.
+The deterministic `gen_iq_n3_dequant.c` fixture has 64 blocks per format,
+including exhaustive packed fields and finite/nonfinite scale edges.
+`iq_n3_dequant` compares non-NaN F32 bits, signed zeros and NaN class, checks
+canonical wire geometry and exercises bounded selected-row decoding.
+
+The expert-vector reductions and matrix fragments derive from the same
+revision's `ggml/src/ggml-metal/kernels`:
+
+| File | SHA256 |
+|---|---|
+| `mul_mv.metal` | `67d12dfe7a12fa4b042089c89ed5a7096dc6a2c12840e6c3ba11799b3b239578` |
+| `dequantize.h` | `b64da60146cad11863bae09873e542dce76897c787849d47abaa2a5837d5bf8f` |
+
+They use the existing native expert ABI, schedules and matrix templates.
+The new vector kernels guard partial output-row tiles before reading weights.
+All six IQ grids, signs and masks have one checked Rust authority; every
+standalone expert shader carries its generated, byte-checked rendering.
+Adding the IQ2_XS, IQ3_S and IQ1_S grids does not register those storage types
+or admit their kernels.
+
+The serialized `iq_n3_experts` V4.1 proof uses literal 384-expert/top-8
+synthetic encoded banks at K/N 5120/2304 and 2304/5120. It decodes selected
+oracle rows only, checks actual pipeline origins against registered source
+or embedded-metallib identity, and never loads a model. Its ignored full-shape
+and measurement cases must be run explicitly with one test thread and
+external peak-RSS measurement: one encoded bank at a time, at most 2 GiB
+encoded and 8 GiB total process residency. Both precompiled and runtime
+origins are separate process runs. Fixed error bounds are
+`3.5e-4 * sum(abs(w*x))` for MV and `2e-3 * sum(abs(w*x))` for half-staged MM
+on the bounded scale/input range used by the existing expert tests.
+These primitive checks do not establish full-model admission or throughput.
+
 ## Structural diff — MoE matmul (from the 2026-04-27 W-5b.13 audit)
 
 Side-by-side state of the mlx-native MoE matmul vs llama.cpp at audit time
