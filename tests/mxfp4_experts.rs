@@ -12,6 +12,7 @@ use mlx_native::{
     quantized_matmul_id_ggml_pooled_slotted_reusing_schedule_with_policy,
     quantized_matmul_id_ggml_pooled_slotted_with_policy,
     quantized_matmul_id_ggml_pooled_with_policy, quantized_matmul_id_ggml_with_policy, DType,
+    ExpertMmSchedule,
     GgmlCapabilityRequest, GgmlExpertInputLayout, GgmlExpertShape, GgmlInvocation, GgmlKernelRoute,
     GgmlRoutingPolicy, GgmlType, GgmlWorkloadClass, IdMmScratch, KernelRegistry, MlxDevice,
     GGML_CAPABILITY_SCHEMA_VERSION,
@@ -367,9 +368,23 @@ fn pair_parity(tensor: bool) {
     }
     for profile in PROFILES {
         let shape = Shape::new(profile, false);
+        let memory = |stage: &str, tokens: usize, schedule: Option<ExpertMmSchedule>| {
+            let metal = device.metal_device();
+            eprintln!(
+                "MXFP4_MEMORY pid={} stage={stage} profile={profile:?} tokens={tokens} schedule={schedule:?} encoded_weight_bytes_each={} allocated_bytes={} recommended_working_set_bytes={} max_buffer_bytes={}",
+                std::process::id(),
+                shape.bytes(),
+                metal.current_allocated_size(),
+                metal.recommended_max_working_set_size(),
+                metal.max_buffer_length(),
+            );
+        };
+        memory("profile_begin", 0, None);
         let gate = weights(&device, shape, 0x0662);
         let up = weights(&device, shape, 0x0663);
+        memory("weights_ready", 0, None);
         for tokens in [33, 512, 4096] {
+            memory("token_begin", tokens, None);
             let input = inputs(tokens, shape.k(), 0x4400);
             let ids = routes(shape, tokens, shape.top_k(), tokens == 33);
             let x = f32_buffer(&device, &input);
@@ -378,10 +393,12 @@ fn pair_parity(tensor: bool) {
             let mut scratch =
                 IdMmScratch::alloc(&device, shape.experts() as u32, tokens as u32).unwrap();
             for schedule in SCHEDULES {
+                memory("schedule_begin", tokens, Some(schedule));
                 let a = output(&device, elements);
                 let b = output(&device, elements);
                 let routing = policy(tensor, schedule);
                 let mm = mm_name(tensor, schedule);
+                memory("pair_before", tokens, Some(schedule));
                 execute(
                     &device,
                     &mut registry,
@@ -404,8 +421,10 @@ fn pair_parity(tensor: bool) {
                         .expect("paired gate/up");
                     },
                 );
-                for (weight, paired) in [(&gate, &a), (&up, &b)] {
+                memory("pair_complete", tokens, Some(schedule));
+                for (label, weight, paired) in [("gate", &gate, &a), ("up", &up, &b)] {
                     let solo = output(&device, elements);
+                    memory(&format!("solo_{label}_before"), tokens, Some(schedule));
                     execute(
                         &device,
                         &mut registry,
@@ -426,6 +445,7 @@ fn pair_parity(tensor: bool) {
                             .expect("solo projection");
                         },
                     );
+                    memory(&format!("solo_{label}_complete"), tokens, Some(schedule));
                     assert_bitwise(
                         "pair/solo",
                         read_output(paired, elements),
@@ -441,9 +461,14 @@ fn pair_parity(tensor: bool) {
                         read_output(paired, elements),
                         MM_BOUND,
                     );
+                    memory(&format!("solo_{label}_oracle_complete"), tokens, Some(schedule));
                 }
             }
+            memory("token_end", tokens, None);
         }
+        drop(gate);
+        drop(up);
+        memory("profile_end", 0, None);
     }
 }
 
