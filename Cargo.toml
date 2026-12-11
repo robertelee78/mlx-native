@@ -57,6 +57,14 @@ tag-name = "{{prefix}}{{version}}"
 # Push tag and commits to remote after publish.
 push-remote = "origin"
 
+# Rust before 1.98 can misalign Mach-O string pools while stripping. Preserve
+# ld64's alignment for release consumers and their build tools on macOS 27.
+[profile.release]
+strip = "none"
+
+[profile.release.build-override]
+strip = "none"
+
 [[example]]
 name = "tq_kernel_replay"
 

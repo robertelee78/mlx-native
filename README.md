@@ -593,6 +593,11 @@ Silicon, checks the declared Rust minimum and semver compatibility, and verifies
 the exact packaged sources and consumers. Retain source, archive, binary and
 device identities, actual execution origins, results and unresolved failures.
 
+Release profiles retain symbols in the consumer and build-tool artifacts.
+Rust before 1.98 can misalign Mach-O string pools when stripping; macOS 27's
+loader rejects affected proc-macro dylibs even when their signatures verify.
+These profiles preserve the linker's alignment without changing optimization.
+
 The full MXFP4 paired cases remain unchanged. Their largest working set exceeds
 the tested 7 GiB hosted M1 VM's capacity; use capacity-qualified owned hardware:
 
