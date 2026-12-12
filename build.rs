@@ -191,6 +191,7 @@ fn main() {
         if stem == "deepseek_tail_rope" || stem == "deepseek41_activation_quant"
             || stem == "deepseek41_vision"
             || stem == "deepseek41_engram"
+            || stem == "deepseek41_attention"
         {
             command.args([
                 "-fno-fast-math",

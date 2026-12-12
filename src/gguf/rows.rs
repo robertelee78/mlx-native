@@ -1,10 +1,10 @@
-//! Allocation-free CPU decoding of selected 256-wide table rows.
+//! Allocation-free CPU decoding of selected Engram rows.
 use super::{dequantize_to_f32, GgmlType};
 use crate::{MlxError, Result};
 use half::bf16;
 use std::{io, ops::Range};
 
-/// Logical values per Engram table row.
+/// Maximum workspace width and logical width of production Engram rows.
 pub const ENGRAM_ROW_WIDTH: usize = 256;
 
 /// Caller-owned scratch, reusable across batches and formats. No table-sized
@@ -23,7 +23,7 @@ impl Default for GgufRowWorkspace {
     }
 }
 
-/// Validated layout of a 256-wide CPU table in an absolute source address space.
+/// Validated CPU table layout in an absolute source address space.
 ///
 /// `GgmlType::MXFP8` and `GgmlType::F8_E4M3` are already-resolved storage
 /// layouts, not wire IDs. GGUF callers must retain the parser's wire-43 extent
@@ -34,6 +34,7 @@ pub struct GgufRowDecoder {
     rows: u64,
     offset: u64,
     row_bytes: usize,
+    width: usize,
 }
 
 fn malformed(message: impl Into<String>) -> MlxError {
@@ -45,6 +46,18 @@ impl GgufRowDecoder {
     /// `offset` is absolute in the source; `extent_bytes` must describe exactly
     /// `rows` complete rows. All table and row addressing uses checked u64 math.
     pub fn new(kind: GgmlType, rows: u64, offset: u64, extent_bytes: u64) -> Result<Self> {
+        Self::with_width(kind, rows, ENGRAM_ROW_WIDTH, offset, extent_bytes)
+    }
+
+    /// One complete block per head in the compact V4.1 oracle, or the
+    /// production width. Neither layout permits a block to straddle rows.
+    pub fn with_width(
+        kind: GgmlType,
+        rows: u64,
+        width: usize,
+        offset: u64,
+        extent_bytes: u64,
+    ) -> Result<Self> {
         match kind {
             GgmlType::MXFP8
             | GgmlType::F8_E4M3
@@ -60,15 +73,20 @@ impl GgufRowDecoder {
             | GgmlType::BF16 => {}
             _ => {
                 return Err(MlxError::UnsupportedDtype(format!(
-                    "{kind:?} is not supported for 256-wide Engram row decoding"
+                    "{kind:?} is not supported for Engram row decoding"
                 )))
             }
         }
         if rows == 0 {
             return Err(malformed("Engram table row count must be non-zero"));
         }
-        let row_bytes =
-            ENGRAM_ROW_WIDTH / kind.block_values() as usize * kind.block_bytes() as usize;
+        let block = kind.block_values() as usize;
+        if !matches!(width, 32 | ENGRAM_ROW_WIDTH) || width % block != 0 {
+            return Err(malformed(format!(
+                "unsupported {kind:?} Engram width {width}"
+            )));
+        }
+        let row_bytes = width / block * kind.block_bytes() as usize;
         let expected = rows
             .checked_mul(row_bytes as u64)
             .ok_or_else(|| malformed("Engram table byte length overflows u64"))?;
@@ -85,11 +103,15 @@ impl GgufRowDecoder {
             rows,
             offset,
             row_bytes,
+            width,
         })
     }
 
     pub fn row_count(&self) -> u64 {
         self.rows
+    }
+    pub fn width(&self) -> usize {
+        self.width
     }
     pub fn row_bytes(&self) -> usize {
         self.row_bytes
@@ -128,7 +150,7 @@ impl GgufRowDecoder {
                 source.start, source.end
             )));
         }
-        let required = rows.len().checked_mul(ENGRAM_ROW_WIDTH).ok_or_else(|| {
+        let required = rows.len().checked_mul(self.width).ok_or_else(|| {
             MlxError::InvalidArgument("Engram selected output length overflows usize".into())
         })?;
         if output_len < required {
@@ -162,7 +184,7 @@ impl GgufRowDecoder {
             }
         } else {
             // The existing F32 decoder owns all codec arithmetic and errors.
-            dequantize_to_f32(bytes, self.kind, decoded)?;
+            dequantize_to_f32(bytes, self.kind, &mut decoded[..self.width])?;
             for (value, &scalar) in output.iter_mut().zip(decoded.iter()) {
                 *value = bf16::from_f32(scalar);
             }
@@ -174,7 +196,7 @@ impl GgufRowDecoder {
     /// duplicate indices. `source_offset` is the absolute address of `bytes[0]`;
     /// the slice can be a bounded window, not the complete table.
     ///
-    /// Output needs at least `rows.len() * 256` values; its tail is untouched.
+    /// Output needs at least `rows.len() * self.width()` values; its tail is untouched.
     /// Invalid selections/ranges/lengths are rejected before writing output.
     /// Quantized and FP8 values use the canonical F32 codec followed by BF16
     /// round-to-nearest, ties-to-even, preserving subnormals and signed zeros.
@@ -191,7 +213,7 @@ impl GgufRowDecoder {
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| malformed("Engram byte-window end overflows u64"))?;
         self.validate_selection(&(source_offset..end), rows, output.len())?;
-        for (&row, out) in rows.iter().zip(output.chunks_exact_mut(ENGRAM_ROW_WIDTH)) {
+        for (&row, out) in rows.iter().zip(output.chunks_exact_mut(self.width)) {
             let range = self.row_range(row)?;
             // Validation above proves this relative range is inside the slice.
             let start = usize::try_from(range.start - source_offset)
@@ -228,7 +250,7 @@ impl GgufRowDecoder {
         F: FnMut(u64, &mut [u8]) -> io::Result<()>,
     {
         self.validate_selection(&source, rows, output.len())?;
-        for (&row, out) in rows.iter().zip(output.chunks_exact_mut(ENGRAM_ROW_WIDTH)) {
+        for (&row, out) in rows.iter().zip(output.chunks_exact_mut(self.width)) {
             let range = self.row_range(row)?;
             let bytes = &mut workspace.encoded[..self.row_bytes];
             read_exact_at(range.start, bytes).map_err(|error| {
@@ -240,5 +262,39 @@ impl GgufRowDecoder {
             self.decode_row(bytes, &mut workspace.decoded, out)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_rows_never_cross_a_block_or_touch_output_padding() {
+        let mut bytes = [0x38u8; 66];
+        bytes[0] = 127;
+        bytes[33] = 128;
+        let d = GgufRowDecoder::with_width(GgmlType::MXFP8, 2, 32, 57, 66).unwrap();
+        let mut out = [bf16::ZERO; 97];
+        d.decode_bytes_bf16(
+            &bytes,
+            57,
+            &[1, 0, 1],
+            &mut out,
+            &mut GgufRowWorkspace::default(),
+        )
+        .unwrap();
+        for (i, value) in out.iter().enumerate() {
+            assert_eq!(
+                value.to_f32(),
+                match i {
+                    32..64 => 1.0,
+                    96 => 0.0,
+                    _ => 2.0,
+                }
+            );
+        }
+        assert!(GgufRowDecoder::with_width(GgmlType::MXFP8, 2, 32, 57, 65).is_err());
+        assert!(GgufRowDecoder::with_width(GgmlType::Q6_K, 2, 32, 0, 0).is_err());
     }
 }

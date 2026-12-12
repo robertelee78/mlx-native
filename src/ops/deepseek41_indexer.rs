@@ -13,6 +13,7 @@ pub const DEEPSEEK41_INDEXER_HEADS: usize = 32;
 pub const DEEPSEEK41_INDEXER_HEAD_DIM: usize = 128;
 pub const DEEPSEEK41_INDEXER_TOP_K: usize = 512;
 pub const DEEPSEEK41_INDEXER_SCORE_KERNEL: &str = "deepseek41_indexer_score_bf16";
+pub const DEEPSEEK41_INDEXER_SCORE_RNE_KERNEL: &str = "deepseek41_indexer_score_rne_bf16";
 pub const DEEPSEEK41_INDEXER_SCORE_MMA_KERNEL: &str = "deepseek41_indexer_score_mma_bf16";
 pub const DEEPSEEK41_INDEXER_TOPK_BLOCK_KERNEL: &str = "deepseek41_indexer_topk_block_i32";
 pub const DEEPSEEK41_INDEXER_TOPK_MERGE_KERNEL: &str = "deepseek41_indexer_topk_merge_i32";
@@ -29,6 +30,10 @@ pub static DEEPSEEK41_INDEXER_SHADER_SOURCE: &str =
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(
         DEEPSEEK41_INDEXER_SCORE_KERNEL,
+        DEEPSEEK41_INDEXER_SHADER_SOURCE,
+    );
+    registry.register_source(
+        DEEPSEEK41_INDEXER_SCORE_RNE_KERNEL,
         DEEPSEEK41_INDEXER_SHADER_SOURCE,
     );
     registry.register_source(
@@ -241,6 +246,46 @@ pub fn dispatch_deepseek41_indexer_into(
         output_column_offset,
         params,
         DEEPSEEK41_INDEXER_SCORE_KERNEL,
+    )
+}
+
+/// Diagnostic variant of [`dispatch_deepseek41_indexer_into`] matching the
+/// reference BF16 score boundaries. Supply already scaled, BF16-rounded
+/// head `weights` widened to F32. The dot before ReLU, weighted contribution,
+/// and sum across heads each round to BF16 (nearest, ties to even).
+///
+/// Selection leaves the causal F32 `scratch` `[batch, query_len, kv_len]`
+/// intact for candidate reduction. Size the separate I32 workspace with
+/// [`deepseek41_indexer_topk_scratch_elements`].
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_indexer_into_bf16(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    topk_scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    output_row_stride: usize,
+    output_column_offset: usize,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        topk_scratch,
+        output,
+        output_row_stride,
+        output_column_offset,
+        params,
+        DEEPSEEK41_INDEXER_SCORE_RNE_KERNEL,
     )
 }
 
