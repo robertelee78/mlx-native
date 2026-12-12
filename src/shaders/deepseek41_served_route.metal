@@ -43,7 +43,8 @@ namespace ds41_served_route {
 // For ordinary logits the rounding of 1 + tail BEFORE log is observable
 // in top-k ties. Only the small-tail branch avoids this addition.
 inline float score(float z) {
-    const float tail = precise::exp(-abs(z));
+    // Served Metal uses fast elementary functions for route scores.
+    const float tail = fast::exp(-abs(z));
     float correction;
     if (tail < 1.0e-4f) {
         const float coefficient = 0.5f - precise::divide(tail, 3.0f);
@@ -51,7 +52,7 @@ inline float score(float z) {
     } else {
         correction = precise::log(1.0f + tail);
     }
-    return precise::sqrt(max(0.0f, z) + correction);
+    return fast::sqrt(max(0.0f, z) + correction);
 }
 
 struct Winner {

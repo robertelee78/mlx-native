@@ -131,3 +131,82 @@ fn short_prefill_preserves_partition_rounding_before_narrowing() {
         }
     }
 }
+
+#[test]
+fn projection_slice_uses_joined_width_for_partition_rounding() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    for (m, k, n) in [(93, 512, 2304), (257, 512, 512)] {
+        let mut x = buffer(&device, DType::F32, &[m, k]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.0);
+        let mut w = buffer(&device, DType::F32, &[n, k]);
+        let dst = w.as_mut_slice::<f32>().unwrap();
+        dst.fill(0.0);
+        // Split at K/2: the unit is lost in the negative partial. Joined
+        // width: cancellation is complete before the unit is accumulated.
+        dst[0] = 67_108_864.;
+        dst[k / 2] = -67_108_864.;
+        dst[k / 2 + 16] = 1.;
+        let y = buffer(&device, DType::F32, &[m, n]);
+        for (paired, want) in [(false, 0.), (true, 1.)] {
+            let project = if !paired {
+                dispatch_deepseek41_served_dense
+            } else if n == 512 {
+                dispatch_deepseek41_served_dense_slice::<1792>
+            } else {
+                dispatch_deepseek41_served_dense_slice::<4608>
+            };
+            let mut enc = device.command_encoder().unwrap();
+            project(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+            enc.commit_and_wait().unwrap();
+            for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
+                assert_eq!(row[0], want);
+            }
+        }
+        let mut enc = device.command_encoder().unwrap();
+        assert!(dispatch_deepseek41_served_dense_slice::<512>(
+            &mut enc,
+            &mut registry,
+            &device,
+            &x,
+            &w,
+            &y
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn router_preserves_partial_last_partition_and_f32_output() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let mut w = buffer(&device, DType::BF16, &[384, 5120]);
+    let ws = w.as_mut_slice::<bf16>().unwrap();
+    ws.fill(bf16::ZERO);
+    for (i, v) in [
+        (0, 67_108_864.),
+        (2048, -67_108_864.),
+        (2064, 1.),
+        (4096, 2.),
+        (5119, 1. / 1024.),
+    ] {
+        ws[i] = bf16::from_f32(v);
+    }
+    for (m, want) in [(1706, 2. + 1. / 1024.), (1707, 3. + 1. / 1024.)] {
+        let mut x = buffer(&device, DType::F32, &[m, 5120]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.);
+        let y = buffer(&device, DType::F32, &[m, 384]);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_router_mm(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(384) {
+            assert_eq!(row[0], want);
+        }
+    }
+}

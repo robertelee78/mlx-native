@@ -52,6 +52,77 @@ pub fn dispatch_deepseek41_served_dense(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Product::Dense,
+    )
+}
+
+/// Project one output slice of a joined gate/up or query/KV matrix.
+/// Same buffer contract as [`dispatch_deepseek41_served_dense`], single
+/// group only. Use the original matrix width for the split-K schedule,
+/// even when the loader stores the projections in separate buffers.
+pub fn dispatch_deepseek41_served_dense_slice<const JOINED: usize>(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Product::Slice(JOINED),
+    )
+}
+
+/// Unrounded F32 router scores for the served main graph above GEMV width.
+/// Input: BF16-rounded F32 [M,5120]. Weight: BF16 [384,5120]. Output:
+/// F32 [M,384]. Same ordering and alias rules as the dense product.
+pub fn dispatch_deepseek41_served_router_mm(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Product::Router,
+    )
+}
+
+enum Product {
+    Dense,
+    Slice(usize),
+    Router,
+}
+
+fn dispatch(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    product: Product,
+) -> Result<()> {
     let err = |msg: &str| MlxError::InvalidArgument(format!("deepseek41_served_dense: {msg}"));
     let &[m, width] = input.shape() else {
         return Err(err("expected input matrix"));
@@ -68,6 +139,11 @@ pub fn dispatch_deepseek41_served_dense(
     };
     if n == 0 || n % 32 != 0 || groups > 64 || [width, m, n].into_iter().any(|s| s > 1 << 20) {
         return Err(err("invalid tile extent"));
+    }
+    if let Product::Slice(cols) = product {
+        if groups != 1 || cols <= n || cols > 1 << 20 || cols % 32 != 0 {
+            return Err(err("invalid joined projection width"));
+        }
     }
     let name = match weight.dtype() {
         DType::F32 => DEEPSEEK41_SERVED_DENSE_KERNELS[0],
@@ -91,8 +167,31 @@ pub fn dispatch_deepseek41_served_dense(
     {
         return Err(err("unsupported SIMD width"));
     }
-    let parts = if groups == 1 { partitions(m, n, k) } else { 1 };
-    let params = [m as u32, n as u32, k as u32, groups as u32, parts as u32];
+    let (span, narrow) = match product {
+        // F32 router accumulates 2048 + 2048 + 1024 on the served Ultra
+        // schedule below the regular GEMM crossover. Do not round its store.
+        Product::Router => {
+            if m <= 16
+                || weight.dtype() != DType::BF16
+                || weight.shape() != [384, 5120]
+                || groups != 1
+            {
+                return Err(err("invalid wide router"));
+            }
+            (if k >= 3 * m.max(n) { 2048 } else { k }, false)
+        }
+        Product::Slice(cols) => (k / partitions(m, cols, k), true),
+        Product::Dense if groups == 1 => (k / partitions(m, n, k), true),
+        Product::Dense => (k, true),
+    };
+    let params = [
+        m as u32,
+        n as u32,
+        k as u32,
+        groups as u32,
+        (span / 4) as u32,
+        narrow as u32,
+    ];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![x, w], vec![y]);
