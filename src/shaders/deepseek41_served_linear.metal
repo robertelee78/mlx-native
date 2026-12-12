@@ -82,6 +82,51 @@ kernel void ds41_linear_input<packed_ushort4, false>(
     constant DS41ServedLinearDims &, device const packed_float4 *,
     device const packed_ushort4 *, device float *, uint, uint, uint);
 
+// Outside the fused decode block, each lane accumulates eight dot4s
+// before adding to the running sum. The tiny index projection gets a
+// whole SIMD per head; standalone KV shares it between two columns.
+kernel void deepseek41_served_linear_wide_control(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const packed_ushort4 *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint lanes = dims.columns == 32 ? 32 : 16;
+    const uint column = group.x * (32 / lanes) + lane / lanes;
+    const uint stripe = lane % lanes;
+    const uint tile = (dims.rows + grid.y - 1) / grid.y;
+    const uint first = group.y * tile;
+    const uint count = min(tile, dims.rows - first);
+    w += column * 1280;
+    x += first * 1280;
+    float sums[5] = {};
+    for (uint base = stripe; base < 1280; base += 8 * lanes) {
+        float4 weights[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j)
+            weights[j] = ds41_linear_unpack(w[base + j * lanes]);
+        #pragma unroll
+        for (uint r = 0; r < 5; ++r) {
+            if (r < count) {
+                float chunk = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j)
+                    chunk += dot(weights[j], float4(x[r * 1280 + base + j * lanes]));
+                sums[r] += chunk;
+            }
+        }
+    }
+    for (uint r = 0; r < count; ++r) {
+        float sum = sums[r];
+        for (ushort delta = lanes / 2; delta; delta >>= 1)
+            sum += simd_shuffle_xor(sum, delta);
+        if (stripe == 0)
+            out[(first + r) * dims.columns + column] = ds41_linear_round(sum);
+    }
+}
+
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
 template<uint Width, uint Lanes>
