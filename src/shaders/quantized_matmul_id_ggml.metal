@@ -59,8 +59,8 @@ inline bool poison_invalid_expert_id(
     device float * dst,
     constant GgmlMatvecIdParams & p,
     uint expert_id,
-    int output_row,
-    int first_column,
+    int64_t output_row,
+    int64_t first_column,
     int column_count,
     bool write_poison
 ) {
@@ -69,7 +69,7 @@ inline bool poison_invalid_expert_id(
     }
     if (write_poison) {
         for (int column = 0; column < column_count; column++) {
-            const int output_column = first_column + column;
+            const int64_t output_column = first_column + column;
             if (output_column < p.ne01) {
                 dst[output_row * p.ne0 + output_column] =
                     p.zero_invalid_id != 0 ? 0.0f : NAN;
@@ -3570,21 +3570,21 @@ kernel void kernel_mul_mv_id_iq_f32_impl(
     uint tiisg [[thread_index_in_simdgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]]
 ) {
-    const int output_row = tgpig.y;
-    const int first_row = (tgpig.x * N_SIMDGROUP + sgitg) * N_DST;
+    const uint output_row = tgpig.y;
+    const int64_t first_row = (int64_t(tgpig.x) * N_SIMDGROUP + sgitg) * N_DST;
     if (output_row >= p.ne1 || first_row >= p.ne01) return;
     const uint expert_id = ids[output_row];
     if (poison_invalid_expert_id(
             dst, p, expert_id, output_row, first_row, N_DST, tiisg == 0)) return;
 
-    const int nb = p.ne00 / QK_K;
+    const uint nb = uint(p.ne00 / QK_K);
     device const block_q * x = (device const block_q *)(
         src0 + uint64_t(expert_id) * p.expert_stride) + uint64_t(first_row) * nb;
     device const float * y = src1 + (output_row / p.top_k) * p.ne10;
     float sumf[N_DST] = {0.f};
-    for (int ib32 = tiisg; ib32 < nb * 8; ib32 += N_SIMDWIDTH) {
+    for (uint ib32 = tiisg; ib32 < nb * 8; ib32 += N_SIMDWIDTH) {
         float yl[32];
-        for (int j = 0; j < 32; ++j) yl[j] = y[32 * ib32 + j];
+        for (int j = 0; j < 32; ++j) yl[j] = y[uint64_t(ib32) * 32 + j];
         for (int row = 0; row < N_DST && first_row + row < p.ne01; ++row)
             sumf[row] += dot_iq32(x + row * nb + ib32 / 8, ib32 % 8, yl);
     }
