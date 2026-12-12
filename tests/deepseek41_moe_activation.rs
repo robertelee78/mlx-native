@@ -44,13 +44,19 @@ fn every_shape_swiglu_matches_asymmetric_clamp_cpu_with_and_without_route_weight
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     for shape in SHAPES {
-        let (i, rows) = (shape.intermediate_dim(), 3);
+        let (i, rows) = (shape.intermediate_dim(), 5);
         let mut gv = (0..rows * i)
             .map(|n| (n % 97) as f32 * 0.31 - 15.0)
             .collect::<Vec<_>>();
         let mut uv = (0..rows * i)
             .map(|n| (n % 89) as f32 * 0.39 - 18.0)
             .collect::<Vec<_>>();
+        // Weighted down-projection inputs on opposite sides of BF16 ties.
+        // A tolerance on F32 alone misses a changed FP8 code downstream.
+        gv[2] = -0.96484375;
+        uv[2] = 0.76171875;
+        gv[i + 2] = 0.24609375;
+        uv[i + 2] = -0.3203125;
         gv[0] = -12.0;
         uv[0] = -20.0;
         gv[1] = 20.0;
@@ -58,7 +64,7 @@ fn every_shape_swiglu_matches_asymmetric_clamp_cpu_with_and_without_route_weight
         gv[i - 1] = -1000.0; // finite exp overflow is a valid negative-zero SiLU
         let gate = floats(&device, &gv, vec![rows, i]);
         let up = floats(&device, &uv, vec![rows, i]);
-        let wv = [0.25, 1.5, 0.0];
+        let wv = [0.2979868, 0.2849027, 0.0, 0.25, 1.5];
         let weights = floats(&device, &wv, vec![rows]);
         let output = alloc(&device, DType::F32, vec![rows, i]);
         let status = alloc(&device, DType::U32, vec![1]);
@@ -89,7 +95,13 @@ fn every_shape_swiglu_matches_asymmetric_clamp_cpu_with_and_without_route_weight
             )
             .unwrap();
             enc.commit_and_wait().unwrap();
-            close(output.as_slice::<f32>().unwrap(), &want, 3e-5);
+            let got = output.as_slice::<f32>().unwrap();
+            close(got, &want, 3e-5);
+            if weighted {
+                for n in [2, i + 2] {
+                    assert_eq!(half::bf16::from_f32(got[n]), half::bf16::from_f32(want[n]));
+                }
+            }
             assert_eq!(status.as_slice::<u32>().unwrap(), &[0]);
         }
     }

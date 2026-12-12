@@ -193,6 +193,7 @@ fn main() {
             || stem == "deepseek41_engram"
             || stem == "deepseek41_attention"
             || stem == "deepseek41_hc"
+            || stem == "deepseek41_moe_activation"
             || stem == "deepseek41_moe_routing"
             || stem == "deepseek41_projection"
             || stem == "deepseek41_rms"

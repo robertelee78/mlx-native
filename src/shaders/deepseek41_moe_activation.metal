@@ -1,6 +1,12 @@
 // DeepSeek-V4.1 clamp-10 SwiGLU and stable ascending-expert reduction.
 #include <metal_stdlib>
 using namespace metal;
+#ifndef MLX_DEEPSEEK41_EXP
+#include "deepseek41_exp.h"
+#endif
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
 
 struct DeepSeek41ActivationParams {
     uint count;
@@ -32,7 +38,9 @@ kernel void deepseek41_moe_swiglu_impl(
         const float raw_up = up[base + feature];
         const float clamped_gate = min(raw_gate, 10.0f);
         const float clamped_up = clamp(raw_up, -10.0f, 10.0f);
-        const float silu = clamped_gate / (1.0f + exp(-clamped_gate));
+        // Two F32 ulps at a BF16 midpoint can change the following FP8 code.
+        // Preserve SiLU, then the up product, then the expert weight.
+        const float silu = precise::divide(clamped_gate, 1.0f + ds41_exp(-clamped_gate));
         activated[part] = silu * clamped_up * weight;
         local_bad |= (!isfinite(raw_gate) || !isfinite(raw_up)
             || !isfinite(activated[part])) ? 1u : 0u;

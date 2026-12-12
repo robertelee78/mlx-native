@@ -12,8 +12,13 @@ use crate::error::{MlxError, Result};
 use crate::kernel_registry::KernelRegistry;
 
 pub const DEEPSEEK41_MOE_SWIGLU_LIMIT: f32 = 10.0;
-pub static DEEPSEEK41_MOE_ACTIVATION_SHADER_SOURCE: &str =
-    include_str!("../shaders/deepseek41_moe_activation.metal");
+pub static DEEPSEEK41_MOE_ACTIVATION_SHADER_SOURCE: &str = concat!(
+    "/*\n",
+    include_str!("../../LICENSE-BOOST-sleef"),
+    "*/\n",
+    include_str!("../shaders/deepseek41_exp.h"),
+    include_str!("../shaders/deepseek41_moe_activation.metal")
+);
 const THREADS: u64 = 256;
 
 fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
