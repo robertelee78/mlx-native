@@ -190,3 +190,86 @@ fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
         assert_eq!(run(&order), 1);
     }
 }
+
+#[test]
+fn unsorted_verification_preserves_quartet_cancellation_and_slot_order() {
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    for (shape, m) in [
+        (DeepSeek41Shape::SyntheticDspark, 5),
+        (DeepSeek41Shape::SyntheticMain, 16),
+    ] {
+        let (e, h, n, k) = (
+            shape.experts(),
+            shape.hidden_dim(),
+            shape.intermediate_dim(),
+            shape.top_k(),
+        );
+        let mut gate = vec![0u8; e * h * n / 32 * 17];
+        let mut up = gate.clone();
+        let mut down = gate.clone();
+        for expert in 0..e {
+            for col in [0, 4, 5, 8] {
+                let p = (expert * n + col) * (h / 32) * 17;
+                // (2^26) + (-2^26 + 1) + 1 = 1, not 2.
+                gate[p] = 127;
+                for t in [0, 4, 5, 8] {
+                    gate[p + 1 + t] = 2;
+                }
+                up[p] = if col == 5 || col == 8 { 101 } else { 127 };
+                up[p + 9] = 2;
+            }
+            let p = ((expert + 1) * h - 1) * (n / 32) * 17;
+            down[p] = 127 + expert as u8;
+            // The first tiny term rounds away in its quartet, not the second.
+            for t in [0, 4, 5, 8] {
+                down[p + 1 + t] = if t == 4 { 10 } else { 2 };
+            }
+        }
+        let banks = [gate, up, down].map(|v| upload(&d, DType::U8, vec![v.len()], &v));
+        let mut x = vec![0f32; m * h];
+        for row in x.chunks_exact_mut(h) {
+            row[0] = 2f32.powi(26);
+            row[4] = -row[0];
+            row[5] = 1.;
+            row[8] = 1.;
+        }
+        let x = upload(&d, DType::F32, vec![m, h], &x);
+        let weights: Vec<_> = (0..m * k).map(|i| 2f32.powi(-((i % k) as i32))).collect();
+        let scores = upload(&d, DType::F32, vec![m * k], &weights);
+        let act = upload(&d, DType::F32, vec![m * k, n], &vec![f32::NAN; m * k * n]);
+        let y = upload(&d, DType::F32, vec![m * k, h], &vec![f32::NAN; m * k * h]);
+        let mut order: Vec<_> = (0..m * k).map(|i| ((i * 5 + 3) % e) as u32).collect();
+        order[1] = e as u32;
+        let ids = upload(&d, DType::U32, vec![m, k], &order);
+        let mut enc = d.command_encoder().unwrap();
+        dispatch_deepseek41_served_experts(
+            &mut enc,
+            &mut reg,
+            &d,
+            &x,
+            &ids,
+            &scores,
+            banks.each_ref(),
+            &act,
+            &y,
+            shape,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        for (i, row) in y
+            .as_logical_slice::<f32>()
+            .unwrap()
+            .chunks_exact(h)
+            .enumerate()
+        {
+            if i == 1 {
+                assert!(row.iter().all(|x| x.is_nan()));
+                continue;
+            }
+            let tiny = bf16::from_f32(weights[i] * 2f32.powi(-26) / (1. + (-1f32).exp())).to_f32();
+            assert_eq!(row[h - 1], tiny * 2f32.powi(order[i] as i32));
+            assert!(row[..h - 1].iter().all(|x| *x == 0.));
+        }
+    }
+}

@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct DS41ServedQmvDims {
-    uint tile_rows, columns, packs, stride; // Four K elements per packed load.
+    uint tile_rows, columns, packs, stride, rows; // Four K elements per packed load.
 };
 
 // Each weight already includes its 32-element group's power-of-two
@@ -20,6 +20,7 @@ kernel void ds41_qmv_single(
         uint lane [[thread_index_in_simdgroup]]) {
     const uint first = group * 8 + simd * 4;
     if (first >= p.columns) return;
+    if (p.stride != p.packs) x += (first / 1024) * p.packs;
     float sums[4] = {};
     for (uint i = 2 * lane; i < p.packs; i += 64) {
         const float4 lo = float4(x[i]);
@@ -58,6 +59,7 @@ kernel void ds41_qmv_wide(
     if (column >= p.columns) return;
     const uint stripe = tid % 16;
     w += column * p.packs;
+    const uint count = min(p.tile_rows, p.rows - tile.y * p.tile_rows);
     x += tile.y * p.tile_rows * p.stride;
     if (p.stride != p.packs) x += (column / 1024) * p.packs;
     out += tile.y * p.tile_rows * p.columns + column;
@@ -68,7 +70,7 @@ kernel void ds41_qmv_wide(
         for (uint j = 0; j < 8; ++j) weights[j] = float4(w[i + j]);
         #pragma unroll
         for (uint r = 0; r < 5; ++r) {
-            if (r < p.tile_rows) {
+            if (r < count) {
                 float group_sum = 0.0f;
                 #pragma unroll
                 for (uint j = 0; j < 8; ++j) {
@@ -80,7 +82,7 @@ kernel void ds41_qmv_wide(
     }
     #pragma unroll
     for (uint r = 0; r < 5; ++r) {
-        if (r < p.tile_rows) {
+        if (r < count) {
             float result = sums[r];
             #pragma unroll
             for (ushort step = 8; step != 0; step >>= 1)

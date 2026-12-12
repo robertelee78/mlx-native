@@ -78,7 +78,7 @@ fn project(
         (Some(true), 5120, 32 | 512) => (CONTROL, 1, 640),
         (Some(false), 5120, 512) => (POOL, 1, 640),
         (None, 5120, 1280 | 512) => (INPUT, 1, 640),
-        (None, 1280, 32768) => (QUERY, 8, 128),
+        (None, 1280, 4096 | 32768) => (QUERY, 8, 128),
         (None, 8192, 5120) => (OUTPUT, 4, 128),
         _ => return Err(error("unsupported attention projection geometry")),
     };

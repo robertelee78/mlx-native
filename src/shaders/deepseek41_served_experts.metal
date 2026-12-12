@@ -203,3 +203,66 @@ kernel void deepseek41_served_dense_decode_down(
         output[token * h + col] = isfinite(y) ? y : 0;
     }
 }
+
+// Unsorted Flash verification and DSpark gather. Each lane accumulates a
+// quartet at a time, applies the block exponent once per lane fragment,
+// then advances by a SIMD width. Reassociating these sums changes BF16 ties.
+#pragma clang fp reassociate(off)
+namespace flash_gather {
+template <uint Step>
+inline float dot_terms(device const uchar *block, device const float *x, uint offset) {
+    float sum = 0;
+#pragma unroll
+    for (uint j = 0; j < Step; j += 4) {
+        float4 product;
+#pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            uint t = offset + j + i;
+            uint q = (uint(block[1 + t % 16]) >> (t < 16 ? 0 : 4)) & 15;
+            product[i] = x[j + i] * e2m1[q];
+        }
+        sum += product.x + product.y + product.z + product.w;
+    }
+    uint e = block[0];
+    return sum * as_type<float>(e ? e << 23 : 0x00400000u);
+}
+} // namespace flash_gather
+
+template <bool Gate>
+kernel void served_gather(constant uint4 &dims [[buffer(0)]], device const float *x [[buffer(1)]],
+                         device const uchar *weight [[buffer(2)]], device const uint *ids [[buffer(3)]],
+                         device float *output [[buffer(4)]], device const uchar *up [[buffer(5)]],
+                         device const float *scores [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint step = Gate ? 16 : 8;
+    const uint slots = dims.x, n = dims.y, k = dims.z, experts = dims.w;
+    const uint col = tile.x * 4, row = tile.y, id = ids[row];
+    output += row * n + col;
+    if (id >= experts) {
+        if (lane < 4) output[lane] = NAN;
+        return;
+    }
+    x += (row / slots) * k;
+    const uint stride = k / 32 * 17;
+    const ulong base = ulong(id * n + col) * stride;
+    float4 a = 0, b = 0;
+    for (uint pos = lane * step; pos < k; pos += 32 * step) {
+#pragma unroll
+        for (uint j = 0; j < 4; j++) {
+            const ulong offset = base + j * stride + pos / 32 * 17;
+            a[j] += flash_gather::dot_terms<step>(weight + offset, x + pos, pos % 32);
+            if constexpr (Gate)
+                b[j] += flash_gather::dot_terms<step>(up + offset, x + pos, pos % 32);
+        }
+    }
+    a = simd_sum(a);
+    if constexpr (Gate) b = simd_sum(b);
+    if (lane < 4) {
+        if constexpr (Gate) output[lane] = activate(a[lane], b[lane], scores[row]);
+        else output[lane] = a[lane];
+    }
+}
+template [[host_name("deepseek41_served_dense_gather_gate_up")]] kernel decltype(served_gather<true>)
+    served_gather<true>;
+template [[host_name("deepseek41_served_dense_gather_down")]] kernel decltype(served_gather<false>)
+    served_gather<false>;

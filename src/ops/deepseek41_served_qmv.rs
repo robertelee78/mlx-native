@@ -28,11 +28,11 @@ pub fn register(registry: &mut KernelRegistry) {
 /// and widen into F32 `output [M,N]`. No activation quantization or bias.
 ///
 /// Accepts 1..=5 rows for the draft FC, KV, Q-A/B, O-B and separate shared
-/// projections, and Engram KV. Five-row draft heads use input [5,32768],
-/// weight [8192,4096] or [8,1024,4096] and output [5,8192]; each group
+/// projections, and Engram KV. Unfused grouped heads use input [M,32768],
+/// weight [8192,4096] or [8,1024,4096] and output [M,8192]; each group
 /// of 1024 output columns reads its own 4096-channel input slice.
-/// At six rows only KV retains this reduction on M5; the other
-/// products use matrix units. Not the fused target attention reduction.
+/// Grouped products use 1..=17 rows. The separate single-group KV
+/// projection also accepts six rows. Not the fused target attention reduction.
 /// Supply contiguous disjoint views and order input writes before dispatch.
 /// Includes the output barrier.
 pub fn dispatch_deepseek41_served_qmv(
@@ -49,7 +49,9 @@ pub fn dispatch_deepseek41_served_qmv(
         return Err(error("expected input matrix"));
     };
     let (k, n) = match (m, width, weight.shape()) {
-        (5, 32768, [8192, 4096] | [8, 1024, 4096]) if weight.dtype() == DType::BF16 => (4096, 8192),
+        (1..=17, 32768, [8192, 4096] | [8, 1024, 4096]) if weight.dtype() == DType::BF16 => {
+            (4096, 8192)
+        }
         (_, _, [n, k]) if *k == width && width != 4096 => (width, *n),
         _ => return Err(error("invalid weight geometry")),
     };
@@ -64,7 +66,7 @@ pub fn dispatch_deepseek41_served_qmv(
         return Err(error("unsupported projection geometry"));
     }
     let max_rows = if n == 512 { 6 } else { 5 };
-    if !(1..=max_rows).contains(&m) {
+    if width == k && !(1..=max_rows).contains(&m) {
         return Err(error("expected one to five rows, or six for KV"));
     }
     let name = match (m, weight.dtype()) {
@@ -89,12 +91,13 @@ pub fn dispatch_deepseek41_served_qmv(
         return Err(error("unsupported SIMD or threadgroup size"));
     }
     let columns = if m == 1 { 8 } else { 4 };
-    let tiles = if m == 6 { 2 } else { 1 };
+    let tiles = m.div_ceil(5);
     let dims = [
-        (m / tiles) as u32,
+        m.div_ceil(tiles) as u32,
         n as u32,
         (k / 4) as u32,
         (width / 4) as u32,
+        m as u32,
     ];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
