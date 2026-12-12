@@ -45,6 +45,48 @@ fn assert_close(a: f32, b: f32) {
 }
 
 #[test]
+fn normalized_weights_keep_the_reference_rounding_before_expert_down() {
+    // Selected logits from B3 main position 0 layer 0, without selection
+    // bias. CPU F32 softplus -> sqrt -> topk -> divide by sum -> scale.
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    for shape in [DeepSeek41Shape::SyntheticMain, DeepSeek41Shape::Main] {
+        let e = shape.experts();
+        let mut values = vec![-1.0; e];
+        let bits = [
+            1058138233, 1057778846, 1055870456, 1050075947, 1045045812, 1040440480,
+        ];
+        values[..6].copy_from_slice(&bits.map(f32::from_bits));
+        let logits = floats(&device, &values, vec![1, e]);
+        let bias = floats(&device, &vec![0.0; e], vec![e]);
+        let ids = alloc(&device, DType::I32, vec![1, 6]);
+        let weights = alloc(&device, DType::F32, vec![1, 6]);
+        let status = alloc(&device, DType::U32, vec![1]);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_moe_score_route(
+            &mut enc,
+            &mut registry,
+            &device,
+            &logits,
+            &bias,
+            &ids,
+            &weights,
+            &status,
+            shape,
+            1,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(status.as_slice::<u32>().unwrap(), &[0]);
+        assert_eq!(ids.as_slice::<i32>().unwrap(), &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            weights.as_slice::<u32>().unwrap(),
+            &[1049136998, 1049076896, 1048849861, 1048165605, 1047631984, 1047258902]
+        );
+    }
+}
+
+#[test]
 fn every_shape_matches_cpu_and_witness_observes_actual_selected_boundary() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();

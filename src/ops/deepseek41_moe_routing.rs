@@ -16,8 +16,13 @@ use crate::error::{MlxError, Result};
 use crate::kernel_registry::KernelRegistry;
 
 pub const DEEPSEEK41_MOE_ROUTE_SCALE: f32 = 1.5;
-pub static DEEPSEEK41_MOE_ROUTING_SHADER_SOURCE: &str =
-    include_str!("../shaders/deepseek41_moe_routing.metal");
+pub static DEEPSEEK41_MOE_ROUTING_SHADER_SOURCE: &str = concat!(
+    "/*\n",
+    include_str!("../../LICENSE-BOOST-sleef"),
+    "*/\n",
+    include_str!("../shaders/deepseek41_exp.h"),
+    include_str!("../shaders/deepseek41_moe_routing.metal")
+);
 
 fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
     match shape {

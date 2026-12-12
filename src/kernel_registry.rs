@@ -121,6 +121,8 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_attention_")
         || name.starts_with("deepseek41_engram_")
         || name.starts_with("deepseek41_hc_")
+        || name.starts_with("deepseek41_moe_score_route_")
+        || name.starts_with("deepseek41_moe_sanitize_indices_")
         || name.starts_with("deepseek41_projection_")
         || name.starts_with("deepseek41_rms_")
         || name.starts_with("deepseek41_vision_")
@@ -2809,6 +2811,8 @@ mod tests {
             crate::ops::deepseek41_engram::DEEPSEEK41_ENGRAM_GATE_KERNEL,
             crate::ops::deepseek41_attention::DEEPSEEK41_ATTENTION_KERNELS[0],
             crate::ops::deepseek41_hc::DEEPSEEK41_HC_KERNELS[0],
+            "deepseek41_moe_score_route_main_f32",
+            "deepseek41_moe_score_route_synthetic_main_f32",
             crate::ops::deepseek41_projection::DEEPSEEK41_PROJECTION_KERNELS[0],
             crate::ops::deepseek41_rms::DEEPSEEK41_RMS_KERNEL,
         ] {
