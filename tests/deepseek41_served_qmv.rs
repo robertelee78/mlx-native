@@ -51,6 +51,7 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
         (5120, 512, DType::BF16),
         (5120, 1280, DType::BF16),
         (1280, 32768, DType::BF16),
+        (1280, 4096, DType::F32),
         (8192, 5120, DType::BF16),
         (5120, 2304, DType::BF16),
         (2304, 5120, DType::BF16),
@@ -157,6 +158,11 @@ fn rejects_overlaps_wrong_layout_and_six_row_matrix_route() {
         &matrix(&device, DType::F32, 6, 5120),
         &matrix(&device, DType::BF16, 1280, 5120),
         &matrix(&device, DType::F32, 6, 1280),
+    );
+    reject(
+        &matrix(&device, DType::F32, 6, 1280),
+        &matrix(&device, DType::F32, 4096, 1280),
+        &matrix(&device, DType::F32, 6, 4096),
     );
     reject(
         &matrix(&device, DType::F32, 12, 5120),
