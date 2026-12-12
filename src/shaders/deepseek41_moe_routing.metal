@@ -1,18 +1,49 @@
 // DeepSeek-V4.1 closed-shape score routing. No 0731 instantiations.
 #include <metal_stdlib>
 using namespace metal;
+#ifndef MLX_DEEPSEEK41_EXP
+#include "deepseek41_exp.h"
+#endif
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
 
 struct DeepSeek41RoutingParams {
     uint n_tokens;
     uint emit_witness;
 };
 
+// Positive log1p for the vector softplus path. Retain the low part of
+// m/(2+m) and e*ln(2) until the final rounding. Range reduction and
+// polynomial adapted from SLEEF xlog1pf, src/libm/sleefsimdsp.c,
+// Copyright Naoki Shibata and contributors 2010 - 2025.
+// Boost Software License 1.0 (see LICENSE-BOOST-sleef).
+inline float dsv41_log1p_positive(float d) {
+    const int e = ilogb((1.0f + d) * (1.0f / 0.75f));
+    const float t = ldexp(1.0f, -e);
+    const float m = fma(d, t, t - 1.0f);
+    const float den = 2.0f + m;
+    const float den_lo = (2.0f - den) + m;
+    const float inv = precise::divide(1.0f, den);
+    const float x = m * inv;
+    const float x_lo = inv * fma(-x, den_lo, fma(-x, den, m));
+    const float x2 = x * x;
+    const float poly = fma(fma(0.3027294874f, x2, 0.3996108174f), x2, 0.6666694880f);
+    const float hi = float(e) * 0.69314718246459960938f;
+    const float lo = fma(float(e), 0.69314718246459960938f, -hi)
+                   + float(e) * -1.904654323148236017e-9f;
+    const float sum = hi + 2.0f * x;
+    const float err = ((hi - sum) + 2.0f * x) + (lo + 2.0f * x_lo);
+    const float tail = (x2 * x) * poly;
+    const float result = sum + tail;
+    return result + (((sum - result) + tail) + err);
+}
+
 inline float dsv41_sqrt_softplus(float value) {
-    const float tail = exp(-abs(value));
-    const float log_tail = tail < 1.0e-4f
-        ? tail * (1.0f + tail * (-0.5f + tail / 3.0f))
-        : log(1.0f + tail);
-    return sqrt(max(value, 0.0f) + log_tail);
+    if (!isfinite(value)) return NAN;
+    // The reference rounds exp, log1p and sqrt separately. The algebraic
+    // max(x,0)+log1p(exp(-abs(x))) changes expert weights by several ulps.
+    return precise::sqrt(value > 20.0f ? value : dsv41_log1p_positive(ds41_exp(value)));
 }
 
 template<uint K>
@@ -139,7 +170,7 @@ kernel void deepseek41_moe_score_route_impl(
         float normalized[K];
         bool invalid = !isfinite(denominator);
         for (uint slot = 0; slot < K; ++slot) {
-            normalized[slot] = (gathered[slot] / denominator) * 1.5f;
+            normalized[slot] = precise::divide(gathered[slot], denominator) * 1.5f;
             invalid |= !isfinite(normalized[slot]);
         }
         if (invalid) {
