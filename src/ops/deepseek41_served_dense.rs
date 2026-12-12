@@ -9,9 +9,11 @@ pub const DEEPSEEK41_SERVED_DENSE_KERNELS: [&str; 2] = [
     "deepseek41_served_dense_float",
     "deepseek41_served_dense_bfloat",
 ];
+const THIN: &str = "deepseek41_served_dense_thin";
 const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
+    registry.register_source(THIN, SOURCE);
     for name in DEEPSEEK41_SERVED_DENSE_KERNELS {
         registry.register_source(name, SOURCE);
     }
@@ -132,7 +134,9 @@ pub fn dispatch_deepseek41_served_pool_mm(
 
 /// BF16-rounded ratio-one KV or indexer control over compressor spans.
 /// `[M,5120]` times `[512|32,5120]` gives `[M,512|32]` in widened F32.
-/// Same input, alias and ordering rules as [`dispatch_deepseek41_served_pool_mm`].
+/// Index keys use `[M,512]` and `[128,512]` with one 16..=256-row
+/// compressor span per call. M controls the reduction, including on tails.
+/// Same precision, alias and ordering rules as [`dispatch_deepseek41_served_pool_mm`].
 pub fn dispatch_deepseek41_served_span_mm(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
@@ -190,7 +194,11 @@ fn dispatch(
             return Err(err("invalid joined projection width"));
         }
     }
+    // Each logical span uses four interleaved 64-channel stripes for
+    // narrow output or up to 64 rows. F32 pool/router products never do.
+    let thin = matches!(product, Product::Span) && (n == 32 || m <= 64);
     let name = match weight.dtype() {
+        DType::BF16 if thin => THIN,
         DType::F32 => DEEPSEEK41_SERVED_DENSE_KERNELS[0],
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
         _ => return Err(err("invalid matrix type")),
@@ -215,12 +223,7 @@ fn dispatch(
     let (span, narrow) = match product {
         // Compressor projections operate on logical 256-row spans, not
         // the whole prefill. Only the router crosses over to a single K pass.
-        Product::Wide(_) | Product::Span => {
-            let (cols, narrow) = match product {
-                Product::Wide(cols) => (cols, false),
-                Product::Span if matches!(n, 32 | 512) => (n, true),
-                _ => return Err(err("invalid compressor projection")),
-            };
+        Product::Wide(cols) => {
             if m <= 16
                 || weight.dtype() != DType::BF16
                 || weight.shape() != [cols, 5120]
@@ -234,8 +237,27 @@ fn dispatch(
                 } else {
                     2048
                 },
-                narrow,
+                false,
             )
+        }
+        Product::Span => {
+            if m < 16 || groups != 1 || weight.dtype() != DType::BF16 || weight.shape() != [n, k] {
+                return Err(err("invalid compressor span"));
+            }
+            let span = match (k, n) {
+                (5120, 32 | 512) => 2048,
+                // With 256 keys a single matrix product wins. For a
+                // smaller grid the reduction splits at the K midpoint.
+                (512, 128) if m <= 256 => {
+                    if m == 256 {
+                        512
+                    } else {
+                        256
+                    }
+                }
+                _ => return Err(err("invalid compressor projection")),
+            };
+            (span, true)
         }
         Product::Slice(cols) => (k / partitions(m, cols, k), true),
         Product::Dense if groups == 1 => (k / partitions(m, n, k), true),

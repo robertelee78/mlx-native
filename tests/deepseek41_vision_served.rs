@@ -109,3 +109,54 @@ fn nonlinear_partial_tile_preserves_intermediate_rounding() {
         [0., -0.158203125, 0., 0.84375, 4.]
     );
 }
+
+// With fast-math contraction the two paths diverge on trained attention
+// rows even though zero queries and saturated peaks still agree.
+#[test]
+fn tiled_softmax_matches_precise_runtime_source() {
+    let d = MlxDevice::new().unwrap();
+    if !d.name().starts_with("Apple M5") {
+        return;
+    }
+    let shape = [513, 1024];
+    let mut state = 0x9165ab43u32;
+    let mut matrix = || {
+        let mut x = buffer(&d, DType::F32, &shape);
+        for v in x.as_mut_slice::<f32>().unwrap() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *v = bf((state as i32) as f32 / 1073741824.);
+        }
+        x
+    };
+    let (q, k, v) = (matrix(), matrix(), matrix());
+    let project = |reg: &mut KernelRegistry| {
+        let out = buffer(&d, DType::F32, &shape);
+        let mut enc = d.command_encoder().unwrap();
+        served::attention(&mut enc, reg, d.metal_device(), [&q, &k, &v], &out).unwrap();
+        enc.commit_and_wait().unwrap();
+        out
+    };
+    let got = project(&mut KernelRegistry::new());
+    let mut source = KernelRegistry::new();
+    // Override just this entry to force source compilation without changing
+    // the process-wide metallib setting or affecting parallel tests.
+    source.register_source(
+        "deepseek41_vision_served_attention",
+        concat!(
+            include_str!("../src/shaders/deepseek41_vision_served.metal"),
+            "\n"
+        ),
+    );
+    let expected = project(&mut source);
+    for (i, (&a, &b)) in got
+        .as_logical_slice::<f32>()
+        .unwrap()
+        .iter()
+        .zip(expected.as_logical_slice::<f32>().unwrap())
+        .enumerate()
+    {
+        assert_eq!(a, b, "index {i}");
+    }
+}

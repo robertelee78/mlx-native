@@ -2841,6 +2841,7 @@ mod tests {
             crate::ops::deepseek41_attention::DEEPSEEK41_ATTENTION_KERNELS[0],
             crate::ops::deepseek41_decode::DEEPSEEK41_DECODE_KERNELS[0],
             crate::ops::deepseek41_head::DEEPSEEK41_HEAD_KERNELS[0],
+            "deepseek41_vision_served_attention",
             crate::ops::deepseek41_prefill::DEEPSEEK41_PREFILL_KERNELS[0],
             crate::ops::deepseek41_served_hc::DEEPSEEK41_SERVED_HC_KERNELS[0],
             crate::ops::deepseek41_served_dense::DEEPSEEK41_SERVED_DENSE_KERNELS[0],
