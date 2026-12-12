@@ -418,3 +418,44 @@ fn rejects_long_gate_incorrect_dtype_and_overlapping_views_before_encoding() {
     )
     .is_err());
 }
+
+// A one-ULP shift in the logarithm can change BF16 expert contributions
+// for this served layer-11 routing row. Bias fixes the selection order only.
+#[test]
+fn negative_router_logits_keep_the_served_normalized_weights() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let shape = DeepSeek41Shape::Main;
+    let n = shape.experts();
+    let rows = 17;
+    let mut logits = buffer(&d, DType::F32, &[rows, n]);
+    let mut bias = buffer(&d, DType::F32, &[n]);
+    let ids = buffer(&d, DType::I32, &[rows, 6]);
+    let weights = buffer(&d, DType::F32, &[rows, 6]);
+    let invalid = status(&d);
+    let scores = [
+        0xbf532341, 0xbf5ea396, 0xc027edcf, 0xc0349c5c, 0xc039305e, 0xc031b375,
+    ]
+    .map(f32::from_bits);
+    for row in logits.as_mut_slice::<f32>().unwrap().chunks_exact_mut(n) {
+        row.fill(-100.);
+        row[..6].copy_from_slice(&scores);
+    }
+    let prior = bias.as_mut_slice::<f32>().unwrap();
+    prior.fill(0.);
+    prior[..6].copy_from_slice(&[6., 5., 4., 3., 2., 1.]);
+    let mut enc = d.command_encoder().unwrap();
+    dispatch_deepseek41_served_route(
+        &mut enc, &mut r, &d, &logits, &bias, &ids, &weights, &invalid, shape, rows,
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+    let expected = [
+        0x3ed4a6e8, 0x3ed0ac02, 0x3e3aa75b, 0x3e299200, 0x3e23c5dc, 0x3e2d5aec,
+    ]
+    .map(f32::from_bits);
+    for row in weights.as_slice::<f32>().unwrap().chunks_exact(6) {
+        assert_eq!(row, expected);
+    }
+    assert_eq!(invalid.as_slice::<u32>().unwrap(), &[0x80]);
+}

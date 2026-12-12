@@ -104,14 +104,36 @@ pub fn dispatch_deepseek41_served_router_mm(
         input,
         weight,
         output,
-        Product::Router,
+        Product::Wide(384),
+    )
+}
+
+/// Project either half of the served gated compressor before pair pooling.
+/// BF16-rounded F32 `[M,5120]` and BF16 `[512,5120]` produce unrounded
+/// F32 `[M,512]`, M > 16. Same alias and ordering rules as the router.
+pub fn dispatch_deepseek41_served_pool_mm(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Product::Wide(512),
     )
 }
 
 enum Product {
     Dense,
     Slice(usize),
-    Router,
+    Wide(usize),
 }
 
 fn dispatch(
@@ -168,15 +190,15 @@ fn dispatch(
         return Err(err("unsupported SIMD width"));
     }
     let (span, narrow) = match product {
-        // F32 router accumulates 2048 + 2048 + 1024 on the served Ultra
+        // Router and pooled projections accumulate 2048 + 2048 + 1024 on the served Ultra
         // schedule below the regular GEMM crossover. Do not round its store.
-        Product::Router => {
+        Product::Wide(cols) => {
             if m <= 16
                 || weight.dtype() != DType::BF16
-                || weight.shape() != [384, 5120]
+                || weight.shape() != [cols, 5120]
                 || groups != 1
             {
-                return Err(err("invalid wide router"));
+                return Err(err("invalid unrounded projection"));
             }
             (if k >= 3 * m.max(n) { 2048 } else { k }, false)
         }
