@@ -85,6 +85,10 @@ impl Case {
     }
 
     fn check(&self, mask: Option<&[u8]>) {
+        self.check_path(mask, false);
+    }
+
+    fn check_path(&self, mask: Option<&[u8]>, served: bool) {
         let (b, l, d) = (self.batch, self.length, self.width);
         let device = MlxDevice::new().unwrap();
         let mut registry = KernelRegistry::new();
@@ -97,7 +101,12 @@ impl Case {
         root.as_mut_slice::<u16>().unwrap().fill(0x7fc1);
         let output = root.slice_view(32, n).with_shape(vec![b, l, 4, d]).unwrap();
         let mut encoder = device.command_encoder().unwrap();
-        dispatch_deepseek41_engram_gate_bf16(
+        let dispatch = if served {
+            mlx_native::ops::deepseek41_engram::dispatch_deepseek41_engram_served
+        } else {
+            dispatch_deepseek41_engram_gate_bf16
+        };
+        dispatch(
             &mut encoder,
             &mut registry,
             &device,
@@ -110,7 +119,9 @@ impl Case {
         )
         .unwrap();
         encoder.commit_and_wait().unwrap();
-        assert_origin(&registry);
+        if !served {
+            assert_origin(&registry);
+        }
         let guarded = root.as_slice::<u16>().unwrap();
         assert_eq!(&guarded[..16], &[0x7fc1; 16]);
         assert_eq!(&guarded[16 + n..], &[0x7fc1; 16]);
@@ -169,6 +180,7 @@ fn exact_four_lane_add_with_image_mask_and_signed_floor() {
             }
         }
         case.check(Some(&[1, 0, 1, 1, 255, 0]));
+        case.check_path(Some(&[1, 0, 1, 1, 255, 0]), true);
     }
 }
 

@@ -35,6 +35,7 @@ use crate::ops::dense_mm_capability::is_unavailable_tensor_api;
 use crate::ops::quantized_matmul_ggml::GgmlType;
 use crate::ops::tensor_kernels::{require_tensor_kernel_family, TensorKernelFamily};
 
+pub mod served_mxfp4;
 mod moe_tiles;
 pub use moe_tiles::{
     moe_tiles_column_tile_exact, moe_tiles_down, moe_tiles_gate_up, moe_tiles_gather,
