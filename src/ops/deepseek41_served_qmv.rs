@@ -28,7 +28,8 @@ pub fn register(registry: &mut KernelRegistry) {
 /// and widen into F32 `output [M,N]`. No activation quantization or bias.
 ///
 /// Accepts 1..=5 rows for the draft FC, KV, Q-A/B, O-B and separate shared
-/// projections, and Engram KV. Unfused grouped heads use input [M,32768],
+/// projections, Engram KV and span-local index queries (1280 → 4096).
+/// Unfused grouped heads use input [M,32768],
 /// weight [8192,4096] or [8,1024,4096] and output [M,8192]; each group
 /// of 1024 output columns reads its own 4096-channel input slice.
 /// Grouped products use 1..=17 rows. The separate single-group KV
@@ -61,7 +62,7 @@ pub fn dispatch_deepseek41_served_qmv(
         (k, n),
         (15360 | 8192 | 2304, 5120)
             | (5120, 512 | 1280 | 2304)
-            | (1280, 32768)
+            | (1280, 4096 | 32768)
             | (6144, 25600)
             | (4096, 8192)
     ) {
