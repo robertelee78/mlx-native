@@ -91,3 +91,44 @@ kernel void deepseek41_projection_block32(
     }
     if (lane == 0) output[ulong(group.y) * p.n + group.x] = sum;
 }
+
+// The draft is a matrix even for a single committed token. Its control
+// projections have a different reduction contract from target GEMV.
+kernel void deepseek41_projection_control(
+        constant DeepSeek41ProjectionDims &p [[buffer(0)]],
+        device const float *x                [[buffer(1)]],
+        device const float *weight           [[buffer(2)]],
+        device float *output                 [[buffer(3)]],
+        uint2 tid                            [[thread_position_in_grid]]) {
+    if (tid.x >= p.n || tid.y >= p.rows) return;
+    x += ulong(tid.y) * p.k;
+    weight += ulong(tid.x) * p.k;
+    float sum = 0.0f;
+    for (uint i = 0; i < p.k; ++i) sum = fma(x[i], weight[i], sum);
+    output[ulong(tid.y) * p.n + tid.x] = sum;
+}
+
+kernel void deepseek41_projection_decoded_bf16(
+        constant DeepSeek41ProjectionDims &p [[buffer(0)]],
+        device const float *x                [[buffer(1)]],
+        device const ushort *weight          [[buffer(2)]],
+        device float *output                 [[buffer(3)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    x += ulong(group.y) * p.k;
+    weight += ulong(group.x) * p.k;
+    float sum = 0.0f;
+    for (uint block = 0; block < p.k / 32; block += 32) {
+        const uint count = min(32u, p.k / 32 - block);
+        float dot = 0.0f;
+        if (lane < count) {
+            const uint offset = (block + lane) * 32;
+            for (uint j = 0; j < 32; ++j) {
+                const uint i = offset + j;
+                dot = fma(x[i], ds41_projection_weight(weight[i]), dot);
+            }
+        }
+        for (uint j = 0; j < count; ++j) sum += simd_shuffle(dot, ushort(j));
+    }
+    if (lane == 0) output[ulong(group.y) * p.n + group.x] = sum;
+}
