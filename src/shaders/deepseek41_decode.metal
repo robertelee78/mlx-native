@@ -1,0 +1,314 @@
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+namespace ds41_decode {
+constant float scale = 0.04419417382415922f;
+struct Params {
+    uint start, ring, compressed, ratio, k, splits, rows, fused;
+};
+
+// A lane holds four consecutive columns in each of two rows, repeated
+// across the two 16-wide subtiles of a native 16x32 accumulator.
+struct Lane {
+    uint row, col;
+    explicit Lane(uint id) thread : row(((id >> 1) & 3) + ((id >> 2) & 4)),
+                                    col(4 * ((id & 1) + ((id >> 2) & 2))) {}
+    uint r(uint e) const thread { return row + 2 * (e & 4); }
+    uint c(uint e) const thread { return col + (e & 3) + 2 * (e & 8); }
+};
+
+// 0 = padding, 1 = malformed, 2..7 = incoming, >=8 = slab. Use a wide
+// tag so even a slab ending at UINT_MAX cannot collide with the sentinels.
+inline ulong select_key(constant Params &p, device const int *ids, uint row,
+                        uint end, uint width, uint slot) {
+    if (slot < width) {
+        uint pos = end - width + slot;
+        if (pos >= p.start) return 2ul + (pos - p.start);
+        return 8ul + p.ring + pos % 128;
+    }
+    if (slot - width >= p.k || p.ratio == 0) return 0;
+    int idx = ids[row * 512 + slot - width];
+    if (idx == -1) return 0;
+    if (idx < 0 || uint(idx) >= end / p.ratio) return 1;
+    return 8ul + p.compressed + uint(idx);
+}
+
+inline device const bfloat *key(device const bfloat *cache, device const bfloat *block,
+                                ulong tag) {
+    if (tag >= 8) return cache + (tag - 8) * 512;
+    if (tag >= 2) return block + (tag - 2) * 512;
+    return nullptr;
+}
+
+// Draft uses native float GEMMs (TF32 operands, float accumulator), target
+// uses BF16. A two-row draft has a split contraction at channel 256.
+template<typename T, bool draft>
+inline void scores(device const bfloat *q, device const bfloat *cache,
+                   device const bfloat *block, threadgroup const ulong *tags,
+                   Lane lane, uint parts, thread float *result) {
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, draft,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a = op.template get_left_input_cooperative_tensor<T, T, float>();
+    auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    device const bfloat *keys[4];
+    for (uint i = 0; i < 4; ++i) keys[i] = key(cache, block, tags[lane.row + i * 8]);
+    uint step = 512 / parts;
+    for (uint start = 0; start < 512; start += step) {
+        for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
+        #pragma clang loop unroll_count(4)
+        for (uint d = start; d < start + step; d += 16) {
+            for (uint e = 0; e < 8; ++e) a[e] = T(q[lane.r(e) * 512 + d + lane.c(e)]);
+            for (uint e = 0; e < 16; ++e) {
+                device const bfloat *v = keys[e / 4];
+                b[e] = v ? T(v[d + lane.col + e % 4]) : T(0);
+            }
+            op.run(a, b, acc);
+        }
+        for (uint e = 0; e < 16; ++e) result[e] += acc[e];
+    }
+}
+
+// One output tile across the key list. Target probabilities pass through
+// two consecutive products per 16 keys: nearest half, then the signed error.
+template<typename P, typename V, bool draft, typename Weight>
+inline void product(threadgroup const Weight *weights, threadgroup const ulong *tags,
+                    device const bfloat *cache, device const bfloat *block,
+                    Lane lane, uint column, uint count, thread float *out) {
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, draft,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a = op.template get_left_input_cooperative_tensor<P, V, float>();
+    auto b = op.template get_right_input_cooperative_tensor<P, V, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
+    for (uint k = 0; k < count; k += 16) {
+        for (uint i = 0; i < 2; ++i) {
+            device const bfloat *v = key(cache, block, tags[k + lane.row + 8 * i]);
+            for (uint j = 0; j < 8; ++j) {
+                uint e = (j / 4) * 8 + 4 * i + j % 4;
+                b[e] = v ? V(v[column + lane.c(e)]) : V(0);
+            }
+        }
+        for (uint pass = 0; pass < (draft ? 1u : 2u); ++pass) {
+            for (uint e = 0; e < 8; ++e) {
+                auto w = weights[lane.r(e) * (draft ? 160 : 128) + k + lane.c(e)];
+                if constexpr (draft) a[e] = w;
+                else a[e] = w[pass];
+            }
+            op.run(a, b, acc);
+        }
+    }
+    for (uint e = 0; e < 16; ++e) out[e] = acc[e];
+}
+
+inline float2 finish(float2 v, device const float *phase, uint col, bool before, bool after) {
+    if (before) v = float2(bfloat2(v));
+    if (col >= 448) {
+        float c = phase[col - 448], s = -phase[col - 447];
+        v = float2(fma(v.x, c, -v.y * s), fma(v.x, s, v.y * c));
+    }
+    return after ? float2(bfloat2(v)) : v;
+}
+} // namespace ds41_decode
+
+kernel void deepseek41_decode_split(
+    constant ds41_decode::Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
+    device const bfloat *cache [[buffer(2)]], device const bfloat *block [[buffer(3)]],
+    device const int *ids [[buffer(4)]], device float *scratch [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint id [[thread_index_in_simdgroup]]) {
+    using namespace ds41_decode;
+    const uint head = group.y * 64 + group.x * 16;
+    const uint end = p.start + group.y + 1;
+    const uint width = min(end, 128u), total = width + p.k;
+    const uint chunk = (total + p.splits - 1) / p.splits;
+    const uint first = group.z * chunk;
+    const uint count = min(chunk, total - min(total, first));
+    threadgroup ulong tags[128];
+    threadgroup float maxima[4][16], sums[4][16];
+    threadgroup half2 weights[16 * 128];
+    tags[tid] = tid < count ? select_key(p, ids, group.y, end, width, first + tid) : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    Lane lane(id);
+    const uint offset = 32 * sg;
+    float score[16] = {};
+    if (offset < count) scores<bfloat, false>(q + head * 512, cache, block,
+                                             tags + offset, lane, 1, score);
+    float maximum[2] = {-INFINITY, -INFINITY};
+    for (uint e = 0; e < 16; ++e) {
+        uint i = (e / 4) % 2;
+        if (tags[offset + lane.c(e)] >= 2) maximum[i] = max(maximum[i], score[e]);
+    }
+    for (uint i = 0; i < 2; ++i) {
+        float m = max(maximum[i], simd_shuffle_xor(maximum[i], 1));
+        m = max(m, simd_shuffle_xor(m, 8));
+        if (!lane.col) maxima[sg][lane.row + 8 * i] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum[2] = {};
+    for (uint i = 0; i < 2; ++i) {
+        uint h = lane.row + 8 * i;
+        maximum[i] = scale * max(max(maxima[0][h], maxima[1][h]), max(maxima[2][h], maxima[3][h]));
+    }
+    for (uint e = 0; e < 16; ++e) {
+        uint i = (e / 4) % 2, k = offset + lane.c(e);
+        float w = tags[k] >= 2 ? fast::exp(fma(score[e], scale, -maximum[i])) : 0.0f;
+        half hi = half(w);
+        weights[lane.r(e) * 128 + k] = half2(hi, half(w - float(hi)));
+        sum[i] += tags[k] == 1 || (tags[k] >= 2 && !isfinite(score[e])) ? NAN : w;
+    }
+    for (uint i = 0; i < 2; ++i) {
+        sum[i] += simd_shuffle_xor(sum[i], 1);
+        sum[i] += simd_shuffle_xor(sum[i], 8);
+        if (!lane.col) sums[sg][lane.row + 8 * i] = sum[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane.col) {
+        for (uint i = 0; i < 2; ++i) {
+            uint h = lane.row + 8 * i;
+            uint base = ((head + h) * 8 + group.z) * 514;
+            scratch[base + 512] = maximum[i];
+            scratch[base + 513] = sums[0][h] + sums[1][h] + sums[2][h] + sums[3][h];
+        }
+    }
+    for (uint col = sg * 128; col < (sg + 1) * 128; col += 32) {
+        float tile[16];
+        product<half, bfloat, false>(weights, tags, cache, block, lane, col, count, tile);
+        for (uint e = 0; e < 16; ++e) {
+            uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
+            scratch[base + col + lane.c(e)] = tile[e];
+        }
+    }
+}
+
+kernel void deepseek41_decode_merge(
+    constant ds41_decode::Params &p [[buffer(0)]], device const float *scratch [[buffer(1)]],
+    device const float *sinks [[buffer(2)]], device const float *phases [[buffer(3)]],
+    device atomic_uint *invalid [[buffer(4)]], device float *output [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint id [[thread_index_in_simdgroup]]) {
+    using namespace ds41_decode;
+    uint head = group.y * 64 + group.x, col = tid * 2;
+    device const float *row = scratch + head * 8 * 514;
+    float sink = sinks[group.x], m = sink;
+    for (uint i = 0; i < p.splits; ++i) m = max(m, row[i * 514 + 512]);
+    float total = fast::exp(sink - m);
+    float2 v = 0.0f;
+    for (uint i = 0; i < p.splits; ++i, row += 514) {
+        float w = row[513] > 0 ? fast::exp(row[512] - m) : 0.0f;
+        total = fma(row[513], w, total);
+        v = fma(float2(row[col], row[col + 1]), float2(w), v);
+    }
+    bool wide = p.fused && p.rows >= 4;
+    v = wide ? v * (1.0f / total) : v / total;
+    v = finish(v, phases + group.y * 64, col, !p.fused, wide || !p.fused);
+    threadgroup uint bad[8];
+    bool fault = simd_any(!isfinite(sink) || !isfinite(total) || !all(isfinite(v)));
+    if (!id) bad[sg] = fault;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_any(id < 8 && bad[id])) {
+        if (!tid) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+        v = 0.0f;
+    }
+    output[head * 512 + col] = v.x;
+    output[head * 512 + col + 1] = v.y;
+}
+
+kernel void deepseek41_decode_dspark(
+    constant uint2 &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
+    device const bfloat *ring [[buffer(2)]], device const bfloat *block [[buffer(3)]],
+    device const float *sinks [[buffer(4)]], device const float *phases [[buffer(5)]],
+    device atomic_uint *invalid [[buffer(6)]], device float *output [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint id [[thread_index_in_simdgroup]]) {
+    using namespace ds41_decode;
+    threadgroup ulong tags[160];
+    threadgroup float prob[16 * 160], denom[16];
+    threadgroup atomic_uint failed;
+    if (!tid) atomic_store_explicit(&failed, 0u, memory_order_relaxed);
+    uint visible = min(p.x, 128u), count = visible + p.y;
+    uint head = group.y * 64 + group.x * 16;
+    if (tid < 160) {
+        tags[tid] = tid < visible ? 8 + (p.x - visible + tid) % 128
+                  : tid < count ? 2 + tid - visible : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    Lane lane(id);
+    if (sg < 5) {
+        float score[16] = {};
+        if (sg * 32 < count) scores<float, true>(q + head * 512, ring, block,
+            tags + sg * 32, lane, p.y == 2 ? 2 : 1, score);
+        for (uint e = 0; e < 16; ++e) {
+            uint k = sg * 32 + lane.c(e);
+            prob[lane.r(e) * 160 + k] = k < count ? score[e] * scale : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Two rows per SIMD group. Small reductions are sequential. Longer
+    // rows sum groups of four keys per lane, then reduce the SIMD group.
+    for (uint h = sg; h < 16; h += 8) {
+        threadgroup float *w = prob + h * 160;
+        float sink = sinks[group.x * 16 + h], m = sink;
+        bool bad = !isfinite(sink);
+        for (uint k = id; k < count; k += 32) {
+            m = max(m, w[k]);
+            bad |= !isfinite(w[k]);
+        }
+        m = simd_max(m);
+        bad = simd_any(bad);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = 0;
+        if (count <= 64) {
+            for (uint k = id; k < count; k += 32) w[k] = precise::exp(w[k] - m);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (!id) for (uint k = 0; k < count; ++k) sum += w[k];
+        } else {
+            for (uint start = id * 4; start < count; start += 128) {
+                for (uint k = start; k < min(start + 4, count); ++k) {
+                    w[k] = precise::exp(w[k] - m);
+                    sum += w[k];
+                }
+            }
+            sum = simd_sum(sum);
+        }
+        if (!id) {
+            denom[h] = sum + precise::exp(sink - m);
+            if (bad) atomic_fetch_or_explicit(&failed, 1u << h, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tile[2][16];
+    for (uint part = 0; part < 2; ++part) {
+        uint col = sg * 64 + 32 * part;
+        product<float, float, true>(prob, tags, ring, block, lane, col, count, tile[part]);
+        for (uint e = 0; e < 16; e += 2) {
+            uint h = lane.r(e);
+            float2 v = float2(tile[part][e], tile[part][e+1]) / denom[h];
+            v = finish(v, phases + group.y * 64, col + lane.c(e), true, true);
+            if (!all(isfinite(v))) atomic_fetch_or_explicit(&failed, 1u << h, memory_order_relaxed);
+            tile[part][e] = v.x;
+            tile[part][e+1] = v.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint mask = atomic_load_explicit(&failed, memory_order_relaxed);
+    if (mask && !tid) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    for (uint part = 0; part < 2; ++part) {
+        for (uint e = 0; e < 16; ++e) {
+            uint h = lane.r(e);
+            uint index = (head + h) * 512 + sg * 64 + 32 * part + lane.c(e);
+            output[index] = (mask & (1u << h)) ? 0.0f : tile[part][e];
+        }
+    }
+}
