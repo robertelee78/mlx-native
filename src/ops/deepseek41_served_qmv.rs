@@ -32,7 +32,9 @@ pub fn register(registry: &mut KernelRegistry) {
 /// weight [8192,4096] or [8,1024,4096] and output [M,8192]; each group
 /// of 1024 output columns reads its own 4096-channel input slice.
 /// Grouped products use 1..=17 rows. The separate single-group KV
-/// projection also accepts six rows. Not the fused target attention reduction.
+/// projection uses the vector reduction through eleven rows on Ultra:
+/// its 512 columns are too narrow for the striped matrix kernel. This
+/// is not the fused target attention reduction.
 /// Supply contiguous disjoint views and order input writes before dispatch.
 /// Includes the output barrier.
 pub fn dispatch_deepseek41_served_qmv(
@@ -65,9 +67,9 @@ pub fn dispatch_deepseek41_served_qmv(
     ) {
         return Err(error("unsupported projection geometry"));
     }
-    let max_rows = if n == 512 { 6 } else { 5 };
+    let max_rows = if n == 512 { 11 } else { 5 };
     if width == k && !(1..=max_rows).contains(&m) {
-        return Err(error("expected one to five rows, or six for KV"));
+        return Err(error("expected one to five rows, or up to eleven for KV"));
     }
     let name = match (m, weight.dtype()) {
         (1, DType::BF16) => SINGLE_BF16,

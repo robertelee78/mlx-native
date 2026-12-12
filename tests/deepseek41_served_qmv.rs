@@ -63,7 +63,7 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
         } else {
             fill_weights(w.as_mut_slice::<f32>().unwrap(), k, |v| v);
         }
-        let max_rows = if n == 512 { 6 } else { 5 };
+        let max_rows = if n == 512 { 11 } else { 5 };
         for m in 1..=max_rows {
             let mut x = matrix(&device, DType::F32, m, k);
             let mut y = matrix(&device, DType::F32, m, n);
@@ -159,9 +159,9 @@ fn rejects_overlaps_wrong_layout_and_six_row_matrix_route() {
         &matrix(&device, DType::F32, 6, 1280),
     );
     reject(
-        &matrix(&device, DType::F32, 7, 5120),
+        &matrix(&device, DType::F32, 12, 5120),
         &w,
-        &matrix(&device, DType::F32, 7, 512),
+        &matrix(&device, DType::F32, 12, 512),
     );
 }
 
