@@ -190,6 +190,7 @@ fn main() {
         // zero and subnormal behavior on both compilation origins.
         if stem == "deepseek_tail_rope" || stem == "deepseek41_activation_quant"
             || stem == "deepseek41_vision"
+            || stem == "deepseek41_engram"
         {
             command.args([
                 "-fno-fast-math",

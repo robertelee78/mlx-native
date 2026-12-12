@@ -1,0 +1,83 @@
+// One threadgroup owns one (token, hyper-connection lane). The shared
+// projected value follows all four keys; neither RMS is weight-adjusted.
+#include <metal_stdlib>
+using namespace metal;
+
+#pragma clang fp contract(off)
+
+struct DeepSeek41EngramGateParams {
+    uint rows;
+    uint width;
+    uint stripes;
+    uint masked;
+    float norm_eps;
+    float dot_scale;
+};
+
+kernel void deepseek41_engram_gate_bf16(
+        constant DeepSeek41EngramGateParams &p [[buffer(0)]],
+        device const bfloat *stream            [[buffer(1)]],
+        device const bfloat *projected_kv      [[buffer(2)]],
+        device const float *gate_weight        [[buffer(3)]],
+        device const uchar *token_mask         [[buffer(4)]],
+        device bfloat *output                  [[buffer(5)]],
+        uint2 group                            [[threadgroup_position_in_grid]],
+        uint tid                               [[thread_index_in_threadgroup]]) {
+    const uint row = group.x;
+    const uint lane = group.y;
+    if (row >= p.rows || lane >= 4 || p.stripes == 0 || p.stripes > 10) return;
+    const ulong h0 = (ulong(row) * 4 + lane) * p.width;
+    const uint threads = p.stripes * 32;
+    if (p.masked && token_mask[row] == 0) {
+        for (uint d = tid; d < p.width; d += threads) {
+            output[h0 + d] = stream[h0 + d];
+        }
+        return;
+    }
+
+    const ulong kv0 = ulong(row) * 5 * p.width;
+    const uint w0 = lane * p.width;
+    // Each 512-wide stripe reduces 16 consecutive groups of 32 columns.
+    // Keep a fixed addition order independent of the grid and token count.
+    threadgroup float3 partial[10 * 32];
+    const uint begin = (tid / 32) * 512;
+    const uint end = min(begin + 512, p.width);
+    float3 sums = 0.0f;
+    for (uint d = begin + tid % 32; d < end; d += 32) {
+        const float h = float(stream[h0 + d]);
+        const float k = float(projected_kv[kv0 + w0 + d]);
+        sums += float3(h * h, k * k, (h * gate_weight[w0 + d]) * k);
+    }
+    partial[tid] = sums;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Fold stripes before the four eight-wide accumulators. Each writer
+    // reuses only its own column; the final reader waits for all eight.
+    if (tid < 8) {
+        float3 column = 0.0f;
+        for (uint i = tid; i < 32; i += 8) {
+            float3 stripe_sum = partial[i];
+            for (uint j = i + 32; j < threads; j += 32) stripe_sum += partial[j];
+            column += stripe_sum;
+        }
+        partial[tid] = column;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float gate;
+    if (tid == 0) {
+        float3 total = partial[0];
+        for (uint i = 1; i < 8; ++i) total += partial[i];
+        const float h_rstd = 1.0f / sqrt(total.x / float(p.width) + p.norm_eps);
+        const float k_rstd = 1.0f / sqrt(total.y / float(p.width) + p.norm_eps);
+        const float dot = (total.z * (h_rstd * k_rstd)) * p.dot_scale;
+        const float root = copysign(sqrt(max(abs(dot), 1.0e-6f)), dot);
+        gate = 1.0f / (1.0f + exp(-root));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong value0 = kv0 + 4 * p.width;
+    for (uint d = tid; d < p.width; d += threads) {
+        const float update = gate * float(projected_kv[value0 + d]);
+        output[h0 + d] = bfloat(float(stream[h0 + d]) + update);
+    }
+}

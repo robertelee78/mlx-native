@@ -1,0 +1,227 @@
+// DeepSeek-V4.1 block candidates and masked top-512. All comparisons operate
+// on IEEE payloads, independent of the compiler's fast-math/denormal settings.
+#include <metal_stdlib>
+using namespace metal;
+
+struct CandidateParams {
+    uint queries;
+    uint width;
+    uint start;
+    uint ratio;
+    uint block_size;
+    uint blocks;
+    uint capacity;
+    int offset;
+};
+
+inline uint candidate_reachable(constant CandidateParams &p, uint row) {
+    return min(p.width, (p.start + row % p.queries + 1u) / p.ratio);
+}
+
+// Unsigned order with both zeros equal and key 0 reserved for -inf/invalid.
+inline uint candidate_key(uint bits) {
+    const uint magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u || bits == 0xff800000u) return 0;
+    return (bits >> 31) ? 0x80000000u - magnitude : 0x80000000u + magnitude;
+}
+
+kernel void deepseek41_candidate_maxima_f32(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *scores   [[buffer(1)]],
+        device uint *maxima         [[buffer(2)]],
+        uint2 gid                   [[thread_position_in_grid]]) {
+    if (gid.x >= p.blocks) return;
+    const uint valid = candidate_reachable(p, gid.y);
+    const uint begin = gid.x * p.block_size;
+    const uint end = min(begin + p.block_size, valid);
+    uint best = 0xff800000u;
+    if (begin < valid && end == valid) {
+        best = 0x7f800000u;
+    } else {
+        uint high = 0;
+        for (uint i = begin; i < end; ++i) {
+            const uint bits = scores[ulong(gid.y) * p.width + i];
+            const uint key = candidate_key(bits);
+            if (key > high) {
+                high = key;
+                best = bits;
+            }
+        }
+    }
+    maxima[ulong(gid.y) * p.blocks + gid.x] = best;
+}
+
+// A row is either the block maxima or the ordered sparse positions expanded
+// from the compact mask. Return (ordered score, original position).
+inline uint2 candidate_at(device const uint *scores, device const int *mask,
+                          uint size, uint valid, uint i) {
+    uint pos = i;
+    if (mask != nullptr) {
+        const int block = mask[i / size];
+        if (block < 0 || uint(block) > valid / size) return uint2(0);
+        pos = uint(block) * size + i % size;
+    }
+    return uint2(pos < valid ? candidate_key(scores[pos]) : 0u, pos);
+}
+
+// Select the kth key in four MSB-first histogram passes, not k scans. Eight
+// SIMD groups each own one contiguous stripe range and a private histogram.
+// The returned second component is the quota at the exact cutoff score.
+inline uint2 candidate_cutoff(
+        device const uint *scores, device const int *mask,
+        uint size, uint valid, uint n, uint k,
+        uint begin, uint end, uint tid, uint sg, uint lane,
+        threadgroup atomic_uint *bins, threadgroup uint2 *shared) {
+    if (n <= k) return uint2(0);
+    uint prefix = 0, known = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint i = tid; i < 8 * 256; i += 256) {
+            atomic_store_explicit(bins + i, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base = begin; base < end; base += 32) {
+            const uint i = base + lane;
+            const uint key = i < end ? candidate_at(scores, mask, size, valid, i).x : 0u;
+            const uint digit = (key >> shift) & 255u;
+            const uint vote = uint(i < end && (key & known) == prefix);
+            // Exact ties and wholly masked stripes need only a single add.
+            const bool same = simd_all(digit == simd_broadcast_first(digit));
+            const uint votes = same ? simd_sum(vote) : vote;
+            if (votes && (!same || lane == 0)) {
+                atomic_fetch_add_explicit(bins + sg * 256 + digit, votes, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint digit = 255u - (sg * 32u + lane);
+        uint count = 0;
+        for (uint g = 0; g < 8; ++g) {
+            count += atomic_load_explicit(bins + g * 256 + digit, memory_order_relaxed);
+        }
+        uint before = simd_prefix_exclusive_sum(count);
+        if (lane == 31) shared[sg].x = before + count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = 0; g < sg; ++g) before += shared[g].x;
+        if (before < k && k <= before + count) {
+            shared[8] = uint2(prefix | (digit << shift), k - before);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = shared[8].x;
+        k = shared[8].y;
+        known |= 255u << shift;
+    }
+    return uint2(prefix, prefix == 0 ? 0u : k);
+}
+
+// Rank by original position within the winners. Count strictly-better and
+// tied keys separately so the first quota ties win, including across stripes.
+inline void candidate_select(
+        device const uint *scores, device const int *mask, device int *out,
+        uint size, uint valid, uint n, uint k, int offset,
+        uint tid, uint sg, uint lane,
+        threadgroup atomic_uint *bins, threadgroup uint2 *shared) {
+    const bool masked = mask != nullptr;
+    for (uint i = tid; i < k; i += 256) {
+        out[i] = masked && i < valid ? int(i) + offset : -1;
+    }
+    // Every reachable position wins regardless of the level-two mask.
+    if (masked && valid <= k) return;
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const uint span = ((n + 255u) / 256u) * 32u;
+    const uint begin = sg * span;
+    const uint end = min(n, begin + span);
+    const uint2 cut = candidate_cutoff(scores, mask, size, valid, n, k, begin, end,
+                                       tid, sg, lane, bins, shared);
+    uint better = 0, equal = 0;
+    for (uint i = begin + lane; i < end; i += 32) {
+        const uint key = candidate_at(scores, mask, size, valid, i).x;
+        better += uint(key > cut.x);
+        equal += uint(key == cut.x);
+    }
+    const uint2 counts = uint2(simd_sum(better), simd_sum(equal));
+    if (lane == 0) shared[sg] = counts;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 prior = uint2(0);
+    uint total_better = 0;
+    for (uint g = 0; g < 8; ++g) {
+        total_better += shared[g].x;
+        if (g < sg) prior += shared[g];
+    }
+    // If fewer than k scores beat -inf, the remaining slots belong to the
+    // earliest gaps. A winner at position j with rank r has j-r earlier gaps;
+    // its final slot is r + min(j-r, missing). The identity initialization
+    // above already supplies every unoccupied slot, without a full-row scan.
+    const uint missing = k - total_better - cut.y;
+    for (uint base = begin; base < end; base += 32) {
+        const uint i = base + lane;
+        const uint2 item = i < end ? candidate_at(scores, mask, size, valid, i) : uint2(0);
+        const uint gt = uint(item.x > cut.x);
+        const uint eq = uint(item.x == cut.x);
+        const uint earlier = prior.x + simd_prefix_exclusive_sum(gt);
+        const uint ties = prior.y + simd_prefix_exclusive_sum(eq);
+        if (gt || (eq && ties < cut.y)) {
+            const uint rank = earlier + min(ties, cut.y);
+            const uint slot = masked ? min(item.y, rank + missing) : rank;
+            if (slot < k) out[slot] = int(item.y) + offset;
+        }
+        prior += uint2(simd_sum(gt), simd_sum(eq));
+    }
+}
+
+kernel void deepseek41_candidate_blocks_i32(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *maxima   [[buffer(1)]],
+        device int *candidates      [[buffer(2)]],
+        uint row                    [[threadgroup_position_in_grid]],
+        uint tid                    [[thread_index_in_threadgroup]],
+        uint sg                     [[simdgroup_index_in_threadgroup]],
+        uint lane                   [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[8 * 256];
+    threadgroup uint2 shared[9];
+    const uint n = (candidate_reachable(p, row) + p.block_size - 1) / p.block_size;
+    candidate_select(maxima + ulong(row) * p.blocks, nullptr,
+                     candidates + ulong(row) * p.capacity, 1, n, n, p.capacity, 0,
+                     tid, sg, lane, bins, shared);
+}
+
+kernel void deepseek41_candidate_masked_topk_i32(
+        constant CandidateParams &p  [[buffer(0)]],
+        device const uint *scores    [[buffer(1)]],
+        device const int *candidates [[buffer(2)]],
+        device int *output           [[buffer(3)]],
+        constant uint &stride        [[buffer(4)]],
+        constant uint &column        [[buffer(5)]],
+        uint row                     [[threadgroup_position_in_grid]],
+        uint tid                     [[thread_index_in_threadgroup]],
+        uint sg                      [[simdgroup_index_in_threadgroup]],
+        uint lane                    [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[8 * 256];
+    threadgroup uint2 shared[9];
+    const uint valid = candidate_reachable(p, row);
+    const uint reachable_blocks = (valid + p.block_size - 1) / p.block_size;
+    device const int *mask = candidates + ulong(row) * p.capacity;
+    device int *out = output + ulong(row) * stride + column;
+
+    // A malformed external mask must not cause duplicate destination writes.
+    bool bad = false;
+    for (uint i = tid; i < p.capacity; i += 256) {
+        const int block = mask[i];
+        if (block == -1) continue;
+        bad |= uint(block) >= reachable_blocks;
+        if (i > 0) bad |= mask[i - 1] < 0 || mask[i - 1] >= block;
+    }
+    const bool group_bad = simd_any(bad);
+    if (lane == 0) shared[sg].x = uint(group_bad);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint invalid = 0;
+    for (uint g = 0; g < 8; ++g) invalid |= shared[g].x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (invalid) {
+        for (uint i = tid; i < 512; i += 256) out[i] = -1;
+        return;
+    }
+    candidate_select(scores + ulong(row) * p.width, mask, out, p.block_size,
+                     valid, p.capacity * p.block_size, 512, p.offset,
+                     tid, sg, lane, bins, shared);
+}
