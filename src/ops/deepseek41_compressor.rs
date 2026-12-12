@@ -15,7 +15,12 @@ pub const DEEPSEEK41_COMPRESS_RATIO: usize = 2;
 pub const DEEPSEEK41_COMPRESSOR_KERNEL: &str = "deepseek41_compressor_bf16";
 pub static DEEPSEEK41_COMPRESSOR_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_compressor.metal");
+const SERVED: &str = "deepseek41_served_pool";
 pub fn register(registry: &mut KernelRegistry) {
+    registry.register_source(
+        SERVED,
+        include_str!("../shaders/deepseek41_served_pool.metal"),
+    );
     registry.register_source(
         DEEPSEEK41_COMPRESSOR_KERNEL,
         DEEPSEEK41_COMPRESSOR_SHADER_SOURCE,
@@ -131,6 +136,72 @@ pub fn dispatch_deepseek41_compressor(
     cache: &MlxBuffer,
     params: &DeepSeek41CompressorParams,
 ) -> Result<()> {
+    encode(
+        encoder,
+        registry,
+        device,
+        kv,
+        score,
+        norm,
+        kv_state,
+        score_state,
+        output,
+        cache,
+        params,
+        false,
+    )
+}
+
+/// Served variant of [`dispatch_deepseek41_compressor`]. Requires 512 columns.
+/// Round the normalized value to BF16 before multiplying the learned scale.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_pool(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    kv: &MlxBuffer,
+    score: &MlxBuffer,
+    norm: &MlxBuffer,
+    kv_state: &MlxBuffer,
+    score_state: &MlxBuffer,
+    output: &MlxBuffer,
+    cache: &MlxBuffer,
+    params: &DeepSeek41CompressorParams,
+) -> Result<()> {
+    encode(
+        encoder,
+        registry,
+        device,
+        kv,
+        score,
+        norm,
+        kv_state,
+        score_state,
+        output,
+        cache,
+        params,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    kv: &MlxBuffer,
+    score: &MlxBuffer,
+    norm: &MlxBuffer,
+    kv_state: &MlxBuffer,
+    score_state: &MlxBuffer,
+    output: &MlxBuffer,
+    cache: &MlxBuffer,
+    params: &DeepSeek41CompressorParams,
+    served: bool,
+) -> Result<()> {
+    if served && params.head_dim != 512 {
+        return Err(invalid("served pooling needs 512 columns"));
+    }
     validate_params(params)?;
     let b = params.batch as usize;
     let s = params.seq_len as usize;
@@ -172,8 +243,14 @@ pub fn dispatch_deepseek41_compressor(
             }
         }
     }
-    let pipeline = registry.get_pipeline(DEEPSEEK41_COMPRESSOR_KERNEL, device.metal_device())?;
-    if pipeline.max_total_threads_per_threadgroup() < 256
+    let (name, threads) = if served {
+        (SERVED, 128)
+    } else {
+        (DEEPSEEK41_COMPRESSOR_KERNEL, 256)
+    };
+    let pipeline = registry.get_pipeline(name, device.metal_device())?;
+    if (served && pipeline.thread_execution_width() != 32)
+        || pipeline.max_total_threads_per_threadgroup() < threads
         || pipeline.static_threadgroup_memory_length()
             > device.metal_device().max_threadgroup_memory_length()
     {
@@ -200,7 +277,7 @@ pub fn dispatch_deepseek41_compressor(
             (7, KernelArg::Buffer(cache)),
         ],
         MTLSize::new((b * params.output_slots()) as u64, 1, 1),
-        MTLSize::new(256, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
     Ok(())
 }

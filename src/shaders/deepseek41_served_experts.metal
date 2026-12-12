@@ -99,3 +99,107 @@ template [[host_name(
     "deepseek41_served_dense_gate_up")]] kernel decltype(served_experts<true>) served_experts<true>;
 template [[host_name(
     "deepseek41_served_dense_down")]] kernel decltype(served_experts<false>) served_experts<false>;
+
+namespace flash_decode_experts {
+// The scale belongs to the entire 32-term dot, not its individual terms.
+
+inline float packed_dot(device const uchar *block, device const float *x, float sum) {
+    uint e = block[0];
+    float scale = as_type<float>(e ? e << 23 : 0x00400000u);
+    const auto q = block + 1;
+    float group = 0;
+#pragma unroll
+    for (uint i = 0; i < 32; ++i) {
+        const uint code = (uint(q[i % 16]) >> (i < 16 ? 0 : 4)) & 15;
+        group = fma(x[i], e2m1[code], group);
+    }
+    return fma(scale, group, sum);
+}
+
+// Shared weights are stored as exact power-of-two scaled F32. Each group
+// spans four eight-wide pairs of alternating low/high quartets.
+inline float shared_dot(device const float *w, device const float *x, float sum) {
+    float group = 0;
+#pragma unroll
+    for (uint i = 0; i < 32; i++) {
+        const uint j = (i & ~7u) + ((i & 7) >> 1) + 4 * (i & 1);
+        group = fma(x[j], w[j], group);
+    }
+    return sum + group;
+}
+inline float activate(float gate, float up, float score) {
+    const float a = float(bfloat(gate)), b = float(bfloat(up));
+    if (!isfinite(a) || !isfinite(b)) return NAN;
+    const float g = min(a, 10.0f);
+    const float z = precise::divide(1.0f, 1.0f + precise::exp(abs(g)));
+    return float(bfloat(g * (g < 0.0f ? z : 1.0f - z) * clamp(b, -10.0f, 10.0f) * score));
+}
+} // namespace flash_decode_experts
+using namespace flash_decode_experts;
+
+// Six routed slots and one shared slot per token. Activation rounds once
+// after weighting. One SIMD group computes a complete gate/up pair.
+kernel void deepseek41_served_dense_decode_gate_up(
+    device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
+    device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
+    device const uchar *up [[buffer(4)]], device const float *sg [[buffer(5)]],
+    device const float *su [[buffer(6)]], device float *output [[buffer(7)]],
+    constant uint4 &dims [[buffer(8)]], uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = dims.x, d = dims.y, experts = dims.z;
+    const uint col = tile.x, token = tile.y / 7, slot = tile.y % 7;
+    x += token * h;
+    float g = 0, u = 0, weight = 1;
+    if (slot < 6) {
+        const uint at = token * 6 + slot, id = ids[at];
+        weight = id < experts ? scores[at] : NAN;
+        const ulong row = ulong(min(id, experts - 1) * d + col) * (h / 32);
+        for (uint i = lane; i < (h / 32); i += 32) {
+            g = packed_dot(gate + (row + i) * 17, x + 32 * i, g);
+            u = packed_dot(up + (row + i) * 17, x + 32 * i, u);
+        }
+    } else {
+        for (uint i = lane; i < (h / 32); i += 32) {
+            g = shared_dot(sg + col * h + 32 * i, x + 32 * i, g);
+            u = shared_dot(su + col * h + 32 * i, x + 32 * i, u);
+        }
+    }
+    g = simd_sum(g);
+    u = simd_sum(u);
+    if (lane == 0) output[tile.y * d + col] = activate(g, u, weight);
+}
+
+// Eight lanes per feature, four features per group. Each SIMD owns one
+// slot; combine the seven raw products in order before the BF16 cast.
+kernel void deepseek41_served_dense_decode_down(
+    device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
+    device const uchar *down [[buffer(2)]], device const float *shared [[buffer(3)]],
+    device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
+    constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
+    const uint h = dims.x, d = dims.y, experts = dims.z;
+    const uint token = tile.y, col = tile.x * 4 + lane % 4;
+    x += (token * 7 + slot) * d;
+    float partial = 0;
+    if (slot < 6) {
+        const uint id = ids[token * 6 + slot];
+        const ulong row = ulong(min(id, experts - 1) * h + col) * (d / 32);
+        for (uint i = lane / 4; i < (d / 32); i += 8)
+            partial = packed_dot(down + (row + i) * 17, x + 32 * i, partial);
+        if (id >= experts) partial = NAN;
+    } else {
+        for (uint i = lane / 4; i < (d / 32); i += 8)
+            partial = shared_dot(shared + col * d + 32 * i, x + 32 * i, partial);
+    }
+    for (ushort stride = 16; stride >= 4; stride >>= 1) partial += simd_shuffle_xor(partial, stride);
+    threadgroup float sums[7][4];
+    if (lane < 4) sums[slot][lane] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (slot == 0 && lane < 4) {
+        float total = 0;
+        for (uint j = 0; j < 7; ++j) total += sums[j][lane];
+        const float y = float(bfloat(total));
+        if (!isfinite(y)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+        output[token * h + col] = isfinite(y) ? y : 0;
+    }
+}
