@@ -23,25 +23,25 @@ struct Lane {
     uint c(uint e) const thread { return col + (e & 3) + 2 * (e & 8); }
 };
 
-// 0 = padding, 1 = malformed, 2..7 = incoming, >=8 = slab. Use a wide
+// 0 = padding, 1 = malformed, 2..17 = incoming, >=18 = slab. Use a wide
 // tag so even a slab ending at UINT_MAX cannot collide with the sentinels.
 inline ulong select_key(constant Params &p, device const int *ids, uint row,
                         uint end, uint width, uint slot) {
     if (slot < width) {
         uint pos = end - width + slot;
         if (pos >= p.start) return 2ul + (pos - p.start);
-        return 8ul + p.ring + pos % 128;
+        return 18ul + p.ring + pos % 128;
     }
     if (slot - width >= p.k || p.ratio == 0) return 0;
     int idx = ids[row * 512 + slot - width];
     if (idx == -1) return 0;
     if (idx < 0 || uint(idx) >= end / p.ratio) return 1;
-    return 8ul + p.compressed + uint(idx);
+    return 18ul + p.compressed + uint(idx);
 }
 
 inline device const bfloat *key(device const bfloat *cache, device const bfloat *block,
                                 ulong tag) {
-    if (tag >= 8) return cache + (tag - 8) * 512;
+    if (tag >= 18) return cache + (tag - 18) * 512;
     if (tag >= 2) return block + (tag - 2) * 512;
     return nullptr;
 }
@@ -203,7 +203,8 @@ kernel void deepseek41_decode_merge(
     device const float *row = scratch + head * 8 * 514;
     float sink = sinks[group.x], m = sink;
     for (uint i = 0; i < p.splits; ++i) m = max(m, row[i * 514 + 512]);
-    float total = fast::exp(sink - m);
+    // The scalar one-part fold has already accumulated the sink.
+    float total = p.splits == 1 ? 0.f : fast::exp(sink - m);
     float2 v = 0.0f;
     for (uint i = 0; i < p.splits; ++i, row += 514) {
         float w = row[513] > 0 ? fast::exp(row[512] - m) : 0.0f;
@@ -240,7 +241,7 @@ kernel void deepseek41_decode_dspark(
     uint visible = min(p.x, 128u), count = visible + p.y;
     uint head = group.y * 64 + group.x * 16;
     if (tid < 160) {
-        tags[tid] = tid < visible ? 8 + (p.x - visible + tid) % 128
+        tags[tid] = tid < visible ? 18 + (p.x - visible + tid) % 128
                   : tid < count ? 2 + tid - visible : 0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -310,5 +311,72 @@ kernel void deepseek41_decode_dspark(
             uint index = (head + h) * 512 + sg * 64 + 32 * part + lane.c(e);
             output[index] = (mask & (1u << h)) ? 0.0f : tile[part][e];
         }
+    }
+}
+
+// A compiled verify region has more than six rows. Keep one running
+// softmax per SIMD group. The one-part case includes the sink in the
+// first fold; longer compressed prefixes use the ordinary merge pass.
+kernel void deepseek41_decode_region(
+    constant ds41_decode::Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
+    device const bfloat *cache [[buffer(2)]], device const bfloat *block [[buffer(3)]],
+    device const int *ids [[buffer(4)]], device float *scratch [[buffer(5)]],
+    device const float *sinks [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    using namespace ds41_decode;
+    const uint head = group.y * 64 + group.x;
+    const uint end = p.start + group.y + 1;
+    const uint width = min(end, 128u);
+    const uint step = (width + p.k + p.splits - 1) / p.splits;
+    const uint limit = min(width + p.k, (group.z + 1) * step);
+    float4 query[4], acc[4] = {};
+    for (uint j = 0; j < 4; ++j)
+        query[j] = float4(*(device const packed_bfloat4 *)(q + head * 512 + lane * 16 + 4 * j));
+    float peak = -INFINITY, sum = 0;
+    for (uint t = group.z * step + sg; t < limit; t += 8) {
+        const ulong tag = select_key(p, ids, group.y, end, width, t);
+        if (tag < 2) {
+            if (tag) sum = NAN; // Preserve malformed picks through the merge.
+            continue;
+        }
+        device const bfloat *row = key(cache, block, tag) + lane * 16;
+        float4 x[4];
+        float dot = 0;
+        for (uint j = 0; j < 4; ++j) {
+            x[j] = float4(*(device const packed_bfloat4 *)(row + 4 * j));
+            for (uint e = 0; e < 4; ++e) dot = fma(query[j][e], x[j][e], dot);
+        }
+        const float score = simd_sum(dot) * scale;
+        const float m = max(peak, score);
+        const float corr = fast::exp(peak - m), w = fast::exp(score - m);
+        sum = isfinite(score) ? fma(sum, corr, w) : NAN;
+        for (uint j = 0; j < 4; ++j) acc[j] = fma(acc[j], float4(corr), x[j] * w);
+        peak = m;
+    }
+    threadgroup float4 values[8 * 128];
+    threadgroup float2 stats[8];
+    for (uint j = 0; j < 4; ++j) values[tid * 4 + j] = acc[j];
+    if (!lane) stats[sg] = float2(peak, sum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool single = p.splits == 1;
+    const float sink = single ? sinks[group.x] : -INFINITY;
+    float m = sink;
+    for (uint i = 0; i < 8; ++i) m = max(m, stats[i].x);
+    float total = single ? fast::exp(sink - m) : 0.f;
+    float2 value = 0.f;
+    for (uint i = 0; i < 8; ++i) {
+        const float w = stats[i].y > 0 ? fast::exp(stats[i].x - m) : 0.f;
+        total = fma(stats[i].y, w, total);
+        const float4 v = values[i * 128 + tid / 2];
+        value = fma((tid & 1) ? v.zw : v.xy, float2(w), value);
+    }
+    const uint col = tid * 2;
+    const uint offset = (head * 8 + group.z) * 514;
+    scratch[offset + col] = value.x;
+    scratch[offset + col + 1] = value.y;
+    if (!tid) {
+        scratch[offset + 512] = m;
+        scratch[offset + 513] = total;
     }
 }

@@ -10,6 +10,7 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const SPLIT: &str = "deepseek41_decode_split";
+const REGION: &str = "deepseek41_decode_region";
 const MERGE: &str = "deepseek41_decode_merge";
 const DRAFT: &str = "deepseek41_decode_dspark";
 pub const DEEPSEEK41_DECODE_KERNELS: [&str; 3] = [SPLIT, MERGE, DRAFT];
@@ -17,6 +18,7 @@ pub static DEEPSEEK41_DECODE_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_decode.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
+    registry.register_source(REGION, DEEPSEEK41_DECODE_SHADER_SOURCE);
     for name in DEEPSEEK41_DECODE_KERNELS {
         registry.register_source(name, DEEPSEEK41_DECODE_SHADER_SOURCE);
     }
@@ -106,7 +108,8 @@ fn ranges(
     Ok(r)
 }
 
-/// Sparse target decode or verification for R=1..=6. Same offsets and KV
+/// Sparse target decode or verification. R=1..=6 uses tensor attention;
+/// R=7..=16 uses scalar online softmax with `Unfused` only. Same offsets and KV
 /// layout as `dispatch_deepseek41_attention`: BF16 Q `[1,R,64,512]`, slab
 /// `[1,capacity,512]`, incoming window `[1,R,512]`, F32 sinks `[64]`.
 /// With visible compressed KV, supply I32 `[1,R,512]` relative picks (-1
@@ -139,8 +142,15 @@ pub fn dispatch_deepseek41_decode(
 ) -> Result<()> {
     let rows = q.shape().get(1).copied().unwrap_or(0);
     let capacity = slab.shape().get(1).copied().unwrap_or(0);
-    if !(1..=6).contains(&rows) || p.ratio > 2 || logical_k > 512 {
-        return Err(error("requires 1..=6 rows, ratio 0..=2 and K <= 512"));
+    let region = rows > 6;
+    if !(1..=16).contains(&rows)
+        || (region && policy == DeepSeek41DecodePolicy::Fused)
+        || p.ratio > 2
+        || logical_k > 512
+    {
+        return Err(error(
+            "requires 1..=6 fused or 1..=16 unfused rows, ratio 0..=2 and K <= 512",
+        ));
     }
     let end = p
         .start_pos
@@ -184,11 +194,20 @@ pub fn dispatch_deepseek41_decode(
         ids,
         Some(work),
     )?;
-    let split = pipeline(registry, device, SPLIT, 128)?.clone();
+    let (kernel, threads, groups) = if region {
+        (REGION, 256, 64)
+    } else {
+        (SPLIT, 128, 4)
+    };
+    let split = pipeline(registry, device, kernel, threads)?.clone();
     let merge = pipeline(registry, device, MERGE, 256)?;
     // The split count uses the full window; each row's actual width sets
     // the cut points inside the shader, including during initial fill.
-    let splits = (128 + logical_k).div_ceil(32).min(8);
+    let splits = if region {
+        ((128 + logical_k) / 160).max(1)
+    } else {
+        (128 + logical_k).div_ceil(32).min(8)
+    };
     let params = [
         p.start_pos,
         p.window_offset,
@@ -201,23 +220,26 @@ pub fn dispatch_deepseek41_decode(
     ];
     encoder.set_op_kind(CapturedOpKind::Sdpa);
     if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(
-            vec![r.q, r.cache, r.incoming, ids.unwrap_or(r.sinks)],
-            vec![work],
-        );
+        let mut reads = vec![r.q, r.cache, r.incoming, ids.unwrap_or(r.sinks)];
+        if region && ids.is_some() {
+            reads.push(r.sinks);
+        }
+        encoder.set_pending_buffer_ranges(reads, vec![work]);
     }
+    let args = [
+        (0, KernelArg::Bytes(as_bytes(&params))),
+        (1, KernelArg::Buffer(q)),
+        (2, KernelArg::Buffer(slab)),
+        (3, KernelArg::Buffer(window)),
+        (4, KernelArg::Buffer(top_k.unwrap_or(sinks))),
+        (5, KernelArg::Buffer(scratch)),
+        (6, KernelArg::Buffer(sinks)),
+    ];
     encoder.encode_threadgroups_with_args(
         &split,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&params))),
-            (1, KernelArg::Buffer(q)),
-            (2, KernelArg::Buffer(slab)),
-            (3, KernelArg::Buffer(window)),
-            (4, KernelArg::Buffer(top_k.unwrap_or(sinks))),
-            (5, KernelArg::Buffer(scratch)),
-        ],
-        MTLSize::new(4, rows as u64, splits as u64),
-        MTLSize::new(128, 1, 1),
+        if region { &args } else { &args[..6] },
+        MTLSize::new(groups, rows as u64, splits as u64),
+        MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
     encoder.set_op_kind(CapturedOpKind::Sdpa);

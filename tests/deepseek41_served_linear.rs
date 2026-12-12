@@ -114,7 +114,13 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
 fn served_attention_reductions_and_bf16_boundaries() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    for (k, n) in [(5120, 1280), (5120, 512), (1280, 32768), (8192, 5120)] {
+    for (k, n) in [
+        (5120, 1280),
+        (5120, 512),
+        (1280, 32768),
+        (1280, 4096),
+        (8192, 5120),
+    ] {
         exercise(&device, &mut registry, k, n);
     }
     for name in DEEPSEEK41_SERVED_LINEAR_KERNELS {

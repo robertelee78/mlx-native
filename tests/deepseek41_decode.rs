@@ -485,3 +485,39 @@ fn reject_alias_bad_logical_width_and_position_overflow() {
         assert!(!error.to_string().contains("requires M5"));
     }
 }
+
+#[test]
+fn compiled_verify_folds_the_sink_once_and_keeps_future_keys_hidden() {
+    let dev = MlxDevice::new().unwrap();
+    if !dev.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut reg = KernelRegistry::new();
+    for (start, rows, k) in [(0, 7, 0), (129, 8, 0), (1192, 15, 512), (132, 16, 512)] {
+        let mut c = Inputs::new(&dev, start, rows, k, false);
+        c.q.as_mut_slice::<bf16>().unwrap().fill(bf16::ZERO);
+        c.sinks.as_mut_slice::<f32>().unwrap().fill(0.);
+        c.run(&dev, &mut reg, Some(DeepSeek41DecodePolicy::Unfused), false);
+        for (i, head) in c.out.as_slice::<f32>().unwrap().chunks_exact(D).enumerate() {
+            let end = start + i / H + 1;
+            let lo = end.saturating_sub(128);
+            let count = k.min(end / 2);
+            let mean = |d| {
+                ((lo..end).map(|j| value(j, false, d)).sum::<f32>()
+                    + (end / 2 - count..end / 2)
+                        .map(|j| value(j, true, d))
+                        .sum::<f32>())
+                    / (1 + end - lo + count) as f32
+            };
+            assert_eq!(head[21], round(mean(21)));
+            assert_eq!(head[510..], rotate(mean(510), mean(511), i / H, true, true));
+        }
+        if let Some(ids) = &mut c.ids {
+            ids.as_mut_slice::<i32>().unwrap()[0] = ((start + 1) / 2) as i32;
+            c.run(&dev, &mut reg, Some(DeepSeek41DecodePolicy::Unfused), true);
+            assert!(c.out.as_slice::<f32>().unwrap()[..H * D]
+                .iter()
+                .all(|v| *v == 0.));
+        }
+    }
+}

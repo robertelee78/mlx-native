@@ -8,12 +8,21 @@ use metal::MTLSize;
 const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
 
+const GATHER_GATE: &str = "deepseek41_served_dense_gather_gate_up";
+const GATHER_DOWN: &str = "deepseek41_served_dense_gather_down";
 const DECODE_GATE: &str = "deepseek41_served_dense_decode_gate_up";
 const DECODE_DOWN: &str = "deepseek41_served_dense_decode_down";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
     let source = include_str!("../../shaders/deepseek41_served_experts.metal");
-    for name in [GATE, DOWN, DECODE_GATE, DECODE_DOWN] {
+    for name in [
+        GATE,
+        DOWN,
+        GATHER_GATE,
+        GATHER_DOWN,
+        DECODE_GATE,
+        DECODE_DOWN,
+    ] {
         registry.register_source(name, source);
     }
 }
@@ -82,6 +91,46 @@ pub fn dispatch_deepseek41_served_experts(
         return Err(error("overlapping output"));
     }
     let metal = device.metal_device();
+    // Verification and DSpark use unsorted indexed vector products, not
+    // the wide prefill MMA. Keep each route in its original token slot.
+    if tokens <= 16 {
+        for name in [GATHER_GATE, GATHER_DOWN] {
+            let p = registry.get_pipeline(name, metal)?;
+            if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 32 {
+                return Err(error("unsupported SIMD width"));
+            }
+        }
+        for (name, src, bank, dst, slots, n, width) in [
+            (GATHER_GATE, input, gate, activated, k, d, h),
+            (GATHER_DOWN, activated, down, output, 1, h, d),
+        ] {
+            let args = [slots as u32, n as u32, width as u32, e as u32];
+            encoder.set_op_kind(CapturedOpKind::Other);
+            if encoder.is_capturing() {
+                if name == GATHER_GATE {
+                    encoder.set_pending_buffer_ranges(vec![x, id, g, u, score], vec![a]);
+                } else {
+                    encoder.set_pending_buffer_ranges(vec![a, id, w], vec![y]);
+                }
+            }
+            encoder.encode_threadgroups_with_args(
+                registry.get_pipeline(name, metal)?,
+                &[
+                    (0, KernelArg::Bytes(as_bytes(&args))),
+                    (1, KernelArg::Buffer(src)),
+                    (2, KernelArg::Buffer(bank)),
+                    (3, KernelArg::Buffer(ids)),
+                    (4, KernelArg::Buffer(dst)),
+                    (5, KernelArg::Buffer(up)),
+                    (6, KernelArg::Buffer(scores)),
+                ],
+                MTLSize::new((n / 4) as u64, rows as u64, 1),
+                MTLSize::new(32, 1, 1),
+            );
+            encoder.memory_barrier();
+        }
+        return Ok(());
+    }
     if !metal.name().starts_with("Apple M5") {
         return Err(error("requires M5 tensor layout"));
     }
