@@ -10,14 +10,20 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 const F32: &str = "deepseek41_projection_f32";
 const BF16: &str = "deepseek41_projection_bf16";
 const BLOCK32: &str = "deepseek41_projection_block32";
+const CONTROL: &str = "deepseek41_projection_control";
+const DECODED: &str = "deepseek41_projection_decoded_bf16";
 const SIMD_WIDTH: u64 = 32;
 
 pub const DEEPSEEK41_PROJECTION_KERNELS: [&str; 3] = [F32, BF16, BLOCK32];
+pub const DEEPSEEK41_DSPARK_PROJECTION_KERNELS: [&str; 2] = [CONTROL, DECODED];
 pub static DEEPSEEK41_PROJECTION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_projection.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_PROJECTION_KERNELS {
+    for name in DEEPSEEK41_PROJECTION_KERNELS
+        .into_iter()
+        .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
+    {
         registry.register_source(name, DEEPSEEK41_PROJECTION_SHADER_SOURCE);
     }
 }
@@ -42,7 +48,7 @@ pub fn dispatch_deepseek41_projection(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
-    dispatch(encoder, registry, device, x, weight, output, false)
+    dispatch(encoder, registry, device, x, weight, output, Order::Vector)
 }
 
 /// Multiply the expanded F32 values of an FP8 source linear. Both scales
@@ -56,7 +62,29 @@ pub fn dispatch_deepseek41_block32(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
-    dispatch(encoder, registry, device, x, weight, output, true)
+    dispatch(encoder, registry, device, x, weight, output, Order::Block32)
+}
+
+/// DSpark diagnostic matrix order for F32 `[rows,K]` inputs. F32 control
+/// weights (HC and gate) accumulate in increasing K with one FMA chain.
+/// BF16 weights here are decoded FP8 projections: finish each 32-wide
+/// block before adding it. Do not use this for the BF16 vocabulary head.
+/// Same validated layouts, aliasing and synchronization as the vector path.
+pub fn dispatch_deepseek41_dspark_projection(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(encoder, registry, device, x, weight, output, Order::Dspark)
+}
+
+enum Order {
+    Vector,
+    Block32,
+    Dspark,
 }
 
 fn dispatch(
@@ -66,7 +94,7 @@ fn dispatch(
     x: &MlxBuffer,
     weight: &MlxBuffer,
     output: &MlxBuffer,
-    block32: bool,
+    order: Order,
 ) -> Result<()> {
     let (&[rows, k], &[n, _]) = (x.shape(), weight.shape()) else {
         return Err(error("expected rank-two input and weight"));
@@ -79,11 +107,13 @@ fn dispatch(
     if rows.max(n).max(k) > u32::MAX as usize {
         return Err(error("matrix dimension exceeds u32"));
     }
-    let name = match weight.dtype() {
-        DType::F32 if block32 => BLOCK32,
-        _ if block32 => return Err(error("expected F32 decoded FP8 weights")),
-        DType::F32 => F32,
-        DType::BF16 => BF16,
+    let name = match (order, weight.dtype()) {
+        (Order::Dspark, DType::F32) => CONTROL,
+        (Order::Dspark, DType::BF16) => DECODED,
+        (Order::Block32, DType::F32) => BLOCK32,
+        (Order::Block32, _) => return Err(error("expected F32 decoded FP8 weights")),
+        (Order::Vector, DType::F32) => F32,
+        (Order::Vector, DType::BF16) => BF16,
         _ => return Err(error("expected F32 or BF16 weight")),
     };
     let input = validate(x, DType::F32, &[rows, k], false)?;
@@ -114,7 +144,17 @@ fn dispatch(
             (2, KernelArg::Buffer(weight)),
             (3, KernelArg::Buffer(output)),
         ],
-        MTLSize::new(n as u64, rows as u64, 1),
+        // The serial control dot uses one thread per output; every other
+        // reduction distributes one dot over a whole SIMD group.
+        MTLSize::new(
+            if name == CONTROL {
+                (n as u64).div_ceil(SIMD_WIDTH)
+            } else {
+                n as u64
+            },
+            rows as u64,
+            1,
+        ),
         MTLSize::new(SIMD_WIDTH, 1, 1),
     );
     encoder.memory_barrier();

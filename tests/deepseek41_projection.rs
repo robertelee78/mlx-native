@@ -129,6 +129,39 @@ fn check_blocks(device: &MlxDevice, registry: &mut KernelRegistry, k: usize) {
     assert_eq!(out.as_slice::<f32>().unwrap(), &[0., 1., 0., 2., 0., 3.]);
 }
 
+fn check_dspark(device: &MlxDevice, registry: &mut KernelRegistry) {
+    let (rows, k, n) = (2, 1056, 37);
+    let mut x = matrix(device, DType::F32, rows, k);
+    x.as_mut_slice::<f32>().unwrap()[..k].fill(1.0);
+    x.as_mut_slice::<f32>().unwrap()[k..].fill(2.0);
+    for dtype in [DType::F32, DType::BF16] {
+        let mut w = matrix(device, dtype, n, k);
+        let mut values = vec![0f32; k * n];
+        for (col, row) in values.chunks_mut(k).enumerate() {
+            row[0] = 67108864.;
+            row[32] = -67108864.;
+            row[33] = 1.;
+            row[k - 1] = col as f32;
+        }
+        if dtype == DType::F32 {
+            w.as_mut_slice::<f32>().unwrap().copy_from_slice(&values);
+        } else {
+            for (dst, v) in w.as_mut_slice::<u16>().unwrap().iter_mut().zip(values) {
+                *dst = bf16::from_f32(v).to_bits();
+            }
+        }
+        let out = matrix(device, DType::F32, rows, n);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_dspark_projection(&mut enc, registry, device, &x, &w, &out).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (i, &value) in out.as_logical_slice::<f32>().unwrap().iter().enumerate() {
+            // Only the unbroken FMA chain retains the unit after cancellation.
+            let expected = (i % n + usize::from(dtype == DType::F32)) * (1 + i / n);
+            assert_eq!(value, expected as f32, "{dtype} index {i}");
+        }
+    }
+}
+
 #[test]
 fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
     let device = MlxDevice::new().unwrap();
@@ -144,12 +177,16 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
         for k in [128, 1024, 1280, 5120] {
             check_blocks(&device, &mut registry, k);
         }
+        check_dspark(&device, &mut registry);
         let runtime = explicit
             || matches!(
                 std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
                 Ok("0" | "false" | "off")
             );
-        for name in DEEPSEEK41_PROJECTION_KERNELS {
+        for name in DEEPSEEK41_PROJECTION_KERNELS
+            .into_iter()
+            .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
+        {
             let id = registry.pipeline_identity(name).unwrap();
             assert!(id.precise_fp32_math);
             assert_eq!(
