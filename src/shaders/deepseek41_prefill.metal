@@ -1,0 +1,385 @@
+// One threadgroup per query and 16 heads. Four SIMD groups contract disjoint
+// key columns in QK, then disjoint feature columns in PV. No device scratch.
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+struct Prefill41 {
+    uint start, ring, compressed, ratio;
+    uint rows, prefix, k, grouped;
+};
+
+struct Prefill41Tile {
+    uint2 slot[128]; // (0 absent, 1 slab, 2 incoming), row
+    float score[16][128];
+    half prob[16][128];
+    float2 norm[16]; // flash accumulator rescale, reciprocal running mass
+    atomic_uint failed;
+};
+
+inline void pf41_fail(threadgroup Prefill41Tile &t, uint mask) {
+    atomic_fetch_or_explicit(&t.failed, mask, memory_order_relaxed);
+}
+
+inline uint2 pf41_select(constant Prefill41 &p, const device int *top,
+                         uint row, uint c, threadgroup Prefill41Tile &t) {
+    if (c < 128) {
+        const uint age = 127 - c;
+        if (age > p.prefix + row) return 0;
+        if (age <= row) return uint2(2, row - age);
+        return uint2(1, p.ring + ((p.start + row - age) & 127));
+    }
+    if (c - 128 >= p.k) return 0;
+    const int index = top[ulong(row) * 512 + c - 128];
+    if (index == -1) return 0;
+    if (index < 0 || !p.ratio || uint(index) >= (p.start + row + 1) / p.ratio) {
+        pf41_fail(t, 0xffff);
+        return 0;
+    }
+    return uint2(1, p.compressed + uint(index));
+}
+
+inline const device bfloat *pf41_key(uint2 slot, const device bfloat *slab,
+                                    const device bfloat *window) {
+    if (slot.x == 0) return nullptr;
+    return (slot.x == 2 ? window : slab) + ulong(slot.y) * 512;
+}
+
+// Offset views need only scalar alignment; don't assume 8-byte vector alignment.
+inline bfloat4 pf41_read(const device bfloat *row, uint col) {
+    if (!row) return bfloat4(0);
+    return as_type<bfloat4>(ushort4(*reinterpret_cast<const device packed_ushort4 *>(row + col)));
+}
+
+// A single window column or a single compressed pick contracts as a
+// matrix-vector product: four adjoining elements per lane every 128 columns.
+inline void pf41_vector_qk(const device bfloat *q, const device bfloat *slab,
+                           const device bfloat *window, threadgroup Prefill41Tile &t,
+                           uint col, uint sg, uint lane) {
+    const device bfloat *key = pf41_key(t.slot[col], slab, window);
+    float4 dots = 0.f;
+    if (key) {
+        for (uint d = lane * 4; d < 512; d += 128) {
+            const float4 k = float4(half4(float4(pf41_read(key, d))));
+            for (ushort i = 0; i < 4; ++i) {
+                const float4 query = float4(pf41_read(q + (sg * 4 + i) * 512, d));
+                // The prescale is in the activation dtype, before the half
+                // conversion. A raw BF16 query may exceed the half range.
+                const bfloat4 scaled = bfloat4(query * 0.03125f);
+                const float4 a = float4(half4(float4(scaled)));
+                for (ushort j = 0; j < 4; ++j) dots[i] = fma(a[j], k[j], dots[i]);
+            }
+        }
+        for (ushort step = 16; step; step >>= 1) dots += simd_shuffle_down(dots, step);
+        // Column 127 is owned by lane 31, but the sum is in lane 0.
+        dots = simd_broadcast(dots, 0);
+    }
+    for (ushort i = 0; i < 4; ++i) {
+        const uint h = sg * 4 + i;
+        for (uint k = lane; k < 128; k += 32) {
+            float value = -INFINITY;
+            if (key && k == col) {
+                value = float(half(dots[i])) * 1.4142135623730951f;
+                if (!isfinite(value)) {
+                    pf41_fail(t, 1u << h);
+                    value = -INFINITY;
+                }
+            }
+            t.score[h][k] = value;
+        }
+    }
+}
+
+// The two 8-row halves of a 16x16 cooperative fragment share the same
+// four-column lane. A transposed right operand uses the same indexing as Q.
+inline uint pf41_row(uint lane) { return ((lane >> 2) & 4) | ((lane >> 1) & 3); }
+inline uint pf41_col(uint lane) { return (lane & 8) | ((lane & 1) << 2); }
+
+template<typename T, bool Wide>
+inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
+                    const device bfloat *slab, const device bfloat *window,
+                    threadgroup Prefill41Tile &t, uint tile, uint sg, uint lane) {
+    constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<spec, execution_simdgroup> mm;
+    auto a = mm.template get_left_input_cooperative_tensor<T, T, float>();
+    auto b = mm.template get_right_input_cooperative_tensor<T, T, float>();
+    auto dot = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    const uint r = pf41_row(lane), c = pf41_col(lane);
+    const uint base = 32 * sg;
+    const device bfloat *keys[4];
+    for (ushort j = 0; j < 4; ++j)
+        keys[j] = pf41_key(t.slot[base + r + j * 8], slab, window);
+
+    // Wide's narrow single-matrix scores sum 64-channel stripes in two
+    // or four partitions. Small split-K matrices instead sum two halves.
+    uint parts = 1, stripe = 512;
+    if (Wide && (tile == 0 || p.rows == 1)) {
+        const uint width = tile == 0 ? p.prefix + p.rows : p.k;
+        if (width <= 64 || p.rows == 1) {
+            parts = p.rows < 32 ? 4 : 2;
+            stripe = 64;
+        } else if (max(p.rows * 64, width) < 256) {
+            parts = 2;
+            stripe = 256;
+        }
+    }
+    float sums[16] = {};
+    if (simd_any(t.slot[base + lane].x != 0)) {
+        for (uint part = 0; part < parts; ++part) {
+            for (ushort i = 0; i < 16; ++i) dot[i] = 0.f;
+            for (uint start = part * stripe; start < 512; start += parts * stripe) {
+                #pragma clang loop unroll_count(4)
+                for (uint d = start; d < start + stripe; d += 16) {
+                    for (ushort j = 0; j < 2; ++j) {
+                        bfloat4 v = pf41_read(q + (r + 8 * j) * 512, d + c);
+                        if (Wide) v = bfloat4(float4(v) * 0.03125f);
+                        for (ushort x = 0; x < 4; ++x) a[j * 4 + x] = T(float(v[x]));
+                    }
+                    for (ushort j = 0; j < 4; ++j) {
+                        const bfloat4 v = pf41_read(keys[j], d + c);
+                        for (ushort x = 0; x < 4; ++x) b[j * 4 + x] = T(float(v[x]));
+                    }
+                    mm.run(a, b, dot);
+                }
+            }
+            for (ushort i = 0; i < 16; ++i) sums[i] += dot[i];
+        }
+    }
+    constexpr float scale = 0.04419417382415922f;
+    for (ushort i = 0; i < 16; ++i) {
+        const auto ix = dot.get_multidimensional_index(i);
+        const uint k = base + ix[0], h = ix[1];
+        float value = -INFINITY;
+        if (t.slot[k].x) {
+            value = Wide ? float(half(sums[i])) * (32.f * scale) : sums[i] * scale;
+            if (!isfinite(value)) {
+                pf41_fail(t, 1u << h);
+                value = -INFINITY;
+            }
+        }
+        t.score[h][k] = value;
+    }
+}
+
+// Each SIMD group owns four complete heads at the softmax boundary. In
+// flash, a quartet reduces one 32-key quarter in the tensor fragment order:
+// four consecutive columns, then another four 16 positions further on.
+inline void pf41_online(threadgroup Prefill41Tile &t, uint sg, uint lane,
+                        thread float4 &peak, thread float4 &mass) {
+    const uint first = (lane >> 2) * 32 + (lane & 3) * 4;
+    for (ushort i = 0; i < 4; ++i) {
+        const uint h = sg * 4 + i;
+        float s[8];
+        float local_max = peak[i];
+        for (ushort j = 0; j < 8; ++j) {
+            const uint k = first + (j & 3) + (j >> 2) * 16;
+            s[j] = lane < 16 ? t.score[h][k] : -INFINITY;
+            local_max = max(local_max, s[j]);
+        }
+        const float next = simd_max(local_max);
+        const float alpha = exp(peak[i] - next);
+        float sum = 0;
+        if (lane < 16) {
+            for (ushort j = 0; j < 8; ++j) {
+                const uint k = first + (j & 3) + (j >> 2) * 16;
+                const float w = exp(s[j] - next);
+                t.prob[h][k] = half(w);
+                sum += w;
+            }
+        }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        const float tile_mass = ((simd_shuffle(sum, 0) + simd_shuffle(sum, 4))
+                                + simd_shuffle(sum, 8)) + simd_shuffle(sum, 12);
+        peak[i] = next;
+        mass[i] = fma(mass[i], alpha, tile_mass);
+        if (lane == 0) t.norm[h] = float2(alpha, 1.f / mass[i]);
+    }
+}
+
+// Global softmax keeps one strided column per lane per 32 keys. For wide,
+// masked keys aren't materialized, but the lane must match the original
+// [prefix + rows | K] matrix rather than a compacted causal window.
+inline uint pf41_column(constant Prefill41 &p, bool wide, uint row, uint tile, uint lane) {
+    if (!wide) return lane;
+    const uint origin = p.prefix + (tile ? p.rows : row + 1);
+    return (lane - origin) & 31;
+}
+
+template<typename T, bool Flash, bool Wide>
+kernel void pf41_attention(
+        constant Prefill41 &p                [[buffer(0)]],
+        const device bfloat *slab            [[buffer(1)]],
+        const device bfloat *window          [[buffer(2)]],
+        const device int *top                [[buffer(3)]],
+        const device bfloat *q               [[buffer(4)]],
+        const device float *sinks            [[buffer(5)]],
+        const device float *phases           [[buffer(6)]],
+        device atomic_uint *invalid          [[buffer(7)]],
+        device float *output                 [[buffer(8)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint tid                             [[thread_index_in_threadgroup]],
+        uint sg                              [[simdgroup_index_in_threadgroup]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    threadgroup Prefill41Tile t;
+    const uint row = group.y, head = group.x * 16;
+    const ulong offset = (ulong(row) * 64 + head) * 512;
+    const uint tiles = 1 + (p.k + 127) / 128;
+    const uint r = pf41_row(lane), c = pf41_col(lane);
+    if (tid == 0) atomic_store_explicit(&t.failed, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 peak, mass = 1.f;
+    for (ushort i = 0; i < 4; ++i) {
+        const uint h = sg * 4 + i;
+        const float sink = sinks[head + h];
+        if (lane == 0 && !isfinite(sink)) pf41_fail(t, 1u << h);
+        peak[i] = isfinite(sink) ? sink : 0.f;
+    }
+    const float4 sink = peak;
+    auto prepare = [&](uint b, bool score) {
+        t.slot[tid] = pf41_select(p, top, row, b * 128 + tid, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (score) {
+            if (Wide && (b ? p.k : p.prefix + p.rows) == 1)
+                pf41_vector_qk(q + offset, slab, window, t, b ? 0 : 127, sg, lane);
+            else
+                pf41_qk<T, Wide>(p, q + offset, slab, window, t, b, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    };
+
+    // Retain F32 logits until the global maximum is known. No half rounding
+    // before normalization on either matrix path, even across 128-slot tiles.
+    float4 logits[20];
+    if (!Flash) {
+        for (uint b = 0; b < tiles; ++b) {
+            prepare(b, true);
+            const uint col = pf41_column(p, Wide, row, b, lane);
+            for (ushort j = 0; j < 4; ++j) {
+                float4 x;
+                for (ushort i = 0; i < 4; ++i) x[i] = t.score[sg * 4 + i][col + 32 * j];
+                logits[4 * b + j] = x;
+                peak = max(peak, x);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (ushort i = 0; i < 4; ++i) peak[i] = simd_max(peak[i]);
+        float4 den = 0.f;
+        for (uint j = 0; j < tiles * 4; ++j) {
+            logits[j] = exp(logits[j] - peak);
+            den += logits[j];
+        }
+        for (ushort i = 0; i < 4; ++i) den[i] = simd_sum(den[i]) + exp(sink[i] - peak[i]);
+        mass = 1.f / den;
+    }
+
+    constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<spec, execution_simdgroup> mm;
+    auto a = mm.template get_left_input_cooperative_tensor<half, T, float>();
+    auto b = mm.template get_right_input_cooperative_tensor<half, T, float>();
+    auto pv = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    float acc[4][16] = {};
+    half local_product[4][16];
+    for (uint tile = 0; tile < tiles; ++tile) {
+        prepare(tile, Flash);
+        if (Flash) {
+            pf41_online(t, sg, lane, peak, mass);
+        } else {
+            const uint col = pf41_column(p, Wide, row, tile, lane);
+            for (ushort j = 0; j < 4; ++j) {
+                const half4 w = half4(logits[4 * tile + j] * mass);
+                for (ushort i = 0; i < 4; ++i) t.prob[sg * 4 + i][col + 32 * j] = w[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (Flash) {
+            for (ushort block = 0; block < 4; ++block)
+                for (ushort i = 0; i < 16; ++i)
+                    acc[block][i] *= t.norm[pv.get_multidimensional_index(i)[1]].x;
+        }
+        // Preserve the original wide window contraction's 16-key boundaries
+        // even when its prefix contains fewer than 127 keys.
+        const int shift = Wide && tile == 0 ? int((p.prefix + row + 1) & 15) : 0;
+        for (int start = -shift; start < 128; start += 16) {
+            const uint probe = uint(start + int(lane & 15));
+            if (!simd_any(probe < 128 && t.slot[probe].x != 0)) continue;
+            for (ushort j = 0; j < 8; ++j) {
+                const uint k = uint(start + int(c + (j & 3)));
+                a[j] = k < 128 ? t.prob[r + (j >> 2) * 8][k] : half(0);
+            }
+            const device bfloat *values[2];
+            for (ushort i = 0; i < 2; ++i) {
+                const uint k = uint(start + int(r + i * 8));
+                values[i] = k < 128 ? pf41_key(t.slot[k], slab, window) : nullptr;
+            }
+            #pragma clang loop unroll(full)
+            for (ushort block = 0; block < 4; ++block) {
+                for (ushort j = 0; j < 4; ++j) {
+                    const uint d = sg * 128 + block * 32 + (j >> 1) * 16 + c;
+                    const bfloat4 v = pf41_read(values[j & 1], d);
+                    for (ushort x = 0; x < 4; ++x) b[j * 4 + x] = T(float(v[x]));
+                }
+                for (ushort i = 0; i < 16; ++i) pv[i] = acc[block][i];
+                mm.run(a, b, pv);
+                for (ushort i = 0; i < 16; ++i) acc[block][i] = pv[i];
+            }
+        }
+        if (Wide && tile == 0) {
+            for (ushort block = 0; block < 4; ++block) {
+                for (ushort i = 0; i < 16; ++i) {
+                    local_product[block][i] = half(acc[block][i]);
+                    acc[block][i] = 0.f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Resolve every possible error before publishing any channel of the
+    // affected head, including invalid phases or overflow at either cast.
+    for (ushort block = 0; block < 4; ++block) {
+        for (ushort i = 0; i < 16; i += 2) {
+            const auto ix = pv.get_multidimensional_index(i);
+            const uint d = sg * 128 + block * 32 + ix[0], h = ix[1];
+            float2 v(acc[block][i], acc[block][i + 1]);
+            if (Flash) v *= t.norm[h].y;
+            if (Wide) {
+                const half2 win(local_product[block][i], local_product[block][i + 1]);
+                v = float2(win + half2(v));
+            }
+            if (!p.grouped) v = float2(bfloat2(v));
+            if (d >= 448) {
+                const ulong pos = ulong(row) * 64 + d - 448;
+                const float cs = phases[pos], sn = phases[pos + 1];
+                v = float2(fma(v.x, cs, v.y * sn), fma(v.x, -sn, v.y * cs));
+            }
+            v = float2(bfloat2(v));
+            if (!all(isfinite(v))) pf41_fail(t, 1u << h);
+            acc[block][i] = v.x;
+            acc[block][i + 1] = v.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint failed = atomic_load_explicit(&t.failed, memory_order_relaxed);
+    if (tid == 0 && failed) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    for (ushort block = 0; block < 4; ++block) {
+        for (ushort i = 0; i < 16; ++i) {
+            const auto ix = pv.get_multidimensional_index(i);
+            const ulong at = offset + ix[1] * 512 + sg * 128 + block * 32 + ix[0];
+            output[at] = (failed & (1u << ix[1])) ? 0.f : float(acc[block][i]);
+        }
+    }
+}
+
+typedef decltype(pf41_attention<bfloat, true, false>) Prefill41Fn;
+template [[host_name("deepseek41_prefill_flash")]] kernel Prefill41Fn pf41_attention<bfloat, true, false>;
+template [[host_name("deepseek41_prefill_gather")]] kernel Prefill41Fn pf41_attention<bfloat, false, false>;
+template [[host_name("deepseek41_prefill_wide")]] kernel Prefill41Fn pf41_attention<half, false, true>;
