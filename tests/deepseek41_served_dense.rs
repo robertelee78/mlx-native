@@ -131,3 +131,37 @@ fn short_prefill_preserves_partition_rounding_before_narrowing() {
         }
     }
 }
+
+#[test]
+fn paired_half_uses_joined_width_for_partition_rounding() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let (m, k, n) = (93, 512, 2304);
+    let mut x = buffer(&device, DType::F32, &[m, k]);
+    x.as_mut_slice::<f32>().unwrap().fill(1.0);
+    let mut w = buffer(&device, DType::F32, &[n, k]);
+    let dst = w.as_mut_slice::<f32>().unwrap();
+    dst.fill(0.0);
+    // Split at K/2: the unit is lost in the negative partial. Joined
+    // width: cancellation is complete before the unit is accumulated.
+    dst[0] = 67_108_864.;
+    dst[k / 2] = -67_108_864.;
+    dst[k / 2 + 16] = 1.;
+    let y = buffer(&device, DType::F32, &[m, n]);
+    for (paired, want) in [(false, 0.), (true, 1.)] {
+        let project = if paired {
+            dispatch_deepseek41_served_dense_half
+        } else {
+            dispatch_deepseek41_served_dense
+        };
+        let mut enc = device.command_encoder().unwrap();
+        project(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
+            assert_eq!(row[0], want);
+        }
+    }
+}

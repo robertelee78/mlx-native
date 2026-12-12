@@ -52,6 +52,32 @@ pub fn dispatch_deepseek41_served_dense(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
+    dispatch::<1>(encoder, registry, device, input, weight, output)
+}
+
+/// Project one of two equal-width halves of a joined gate/up matrix.
+/// Same buffer contract as [`dispatch_deepseek41_served_dense`], single
+/// group only. Use the original matrix width for the split-K schedule,
+/// even when the loader stores its halves in separate buffers.
+pub fn dispatch_deepseek41_served_dense_half(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch::<2>(encoder, registry, device, input, weight, output)
+}
+
+fn dispatch<const HALVES: usize>(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
     let err = |msg: &str| MlxError::InvalidArgument(format!("deepseek41_served_dense: {msg}"));
     let &[m, width] = input.shape() else {
         return Err(err("expected input matrix"));
@@ -61,6 +87,9 @@ pub fn dispatch_deepseek41_served_dense(
         return Err(err("incomplete input groups or K tile"));
     }
     let groups = width / k;
+    if HALVES == 2 && groups != 1 {
+        return Err(err("expected an ungrouped projection half"));
+    }
     let n = match *weight.shape() {
         [cols, _] if cols % groups == 0 => cols / groups,
         [g, n, _] if g == groups => n,
@@ -91,7 +120,11 @@ pub fn dispatch_deepseek41_served_dense(
     {
         return Err(err("unsupported SIMD width"));
     }
-    let parts = if groups == 1 { partitions(m, n, k) } else { 1 };
+    let parts = if groups == 1 {
+        partitions(m, HALVES * n, k)
+    } else {
+        1
+    };
     let params = [m as u32, n as u32, k as u32, groups as u32, parts as u32];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
