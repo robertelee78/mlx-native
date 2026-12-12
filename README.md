@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/mlx-native.svg)](https://crates.io/crates/mlx-native)
 [![docs.rs](https://docs.rs/mlx-native/badge.svg)](https://docs.rs/mlx-native)
-[![License: MIT AND Apache-2.0](https://img.shields.io/badge/License-MIT%20AND%20Apache--2.0-blue.svg)](#license)
+[![License: MIT AND Apache-2.0 AND BSL-1.0](https://img.shields.io/badge/License-MIT%20AND%20Apache--2.0%20AND%20BSL--1.0-blue.svg)](#license)
 
 Pure-Rust Metal GPU compute library for transformer inference on Apple Silicon. Built as the GPU backend for the [hf2q](https://github.com/robertelee78/hf2q) inference engine.
 
@@ -632,12 +632,13 @@ This crate includes Metal kernels and dispatch code derived from:
 - [candle](https://github.com/huggingface/candle) (Apache-2.0) — see `LICENSE-APACHE-candle`
 - [llama.cpp](https://github.com/ggerganov/llama.cpp) (MIT) — see `LICENSE-MIT-llamacpp`
 - [Splash](https://github.com/incoai/splash) (Apache-2.0) — see `LICENSE-APACHE-splash`
+- [SLEEF](https://github.com/shibatch/sleef) (BSL-1.0) — V4.1 softmax exponential coefficients; see `LICENSE-BOOST-sleef`
 
 Derived-kernel provenance and peer comparisons are consolidated in `docs/peer-benchmarks.md`.
 
 ## License
 
-The packaged crate combines MIT-licensed code with Apache-2.0-derived
-components. Recipients must comply with both licenses. See [LICENSE](LICENSE),
-[`LICENSE-APACHE-candle`](LICENSE-APACHE-candle) and
-[`LICENSE-APACHE-splash`](LICENSE-APACHE-splash).
+The packaged crate combines MIT-licensed code with Apache-2.0 and BSL-1.0
+components. See [LICENSE](LICENSE), [`LICENSE-APACHE-candle`](LICENSE-APACHE-candle),
+[`LICENSE-APACHE-splash`](LICENSE-APACHE-splash) and
+[`LICENSE-BOOST-sleef`](LICENSE-BOOST-sleef).

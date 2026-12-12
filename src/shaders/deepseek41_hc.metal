@@ -108,16 +108,16 @@ kernel void deepseek41_hc_split_sinkhorn_f32(
     const bool invalid = simd_any(!isfinite(value));
     if (lane >= 16) {
         if (lane < 24) {
-            const float weight = hc41_sigmoid(invalid ? 0.0f : value);
+            const float weight = invalid ? NAN : hc41_sigmoid(value);
             const ulong offset = ulong(token) * 4 + (lane & 3);
-            if (lane < 20) pre[offset] = invalid ? 0.0f : weight + HC41_EPS;
-            else post[offset] = invalid ? 0.0f : 2.0f * weight;
+            if (lane < 20) pre[offset] = weight + HC41_EPS;
+            else post[offset] = 2.0f * weight;
         }
         return;
     }
     const ulong offset = ulong(token) * 16 + lane;
     if (invalid) {
-        comb[offset] = 0.0f;
+        comb[offset] = NAN;
         return;
     }
 
@@ -153,7 +153,7 @@ kernel void deepseek41_hc_pre_f32(
         const float product = weights[row] * x[row * width + tid.x];
         sum += product;
     }
-    output[ulong(tid.y) * width + tid.x] = isfinite(sum) ? float(bfloat(sum)) : 0.0f;
+    output[ulong(tid.y) * width + tid.x] = float(bfloat(sum));
 }
 
 kernel void deepseek41_hc_post_f32(
@@ -180,6 +180,6 @@ kernel void deepseek41_hc_post_f32(
         const ulong row = first + dest;
         const float update = post[row] * y;
         const float result = update + sum[dest];
-        output[row * width + tid.x] = isfinite(result) ? float(bfloat(result)) : 0.0f;
+        output[row * width + tid.x] = float(bfloat(result));
     }
 }

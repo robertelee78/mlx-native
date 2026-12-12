@@ -201,6 +201,72 @@ fn check_cancellation(device: &MlxDevice, registry: &mut KernelRegistry) {
     );
 }
 
+fn check_overflow(device: &MlxDevice, registry: &mut KernelRegistry) {
+    // All inputs are finite. One overflowing affine entry invalidates only its token.
+    let mut values = [0.0; 48];
+    values[24 + 8] = f32::MAX;
+    let mixes = input(device, &[2, 24], &values);
+    let scale = input(device, &[3], &[1., 1., 2.]);
+    let base = input(device, &[24], &[0.; 24]);
+    let pre = input(device, &[2, 4], &[0.; 8]);
+    let post = input(device, &[2, 4], &[0.; 8]);
+    let comb = input(device, &[2, 4, 4], &[0.; 32]);
+    let max = bf16::MAX.to_f32();
+    let stream = input(device, &[1, 4, 1], &[max, max, 0., 0.]);
+    let weights = input(device, &[1, 4], &[0.75; 4]);
+    let residual_weights = input(device, &[1, 4, 4], &[0.75; 16]);
+    let x = input(device, &[1, 1], &[0.]);
+    let collapsed = buffer(device, &[1, 1]);
+    let expanded = buffer(device, &[1, 4, 1]);
+    let mut encoder = device.command_encoder().unwrap();
+    dispatch_hc_split_sinkhorn(
+        &mut encoder,
+        registry,
+        device,
+        &mixes,
+        &scale,
+        &base,
+        &pre,
+        &post,
+        &comb,
+        2,
+    )
+    .unwrap();
+    dispatch_hc_pre(
+        &mut encoder,
+        registry,
+        device,
+        &stream,
+        &weights,
+        &collapsed,
+        1,
+        1,
+    )
+    .unwrap();
+    dispatch_hc_post(
+        &mut encoder,
+        registry,
+        device,
+        &x,
+        &stream,
+        &weights,
+        &residual_weights,
+        &expanded,
+        1,
+        1,
+    )
+    .unwrap();
+    encoder.commit_and_wait().unwrap();
+    for buf in [&pre, &post, &comb] {
+        let data = buf.as_slice::<f32>().unwrap();
+        let (valid, invalid) = data.split_at(data.len() / 2);
+        assert!(valid.iter().all(|v| v.is_finite() && *v > 0.));
+        assert!(invalid.iter().all(|v| v.is_nan()));
+    }
+    exact(&collapsed, &[f32::INFINITY.to_bits()]);
+    exact(&expanded, &[f32::INFINITY.to_bits(); 4]);
+}
+
 #[test]
 fn same_input_split_and_ordered_cancellation_on_both_origins() {
     let device = MlxDevice::new().unwrap();
@@ -210,6 +276,7 @@ fn same_input_split_and_ordered_cancellation_on_both_origins() {
             register(&mut registry);
         }
         check_cancellation(&device, &mut registry);
+        check_overflow(&device, &mut registry);
         for width in [131, 1024, 5120] {
             check_split_and_mix(&device, &mut registry, width);
         }

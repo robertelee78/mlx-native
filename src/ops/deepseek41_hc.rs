@@ -2,6 +2,7 @@
 //! Inputs and outputs are contiguous F32. Activations carry BF16 values; only
 //! the completed pre/post activations round to BF16. Coefficients remain F32.
 //! Supply finite data and disjoint storage, including across separate mappings.
+//! Arithmetic overflow propagates as nonfinite output, never a zero activation.
 //! Each dispatch includes its output barrier.
 
 use metal::{ComputePipelineState, MTLSize};
@@ -16,7 +17,12 @@ const POST: &str = "deepseek41_hc_post_f32";
 const VECTOR_THREADS: u64 = 128;
 
 pub const DEEPSEEK41_HC_KERNELS: [&str; 3] = [SPLIT, PRE, POST];
-pub static DEEPSEEK41_HC_SHADER_SOURCE: &str = include_str!("../shaders/deepseek41_hc.metal");
+pub static DEEPSEEK41_HC_SHADER_SOURCE: &str = concat!(
+    "/*\n",
+    include_str!("../../LICENSE-BOOST-sleef"),
+    "*/\n",
+    include_str!("../shaders/deepseek41_hc.metal")
+);
 
 pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_HC_KERNELS {
