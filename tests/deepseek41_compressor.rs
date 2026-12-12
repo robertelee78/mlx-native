@@ -333,3 +333,70 @@ fn recurrent_state_cannot_alias_projection_input() {
     .unwrap_err();
     assert!(error.to_string().contains("aliases"));
 }
+
+#[test]
+fn served_pair_crosses_an_append_and_rounds_before_the_learned_scale() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut a = vec![0f32; 512];
+    let mut b = a.clone();
+    for j in 0..512 {
+        a[j] = if j % 2 == 0 { 1. } else { 3. };
+        b[j] = if j % 2 == 0 { 1. } else { 1. };
+    }
+    let zero = fp(&device, &[0.; 512], vec![1, 1, 512]);
+    let weights: Vec<_> = (0..512).map(|j| 1. + (j % 128) as f32 / 128.).collect();
+    let norm = fp(&device, &weights, vec![512]);
+    let state = fp(&device, &[0.; 1024], vec![1, 2, 512]);
+    let scores = fp(&device, &[0.; 1024], vec![1, 2, 512]);
+    let out = bf(&device, 512, vec![1, 1, 512], bf16::NAN);
+    let cache = bf(&device, 512, vec![1, 1, 512], bf16::NAN);
+    for (start, values) in [a, b].iter().enumerate() {
+        let kv = fp(&device, values, vec![1, 1, 512]);
+        let p = DeepSeek41CompressorParams {
+            batch: 1,
+            seq_len: 1,
+            start_pos: start as u32,
+            ratio: 2,
+            head_dim: 512,
+            cache_len: 1,
+            epsilon: 1e-20,
+            write_cache: 1,
+        };
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_pool(
+            &mut enc,
+            &mut registry,
+            &device,
+            &kv,
+            &zero,
+            &norm,
+            &state,
+            &scores,
+            &out,
+            &cache,
+            &p,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        if start == 0 {
+            assert!(out.as_slice::<u16>().unwrap().iter().all(|&x| x == 0));
+            assert!(cache
+                .as_slice::<u16>()
+                .unwrap()
+                .iter()
+                .all(|&x| bf16::from_bits(x).is_nan()));
+        }
+    }
+    let want: Vec<_> = weights
+        .iter()
+        .enumerate()
+        .map(|(j, &w)| {
+            let value = if j % 2 == 0 { 1. } else { 2. };
+            let unit = bf16::from_f32(value / 2.5f32.sqrt());
+            bf16::from_f32(unit.to_f32() * w).to_bits()
+        })
+        .collect();
+    assert_eq!(out.as_slice::<u16>().unwrap(), want);
+    assert_eq!(cache.as_slice::<u16>().unwrap(), want);
+}

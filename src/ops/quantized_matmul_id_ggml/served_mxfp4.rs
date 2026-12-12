@@ -1,4 +1,4 @@
-//! Served BF16 MXFP4 experts. Both projections share one validated compact
+//! Served BF16 MXFP4 experts. Wide projections share one validated compact
 //! route map. No FP16 staging: small weighted activations are normal BF16
 //! numbers even when they would round to zero in FP16.
 use super::*;
@@ -8,11 +8,26 @@ use metal::MTLSize;
 const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
 
+const DECODE_GATE: &str = "deepseek41_served_dense_decode_gate_up";
+const DECODE_DOWN: &str = "deepseek41_served_dense_decode_down";
+
 pub(crate) fn register(registry: &mut KernelRegistry) {
     let source = include_str!("../../shaders/deepseek41_served_experts.metal");
-    for name in [GATE, DOWN] {
+    for name in [GATE, DOWN, DECODE_GATE, DECODE_DOWN] {
         registry.register_source(name, source);
     }
+}
+
+fn bank_range(w: &MlxBuffer, e: usize, n: usize, width: usize) -> Result<crate::encoder::MemRange> {
+    let bytes = e * n * width / 32 * 17;
+    let logical = [e, n, width];
+    let packed = [bytes];
+    let shape: &[usize] = if w.shape().len() == 1 {
+        &packed
+    } else {
+        &logical
+    };
+    crate::ops::deepseek41::validate_storage(w, DType::U8, shape, bytes, false)
 }
 
 /// Input `[tokens, hidden]` is BF16-rounded F32. `ids` is U32 `[tokens, k]`;
@@ -55,20 +70,9 @@ pub fn dispatch_deepseek41_served_experts(
     let a = validate(activated, DType::F32, &[rows, d], true)?;
     let y = validate(output, DType::F32, &[rows, h], true)?;
     let stride = h * d / 32 * 17;
-    let bank = |w: &MlxBuffer, n, width| {
-        let bytes = e * stride;
-        let logical = [e, n, width];
-        let packed = [bytes];
-        let shape: &[usize] = if w.shape().len() == 1 {
-            &packed
-        } else {
-            &logical
-        };
-        crate::ops::deepseek41::validate_storage(w, DType::U8, shape, bytes, false)
-    };
-    let g = bank(gate, d, h)?;
-    let u = bank(up, d, h)?;
-    let w = bank(down, h, d)?;
+    let g = bank_range(gate, e, d, h)?;
+    let u = bank_range(up, e, d, h)?;
+    let w = bank_range(down, e, h, d)?;
     let overlaps = |(l, r), (b, end)| l < end && b < r;
     if overlaps(a, y)
         || [x, id, score, g, u, w]
@@ -144,5 +148,119 @@ pub fn dispatch_deepseek41_served_experts(
         );
         encoder.memory_barrier();
     }
+    Ok(())
+}
+
+/// Fused text decode for 1..=6 target rows. Input, IDs, scores and packed
+/// gate/up/down banks follow [`dispatch_deepseek41_served_experts`]. Shared
+/// gate/up/down weights are losslessly expanded MXFP8 in F32 `[out, in]`.
+/// `activated` is F32 `[tokens, 7, intermediate]`, the shared expert last.
+/// Unlike wide prefill, combine all seven raw down products *before* BF16
+/// rounding. Returns that update in F32 `[tokens, hidden]` for HC expansion.
+/// Order input writes first. Check the sticky U32 `[1]` invalid flag before
+/// consuming the output. Never clear a pre-existing fault.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_decode_experts(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    ids: &MlxBuffer,
+    scores: &MlxBuffer,
+    banks: [&MlxBuffer; 3],
+    shared: [&MlxBuffer; 3],
+    activated: &MlxBuffer,
+    output: &MlxBuffer,
+    invalid: &MlxBuffer,
+    shape: DeepSeek41Shape,
+) -> Result<()> {
+    let error = |s: &str| MlxError::InvalidArgument(format!("served decode experts: {s}"));
+    let m = input.shape().first().copied().unwrap_or_default();
+    if !(1..=6).contains(&m)
+        || !matches!(
+            shape,
+            DeepSeek41Shape::Main | DeepSeek41Shape::SyntheticMain
+        )
+    {
+        return Err(error("expected one to six target rows"));
+    }
+    let (h, d, e) = (
+        shape.hidden_dim(),
+        shape.intermediate_dim(),
+        shape.experts(),
+    );
+    let [gate, up, down] = banks;
+    let [sg, su, sd] = shared;
+    let x = validate(input, DType::F32, &[m, h], false)?;
+    let id = validate(ids, DType::U32, &[m, 6], false)?;
+    let score = validate(scores, DType::F32, &[m * 6], false)?;
+    let g = bank_range(gate, e, d, h)?;
+    let u = bank_range(up, e, d, h)?;
+    let w = bank_range(down, e, h, d)?;
+    let gs = validate(sg, DType::F32, &[d, h], false)?;
+    let us = validate(su, DType::F32, &[d, h], false)?;
+    let ws = validate(sd, DType::F32, &[h, d], false)?;
+    let a = validate(activated, DType::F32, &[m, 7, d], true)?;
+    let y = validate(output, DType::F32, &[m, h], true)?;
+    let flag = validate(invalid, DType::U32, &[1], true)?;
+    let writes = [a, y, flag];
+    let inputs = [x, id, score, g, u, w, gs, us, ws];
+    for (i, &(start, end)) in writes.iter().enumerate() {
+        if inputs
+            .iter()
+            .chain(&writes[..i])
+            .any(|&(b, r)| start < r && b < end)
+        {
+            return Err(error("overlapping output"));
+        }
+    }
+    let metal = device.metal_device();
+    for (name, threads) in [(DECODE_GATE, 32), (DECODE_DOWN, 224)] {
+        let p = registry.get_pipeline(name, metal)?;
+        if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < threads {
+            return Err(error("unsupported SIMD geometry"));
+        }
+    }
+    let dims = [h as u32, d as u32, e as u32, 0];
+    encoder.set_op_kind(CapturedOpKind::Other);
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
+    }
+    encoder.encode_threadgroups_with_args(
+        registry.get_pipeline(DECODE_GATE, metal)?,
+        &[
+            (0, KernelArg::Buffer(input)),
+            (1, KernelArg::Buffer(ids)),
+            (2, KernelArg::Buffer(scores)),
+            (3, KernelArg::Buffer(gate)),
+            (4, KernelArg::Buffer(up)),
+            (5, KernelArg::Buffer(sg)),
+            (6, KernelArg::Buffer(su)),
+            (7, KernelArg::Buffer(activated)),
+            (8, KernelArg::Bytes(as_bytes(&dims))),
+        ],
+        MTLSize::new(d as u64, 7 * m as u64, 1),
+        MTLSize::new(32, 1, 1),
+    );
+    encoder.memory_barrier();
+    encoder.set_op_kind(CapturedOpKind::Other);
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![a, id, w, ws, flag], vec![y, flag]);
+    }
+    encoder.encode_threadgroups_with_args(
+        registry.get_pipeline(DECODE_DOWN, metal)?,
+        &[
+            (0, KernelArg::Buffer(activated)),
+            (1, KernelArg::Buffer(ids)),
+            (2, KernelArg::Buffer(down)),
+            (3, KernelArg::Buffer(sd)),
+            (4, KernelArg::Buffer(output)),
+            (5, KernelArg::Buffer(invalid)),
+            (6, KernelArg::Bytes(as_bytes(&dims))),
+        ],
+        MTLSize::new((h / 4) as u64, m as u64, 1),
+        MTLSize::new(7 * 32, 1, 1),
+    );
+    encoder.memory_barrier();
     Ok(())
 }

@@ -203,6 +203,7 @@ fn main() {
             || stem == "deepseek41_served_norm"
             || stem == "deepseek41_served_projection"
             || stem == "deepseek41_served_markov"
+            || stem == "deepseek41_served_pool"
             || stem == "deepseek41_served_phases"
             || stem == "deepseek41_served_qmv"
             || stem == "deepseek41_served_route"

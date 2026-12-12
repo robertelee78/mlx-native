@@ -101,3 +101,92 @@ fn sub_half_activations_survive_ragged_expert_tiles_and_bad_maps_poison() {
         .iter()
         .all(|v| v.is_nan()));
 }
+
+#[test]
+fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
+    use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_experts;
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let shape = DeepSeek41Shape::SyntheticMain;
+    let (e, h, n) = (
+        shape.experts(),
+        shape.hidden_dim(),
+        shape.intermediate_dim(),
+    );
+    // Expert 2 and the shared slot have identical activations in columns
+    // 0 and 32. The two unit down products cancel. Rounding a down slot
+    // before addition would lose the only remaining signal, 2^-9 * act.
+    let mut bytes = vec![0u8; e * n * h / 32 * 17];
+    for col in [0, 32] {
+        let start = (2 * n + col) * h / 32 * 17;
+        bytes[start] = 127;
+        bytes[start + 1] = 2;
+    }
+    let packed = upload(&d, DType::U8, vec![bytes.len()], &bytes);
+    bytes.fill(0);
+    let first = (2 * h + h - 1) * n / 32 * 17;
+    bytes[first] = 127;
+    bytes[first + 1] = 2;
+    bytes[first + 17] = 118;
+    bytes[first + 18] = 2;
+    let down = upload(&d, DType::U8, vec![bytes.len()], &bytes);
+    let mut dense = vec![0f32; n * h];
+    dense[0] = 1.;
+    dense[32 * h] = 1.;
+    let common = upload(&d, DType::F32, vec![n, h], &dense);
+    dense.fill(0.);
+    dense[(h - 1) * n] = -1.;
+    let sd = upload(&d, DType::F32, vec![h, n], &dense);
+    for m in [1, 6] {
+        let mut source = vec![0f32; m * h];
+        for i in 0..m {
+            source[i * h] = (i + 1) as f32;
+        }
+        let x = upload(&d, DType::F32, vec![m, h], &source);
+        let mut order: Vec<u32> = (0..m * 6).map(|i| ((i + i / 6) % 6) as u32).collect();
+        let scores = upload(&d, DType::F32, vec![m * 6], &vec![1f32; m * 6]);
+        let a = upload(&d, DType::F32, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);
+        let y = upload(&d, DType::F32, vec![m, h], &vec![f32::NAN; m * h]);
+        let fault = upload(&d, DType::U32, vec![1], &[0u32]);
+        let mut run = |ids: &[u32]| {
+            let ids = upload(&d, DType::U32, vec![m, 6], ids);
+            let mut enc = d.command_encoder().unwrap();
+            dispatch_deepseek41_served_decode_experts(
+                &mut enc,
+                &mut reg,
+                &d,
+                &x,
+                &ids,
+                &scores,
+                [&packed, &packed, &down],
+                [&common, &common, &sd],
+                &a,
+                &y,
+                &fault,
+                shape,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            fault.as_logical_slice::<u32>().unwrap()[0]
+        };
+        assert_eq!(run(&order), 0);
+        for (i, row) in y
+            .as_logical_slice::<f32>()
+            .unwrap()
+            .chunks_exact(h)
+            .enumerate()
+        {
+            let v = source[i * h];
+            let act = bf16::from_f32(v / (1. + (-v).exp()) * v).to_f32();
+            assert_eq!(row[h - 1], act / 512.);
+            assert!(row[..h - 1].iter().all(|&x| x == 0.));
+        }
+        order[0] = e as u32;
+        assert_eq!(run(&order), 1);
+        assert!(y.as_logical_slice::<f32>().unwrap()[..h]
+            .iter()
+            .all(|&x| x == 0.));
+        order[0] = 0;
+        assert_eq!(run(&order), 1);
+    }
+}
