@@ -53,7 +53,17 @@ inline float index_score(device const float *scores, ulong row_base, int index) 
     return index < 0 ? -INFINITY : scores[row_base + uint(index)];
 }
 
-kernel void deepseek41_indexer_score_bf16(
+// Materialize each reference BF16 result through integer bits: a temporary
+// bfloat cast can otherwise be retained in F32 by the Metal compiler.
+inline float index_bf16_rne(float value) {
+    const uint bits = as_type<uint>(value);
+    if ((bits & 0x7f800000u) == 0x7f800000u) return value;
+    const uint bias = 0x7fffu + ((bits >> 16) & 1u);
+    return as_type<float>((bits + bias) & 0xffff0000u);
+}
+
+template<bool RoundBF16>
+kernel void deepseek41_indexer_score_impl(
         constant DeepSeek41IndexerParams &p [[buffer(0)]],
         device const bfloat *q             [[buffer(1)]],
         device const bfloat *kv            [[buffer(2)]],
@@ -112,7 +122,12 @@ kernel void deepseek41_indexer_score_bf16(
                     bad = simd_sum(bad);
                     if (lane == 0) {
                         const float weight = weights[ulong(row) * IDX_HEADS + head];
-                        const float contribution = max(dot, 0.0f) * weight;
+                        if (RoundBF16) {
+                            dot = index_bf16_rne(dot);
+                            local_bad += !isfinite(dot) ? 1u : 0u;
+                        }
+                        float contribution = max(dot, 0.0f) * weight;
+                        if (RoundBF16) contribution = index_bf16_rne(contribution);
                         local_bad += bad + ((!isfinite(weight) || !isfinite(contribution)) ? 1u : 0u);
                         head_sum += isfinite(contribution) ? contribution : 0.0f;
                     }
@@ -123,6 +138,7 @@ kernel void deepseek41_indexer_score_bf16(
                 }
             }
             if (lane == 0) {
+                if (RoundBF16) total = index_bf16_rne(total);
                 scores[ulong(row) * p.kv_len + key] =
                     key < valid_count && total_bad == 0 && isfinite(total) ? total : -INFINITY;
             }
@@ -130,6 +146,16 @@ kernel void deepseek41_indexer_score_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+template [[host_name("deepseek41_indexer_score_bf16")]]
+kernel void deepseek41_indexer_score_impl<false>(
+    constant DeepSeek41IndexerParams &, device const bfloat *, device const bfloat *,
+    device const float *, device float *, uint3, ushort, ushort, ushort);
+
+template [[host_name("deepseek41_indexer_score_rne_bf16")]]
+kernel void deepseek41_indexer_score_impl<true>(
+    constant DeepSeek41IndexerParams &, device const bfloat *, device const bfloat *,
+    device const float *, device float *, uint3, ushort, ushort, ushort);
 
 // Fast finite-input path matching the peer's simdgroup-MMA score geometry.
 // It is opt-in until model-level coherence accepts the BF16->F16 tile staging.

@@ -118,6 +118,7 @@ fn precompiled_fcv_enabled() -> bool {
 fn requires_precise_fp32_math(name: &str) -> bool {
     name.starts_with("deepseek_tail_rope_")
         || name.starts_with("deepseek41_activation_quant_")
+        || name.starts_with("deepseek41_attention_")
         || name.starts_with("deepseek41_engram_")
         || name.starts_with("deepseek41_vision_")
 }
@@ -130,7 +131,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 43] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 44] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -138,6 +139,7 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 43] = [
     crate::ops::deepseek_moe_routing::register,
     crate::ops::deepseek41_compressor::register,
     crate::ops::deepseek41_activation_quant::register,
+    crate::ops::deepseek41_attention::register,
     crate::ops::deepseek41_candidates::register,
     crate::ops::deepseek41_engram::register,
     crate::ops::deepseek41_indexer::register,
@@ -2799,6 +2801,7 @@ mod tests {
             "deepseek41_activation_quant_kvfp4_e2m1_e4m3_b16",
             "deepseek41_activation_quant_kvfp4_e2m1_e4m3_b16_fake_bf16",
             crate::ops::deepseek41_engram::DEEPSEEK41_ENGRAM_GATE_KERNEL,
+            crate::ops::deepseek41_attention::DEEPSEEK41_ATTENTION_KERNELS[0],
         ] {
             assert!(requires_precise_fp32_math(name), "{name}");
         }

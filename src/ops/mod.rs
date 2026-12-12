@@ -14,6 +14,7 @@ pub mod deepseek41;
 pub mod deepseek41_activation_quant;
 pub mod deepseek41_candidates;
 pub mod deepseek41_compressor;
+pub mod deepseek41_attention;
 pub mod deepseek41_engram;
 pub mod deepseek41_indexer;
 pub mod deepseek41_moe_activation;

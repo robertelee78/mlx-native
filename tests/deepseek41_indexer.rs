@@ -2,7 +2,8 @@
 #![cfg(target_vendor = "apple")]
 use half::bf16;
 use mlx_native::ops::deepseek41_indexer::*;
-use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+use mlx_native::{DType, KernelPipelineOrigin, KernelRegistry, MlxBuffer, MlxDevice};
+use sha2::{Digest, Sha256};
 const H: usize = 32;
 const D: usize = 128;
 const K: usize = 512;
@@ -40,6 +41,7 @@ fn params(queries: usize, keys: usize, start: usize, ratio: u32) -> DeepSeek41In
 #[derive(Clone, Copy)]
 enum Route {
     Scalar,
+    Bf16,
     Mma,
     Tiled,
 }
@@ -72,50 +74,26 @@ fn run(
         .unwrap();
     out.as_mut_slice::<i32>().unwrap().fill(77);
     let mut encoder = device.command_encoder().unwrap();
-    match route {
-        Route::Scalar => dispatch_deepseek41_indexer_into(
-            &mut encoder,
-            registry,
-            device,
-            &q,
-            &kv,
-            &weights,
-            &scratch,
-            &top,
-            &out,
-            520,
-            4,
-            &p,
-        ),
-        Route::Mma => dispatch_deepseek41_indexer_into_mma(
-            &mut encoder,
-            registry,
-            device,
-            &q,
-            &kv,
-            &weights,
-            &scratch,
-            &top,
-            &out,
-            520,
-            4,
-            &p,
-        ),
-        Route::Tiled => dispatch_deepseek41_indexer_into_mma_tiled(
-            &mut encoder,
-            registry,
-            device,
-            &q,
-            &kv,
-            &weights,
-            &scratch,
-            &top,
-            &out,
-            520,
-            4,
-            &p,
-        ),
-    }
+    let dispatch = match route {
+        Route::Scalar => dispatch_deepseek41_indexer_into,
+        Route::Bf16 => dispatch_deepseek41_indexer_into_bf16,
+        Route::Mma => dispatch_deepseek41_indexer_into_mma,
+        Route::Tiled => dispatch_deepseek41_indexer_into_mma_tiled,
+    };
+    dispatch(
+        &mut encoder,
+        registry,
+        device,
+        &q,
+        &kv,
+        &weights,
+        &scratch,
+        &top,
+        &out,
+        520,
+        4,
+        &p,
+    )
     .unwrap();
     encoder.commit_and_wait().unwrap();
     let mut result = Vec::with_capacity(queries * K);
@@ -180,6 +158,115 @@ fn all_32_heads_dense_scores_match_cpu_and_causal_ratio_positions() {
         }
     }
 }
+
+#[test]
+fn bf16_dense_scores_survive_selection_and_match_cpu_at_both_ratios() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let queries = 9;
+    let keys = 11;
+    // Dyadic inputs keep the CPU's serial F32 sums exact, independent of the
+    // GPU reduction tree. The dot and weighted products need BF16 rounding.
+    let q = (0..queries * H * D)
+        .map(|i| bf16::from_f32(((i * 17 % 61) as f32 - 30.0) / 64.0))
+        .collect::<Vec<_>>();
+    let kv = (0..keys * D)
+        .map(|i| bf16::from_f32(((i * 7 % 53) as f32 - 26.0) / 64.0))
+        .collect::<Vec<_>>();
+    let rne = |x| bf16::from_f32(x).to_f32();
+    let weights = (0..queries * H)
+        .map(|i| rne(((i * 13 % 97) as f32 - 37.0) / 2048.0))
+        .collect::<Vec<_>>();
+    for ratio in [1, 2] {
+        let p = params(queries, keys, 0, ratio);
+        let (actual, scores) = run(&device, &mut registry, &q, &kv, &weights, p, Route::Bf16);
+        for row in 0..queries {
+            let valid = (row + 1) / ratio as usize;
+            let mut expected = vec![f32::NEG_INFINITY; keys];
+            for key in 0..valid {
+                let mut sum = 0.0;
+                for head in 0..H {
+                    let h = row * H + head;
+                    let dot = (0..D)
+                        .map(|d| q[h * D + d].to_f32() * kv[key * D + d].to_f32())
+                        .sum::<f32>();
+                    sum += rne(rne(dot).max(0.0) * weights[h]);
+                }
+                expected[key] = rne(sum);
+            }
+            assert_eq!(&scores[row * keys..(row + 1) * keys], expected);
+            assert_eq!(&actual[row * K..(row + 1) * K], selected(&expected, valid));
+        }
+    }
+}
+
+#[test]
+fn bf16_rounding_ties_across_topk_blocks_use_lower_index() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let keys = 1025;
+    let mut q = vec![bf16::ZERO; H * D];
+    q[0] = bf16::ONE;
+    q[1] = bf16::ONE;
+    q[D + 2] = bf16::ONE;
+    q[2 * D + 3] = bf16::ONE;
+    q[3 * D + 4] = bf16::ONE;
+    let mut weights = vec![0.0; H];
+    weights[..4].copy_from_slice(&[1.0, 1.0, 1.0078125, -1.0]);
+    let mut kv = vec![bf16::ZERO; keys * D];
+    for key in 0..K - 1 {
+        kv[key * D] = bf16::from_f32(2.0);
+    }
+    kv[(K - 1) * D] = bf16::ONE;
+    // Exactly halfway: key 1024's dot rounds down to tie key 511.
+    kv[1024 * D] = bf16::ONE;
+    kv[1024 * D + 1] = bf16::from_f32(1.0 / 256.0);
+    // Probe each boundary independently below the selection cutoff.
+    // Round the dot up to even before subtracting it back out.
+    kv[K * D] = bf16::from_f32(1.0078125);
+    kv[K * D + 1] = bf16::from_f32(1.0 / 256.0);
+    kv[K * D + 4] = bf16::from_f32(1.015625);
+    // (1 + 1/128)^2 rounds to 1 + 2/128 before head cancellation.
+    kv[(K + 1) * D + 3] = bf16::from_f32(1.0078125);
+    kv[(K + 1) * D + 4] = bf16::from_f32(1.015625);
+    // The sum of two exact head contributions rounds down to even.
+    kv[(K + 2) * D] = bf16::from_f32(0.5);
+    kv[(K + 2) * D + 2] = bf16::from_f32(1.0 / 512.0);
+    let p = params(1, keys, keys - 1, 1);
+    let (actual, scores) = run(&device, &mut registry, &q, &kv, &weights, p, Route::Bf16);
+    assert_eq!(&scores[K..K + 3], &[0.0, 0.0, 0.5]);
+    assert_eq!(scores[1024], 1.0);
+    assert_eq!(actual, (17..17 + K as i32).collect::<Vec<_>>());
+    let (scalar, _) = run(&device, &mut registry, &q, &kv, &weights, p, Route::Scalar);
+    assert_eq!(scalar[K - 1], 1024 + p.offset);
+
+    // Run in separate processes with MLX_PRECOMPILED_METALLIB=1 and =0.
+    let runtime = matches!(
+        std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    );
+    for name in [
+        DEEPSEEK41_INDEXER_SCORE_RNE_KERNEL,
+        DEEPSEEK41_INDEXER_TOPK_BLOCK_KERNEL,
+        DEEPSEEK41_INDEXER_TOPK_MERGE_KERNEL,
+        DEEPSEEK41_INDEXER_TOPK_FINALIZE_KERNEL,
+    ] {
+        let identity = registry.pipeline_identity(name).unwrap();
+        if runtime {
+            assert_eq!(identity.origin, KernelPipelineOrigin::RuntimeSource);
+            assert_eq!(
+                identity.runtime_source_sha256,
+                Some(hex::encode(Sha256::digest(
+                    DEEPSEEK41_INDEXER_SHADER_SOURCE.as_bytes()
+                )))
+            );
+        } else {
+            assert_eq!(identity.origin, KernelPipelineOrigin::PrecompiledMetallib);
+        }
+        println!("{}", serde_json::to_string(&identity).unwrap());
+    }
+}
+
 #[test]
 fn topk_block_ties_position_order_and_partial_tiles_match_cpu() {
     let device = MlxDevice::new().unwrap();
