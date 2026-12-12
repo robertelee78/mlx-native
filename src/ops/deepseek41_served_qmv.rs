@@ -28,7 +28,10 @@ pub fn register(registry: &mut KernelRegistry) {
 /// and widen into F32 `output [M,N]`. No activation quantization or bias.
 ///
 /// Accepts 1..=5 rows for the draft FC, KV, Q-A/B, O-B and separate shared
-/// projections. At six rows only KV retains this reduction on M5; the other
+/// projections, and Engram KV. Five-row draft heads use input [5,32768],
+/// weight [8192,4096] or [8,1024,4096] and output [5,8192]; each group
+/// of 1024 output columns reads its own 4096-channel input slice.
+/// At six rows only KV retains this reduction on M5; the other
 /// products use matrix units. Not the fused target attention reduction.
 /// Supply contiguous disjoint views and order input writes before dispatch.
 /// Includes the output barrier.
@@ -42,12 +45,21 @@ pub fn dispatch_deepseek41_served_qmv(
 ) -> Result<()> {
     let error =
         |message: &str| MlxError::InvalidArgument(format!("deepseek41_served_qmv: {message}"));
-    let (&[m, k], &[n, _]) = (input.shape(), weight.shape()) else {
-        return Err(error("expected rank-two input and weight"));
+    let &[m, width] = input.shape() else {
+        return Err(error("expected input matrix"));
+    };
+    let (k, n) = match (m, width, weight.shape()) {
+        (5, 32768, [8192, 4096] | [8, 1024, 4096]) if weight.dtype() == DType::BF16 => (4096, 8192),
+        (_, _, [n, k]) if *k == width && width != 4096 => (width, *n),
+        _ => return Err(error("invalid weight geometry")),
     };
     if !matches!(
         (k, n),
-        (15360 | 8192 | 2304, 5120) | (5120, 512 | 1280 | 2304) | (1280, 32768)
+        (15360 | 8192 | 2304, 5120)
+            | (5120, 512 | 1280 | 2304)
+            | (1280, 32768)
+            | (6144, 25600)
+            | (4096, 8192)
     ) {
         return Err(error("unsupported projection geometry"));
     }
@@ -62,8 +74,8 @@ pub fn dispatch_deepseek41_served_qmv(
         (_, DType::F32) => WIDE_F32,
         _ => return Err(error("expected decoded BF16 or F32 weight")),
     };
-    let x = validate(input, DType::F32, &[m, k], false)?;
-    let w = validate(weight, weight.dtype(), &[n, k], false)?;
+    let x = validate(input, DType::F32, &[m, width], false)?;
+    let w = validate(weight, weight.dtype(), weight.shape(), false)?;
     let dst = validate(output, DType::F32, &[m, n], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, dst), (w, dst)] {
         if a < d && c < b {
@@ -78,7 +90,12 @@ pub fn dispatch_deepseek41_served_qmv(
     }
     let columns = if m == 1 { 8 } else { 4 };
     let tiles = if m == 6 { 2 } else { 1 };
-    let dims = [(m / tiles) as u32, n as u32, (k / 4) as u32];
+    let dims = [
+        (m / tiles) as u32,
+        n as u32,
+        (k / 4) as u32,
+        (width / 4) as u32,
+    ];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![x, w], vec![dst]);
