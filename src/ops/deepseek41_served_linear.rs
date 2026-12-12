@@ -8,6 +8,7 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const CONTROL: &str = "deepseek41_served_linear_control";
+const WIDE_CONTROL: &str = "deepseek41_served_linear_wide_control";
 const POOL: &str = "deepseek41_served_linear_pool";
 const INPUT: &str = "deepseek41_served_linear_input";
 const QUERY: &str = "deepseek41_served_linear_query";
@@ -20,7 +21,7 @@ pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str =
 pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_LINEAR_KERNELS
         .into_iter()
-        .chain([CONTROL, POOL])
+        .chain([CONTROL, WIDE_CONTROL, POOL])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE);
     }
@@ -44,7 +45,8 @@ pub fn dispatch_deepseek41_served_linear(
 
 /// Short Flash control projections: F32 [rows,5120] by BF16 [N,5120].
 /// Return F32 [rows,N]. Round the indexer and standalone KV to BF16,
-/// but retain both ratio-two pool projections unrounded.
+/// but retain both ratio-two pool projections unrounded. Rounded controls
+/// use the single-row fold through six rows and a tiled fold for 7..=15.
 pub fn dispatch_deepseek41_served_linear_bf16(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
@@ -71,10 +73,15 @@ fn project(
     let (&[rows, k], &[n, _]) = (x.shape(), w.shape()) else {
         return Err(error("expected rank-two input and weight"));
     };
-    if !(1..=6).contains(&rows) {
-        return Err(error("expected one to six rows"));
+    let wide_control = bf16 == Some(true) && (7..=15).contains(&rows);
+    if !wide_control && !(1..=6).contains(&rows) {
+        return Err(error(
+            "expected 1..=6 rows or up to 15 for rounded controls",
+        ));
     }
     let (name, columns, threads) = match (bf16, k, n) {
+        (Some(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
+        (Some(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),
         (Some(true), 5120, 32 | 512) => (CONTROL, 1, 640),
         (Some(false), 5120, 512) => (POOL, 1, 640),
         (None, 5120, 1280 | 512) => (INPUT, 1, 640),
@@ -106,6 +113,7 @@ fn project(
         return Err(error("unsupported SIMD or threadgroup size"));
     }
     let dims = [rows as u32, n as u32];
+    let tiles = if wide_control { rows.div_ceil(5) } else { 1 };
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![input, weights], vec![dst]);
@@ -118,7 +126,7 @@ fn project(
             (2, KernelArg::Buffer(w)),
             (3, KernelArg::Buffer(out)),
         ],
-        MTLSize::new((n / columns) as u64, 1, 1),
+        MTLSize::new((n / columns) as u64, tiles as u64, 1),
         MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();

@@ -171,3 +171,64 @@ fn control_projections_preserve_raw_pool_scores_and_ordered_folds() {
         }
     }
 }
+
+#[test]
+fn wider_control_rows_preserve_head_and_kv_lane_order() {
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    for n in [32, 512] {
+        let mut w = d
+            .alloc_buffer(2 * n * 5120, DType::BF16, vec![n, 5120])
+            .unwrap();
+        for col in w.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(5120) {
+            col.fill(bf16::ZERO);
+            col[0] = bf16::from_f32(67_108_864.);
+            col[64] = bf16::ONE;
+            col[128] = -col[0];
+            col[5119] = bf16::ONE;
+        }
+        for rows in 7..=16 {
+            let mut x = matrix(&d, rows, 5120);
+            let y = matrix(&d, rows, n);
+            for (i, r) in x
+                .as_logical_mut_slice::<f32>()
+                .unwrap()
+                .chunks_exact_mut(5120)
+                .enumerate()
+            {
+                r.fill(1.);
+                r[5119] = (i + 1) as f32;
+            }
+            let mut enc = d.command_encoder().unwrap();
+            if n == 512 {
+                assert!(dispatch_deepseek41_served_linear_bf16(
+                    &mut enc, &mut reg, &d, &x, &w, &y, false
+                )
+                .is_err());
+            }
+            let result =
+                dispatch_deepseek41_served_linear_bf16(&mut enc, &mut reg, &d, &x, &w, &y, true);
+            if rows == 16 {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            enc.commit_and_wait().unwrap();
+            for (i, row) in y
+                .as_logical_slice::<f32>()
+                .unwrap()
+                .chunks_exact(n)
+                .enumerate()
+            {
+                // Lane 16 retains the unit for index heads. With 16 lanes
+                // all three terms meet in stripe zero and the unit is lost.
+                let expected = (i + 1 + usize::from(n == 32)) as f32;
+                assert!(row.iter().all(|&v| v == expected), "M={rows} N={n} row={i}");
+            }
+        }
+    }
+    assert!(reg
+        .pipeline_identity("deepseek41_served_linear_wide_control")
+        .unwrap()
+        .precise_fp32_math);
+}
