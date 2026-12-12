@@ -178,3 +178,35 @@ fn projection_slice_uses_joined_width_for_partition_rounding() {
         .is_err());
     }
 }
+
+#[test]
+fn router_preserves_partial_last_partition_and_f32_output() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let mut w = buffer(&device, DType::BF16, &[384, 5120]);
+    let ws = w.as_mut_slice::<bf16>().unwrap();
+    ws.fill(bf16::ZERO);
+    for (i, v) in [
+        (0, 67_108_864.),
+        (2048, -67_108_864.),
+        (2064, 1.),
+        (4096, 2.),
+        (5119, 1. / 1024.),
+    ] {
+        ws[i] = bf16::from_f32(v);
+    }
+    for (m, want) in [(1706, 2. + 1. / 1024.), (1707, 3. + 1. / 1024.)] {
+        let mut x = buffer(&device, DType::F32, &[m, 5120]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.);
+        let y = buffer(&device, DType::F32, &[m, 384]);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_router_mm(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(384) {
+            assert_eq!(row[0], want);
+        }
+    }
+}
