@@ -269,3 +269,56 @@ fn sparse_index_projections_use_the_span_reduction_before_rounding() {
         }
     }
 }
+
+#[test]
+fn short_products_interleave_fragments_before_folding_stripes() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    for (m, n, dtype) in [(6, 1024, DType::BF16), (16, 512, DType::F32)] {
+        let k = 1280;
+        let mut x = buffer(&device, DType::F32, &[m, k]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.);
+        let mut w = buffer(&device, dtype, &[n, k]);
+        // Column zero: channels 0 and 32 cancel before channel 4.
+        // Column one: the unit in the negative stripe is lost before the fold.
+        let big = 67108864.;
+        let entries = [
+            (0, big),
+            (32, -big),
+            (4, 1.),
+            (k, big),
+            (k + 128, -big),
+            (k + 132, 1.),
+            (k + 256, 2.),
+            (n * k - 1, 5.),
+        ];
+        if dtype == DType::BF16 {
+            let v = w.as_mut_slice::<bf16>().unwrap();
+            v.fill(bf16::ZERO);
+            for (i, x) in entries {
+                v[i] = bf16::from_f32(x);
+            }
+        } else {
+            let v = w.as_mut_slice::<f32>().unwrap();
+            v.fill(0.);
+            for (i, x) in entries {
+                v[i] = x;
+            }
+        }
+        let y = buffer(&device, DType::F32, &[m, n]);
+        let mut enc = device.command_encoder().unwrap();
+        let project = if n == 512 {
+            dispatch_deepseek41_served_dense_slice::<1792>
+        } else {
+            dispatch_deepseek41_served_dense
+        };
+        project(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
+            assert_eq!([row[0], row[1], row[n - 1]], [1., 2., 5.]);
+        }
+    }
+}

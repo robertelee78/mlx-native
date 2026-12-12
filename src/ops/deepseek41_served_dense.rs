@@ -9,11 +9,15 @@ pub const DEEPSEEK41_SERVED_DENSE_KERNELS: [&str; 2] = [
     "deepseek41_served_dense_float",
     "deepseek41_served_dense_bfloat",
 ];
+const ROWS_BF16: &str = "deepseek41_served_dense_rows_bf16";
+const ROWS_F32: &str = "deepseek41_served_dense_rows_f32";
 const THIN: &str = "deepseek41_served_dense_thin";
 const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
+    registry.register_source(ROWS_BF16, SOURCE);
+    registry.register_source(ROWS_F32, SOURCE);
     for name in DEEPSEEK41_SERVED_DENSE_KERNELS {
         registry.register_source(name, SOURCE);
     }
@@ -23,12 +27,7 @@ pub fn register(registry: &mut KernelRegistry) {
 // instead operate on the dense materialization. A different partition count
 // changes BF16 ties even for exactly representable operands.
 fn partitions(m: usize, n: usize, k: usize) -> usize {
-    if !(8..1024).contains(&m)
-        || n % 64 != 0
-        || k % 128 != 0
-        || (m <= 16 && k >= 1024 && n >= 1024)
-        || (m < 12 && m * n < 16384)
-    {
+    if !(8..1024).contains(&m) || n % 64 != 0 || k % 128 != 0 || (m < 12 && m * n < 16384) {
         return 1;
     }
     let tiles = (n / 64) * m.div_ceil(64);
@@ -197,7 +196,16 @@ fn dispatch(
     // Each logical span uses four interleaved 64-channel stripes for
     // narrow output or up to 64 rows. F32 pool/router products never do.
     let thin = matches!(product, Product::Span) && (n == 32 || m <= 64);
+    let logical_n = match product {
+        Product::Slice(cols) => cols,
+        Product::Dense if groups == 1 => n,
+        _ => 0,
+    };
+    let striped = (6..=16).contains(&m) && logical_n >= 1024 && k >= 1024 && k % 128 == 0;
+    let threads = if striped { 256 } else { 32 };
     let name = match weight.dtype() {
+        DType::BF16 if striped => ROWS_BF16,
+        DType::F32 if striped => ROWS_F32,
         DType::BF16 if thin => THIN,
         DType::F32 => DEEPSEEK41_SERVED_DENSE_KERNELS[0],
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
@@ -216,7 +224,8 @@ fn dispatch(
         return Err(err("requires M5 tensor layout"));
     }
     let pipeline = registry.get_pipeline(name, metal)?;
-    if pipeline.thread_execution_width() != 32 || pipeline.max_total_threads_per_threadgroup() < 32
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < threads
     {
         return Err(err("unsupported SIMD width"));
     }
@@ -259,9 +268,8 @@ fn dispatch(
             };
             (span, true)
         }
-        Product::Slice(cols) => (k / partitions(m, cols, k), true),
-        Product::Dense if groups == 1 => (k / partitions(m, n, k), true),
-        Product::Dense => (k, true),
+        Product::Dense | Product::Slice(_) if striped || groups > 1 => (k, true),
+        Product::Dense | Product::Slice(_) => (k / partitions(m, logical_n, k), true),
     };
     let params = [
         m as u32,
@@ -284,7 +292,7 @@ fn dispatch(
             (3, KernelArg::Buffer(output)),
         ],
         MTLSize::new((n / 32) as u64, m.div_ceil(32) as u64, groups as u64),
-        MTLSize::new(32, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
     Ok(())

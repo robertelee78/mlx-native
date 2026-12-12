@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct DS41ServedQmvDims {
-    uint tile_rows, columns, packs; // Four K elements per packed load.
+    uint tile_rows, columns, packs, stride; // Four K elements per packed load.
 };
 
 // Each weight already includes its 32-element group's power-of-two
@@ -58,7 +58,8 @@ kernel void ds41_qmv_wide(
     if (column >= p.columns) return;
     const uint stripe = tid % 16;
     w += column * p.packs;
-    x += tile.y * p.tile_rows * p.packs;
+    x += tile.y * p.tile_rows * p.stride;
+    if (p.stride != p.packs) x += (column / 1024) * p.packs;
     out += tile.y * p.tile_rows * p.columns + column;
     float sums[5] = {};
     for (uint i = 8 * stripe; i < p.packs; i += 128) {
@@ -71,7 +72,7 @@ kernel void ds41_qmv_wide(
                 float group_sum = 0.0f;
                 #pragma unroll
                 for (uint j = 0; j < 8; ++j) {
-                    group_sum += dot(weights[j], float4(x[r * p.packs + i + j]));
+                    group_sum += dot(weights[j], float4(x[r * p.stride + i + j]));
                 }
                 sums[r] += group_sum;
             }

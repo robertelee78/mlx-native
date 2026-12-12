@@ -47,6 +47,7 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
     let mut registry = KernelRegistry::new();
     for (k, n, dtype) in [
         (15360, 5120, DType::BF16),
+        (6144, 25600, DType::F32),
         (5120, 512, DType::BF16),
         (5120, 1280, DType::BF16),
         (1280, 32768, DType::BF16),
@@ -162,4 +163,34 @@ fn rejects_overlaps_wrong_layout_and_six_row_matrix_route() {
         &w,
         &matrix(&device, DType::F32, 7, 512),
     );
+}
+
+#[test]
+fn draft_heads_use_their_own_input_slice_and_half_simd_fold() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut x = matrix(&device, DType::F32, 5, 32768);
+    for (i, head) in x
+        .as_mut_slice::<f32>()
+        .unwrap()
+        .chunks_exact_mut(4096)
+        .enumerate()
+    {
+        head.fill((i + 1) as f32);
+        head[0] = 67108864.;
+        head[8] = 67108864.;
+    }
+    let mut w = matrix(&device, DType::BF16, 8192, 4096);
+    for col in w.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(4096) {
+        col[0] = bf16::ONE;
+        col[8] = bf16::NEG_ONE;
+        col[12] = bf16::ONE;
+    }
+    let y = matrix(&device, DType::F32, 5, 8192);
+    let mut encoder = device.command_encoder().unwrap();
+    dispatch_deepseek41_served_qmv(&mut encoder, &mut registry, &device, &x, &w, &y).unwrap();
+    encoder.commit_and_wait().unwrap();
+    for (i, head) in y.as_slice::<f32>().unwrap().chunks_exact(1024).enumerate() {
+        assert!(head.iter().all(|&v| v == (i + 1) as f32));
+    }
 }
