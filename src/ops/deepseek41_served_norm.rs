@@ -47,6 +47,52 @@ pub fn dispatch_deepseek41_served_norm(
     epsilon: f32,
     mode: ServedNorm,
 ) -> Result<()> {
+    norm(
+        encoder, registry, device, input, weight, output, epsilon, mode, 1024,
+    )
+}
+
+/// Short target FFN consumes 1..=6 rows of width 5120, with eight SIMD
+/// groups each accumulating up to three batches of eight adjacent values.
+pub fn dispatch_deepseek41_served_ffn_norm(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    epsilon: f32,
+) -> Result<()> {
+    if !matches!(input.shape(), [1..=6, 5120]) {
+        return Err(MlxError::InvalidArgument(
+            "expected 1..=6 FFN rows of width 5120".into(),
+        ));
+    }
+    norm(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        epsilon,
+        ServedNorm::Decode,
+        256,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn norm(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    epsilon: f32,
+    mode: ServedNorm,
+    max_threads: usize,
+) -> Result<()> {
     let bad = |reason: &str| MlxError::InvalidArgument(format!("deepseek41_served_norm: {reason}"));
     let &[rows, width] = input.shape() else {
         return Err(bad("expected [rows,width]"));
@@ -72,7 +118,7 @@ pub fn dispatch_deepseek41_served_norm(
         ServedNorm::Strided => 1,
         ServedNorm::Decode => 8,
     };
-    let threads = (width / consecutive).next_multiple_of(32).min(1024) as u64;
+    let threads = (width / consecutive).next_multiple_of(32).min(max_threads) as u64;
     let kernel = registry.get_pipeline(DEEPSEEK41_SERVED_NORM_KERNELS[0], device.metal_device())?;
     if kernel.thread_execution_width() != 32 || kernel.max_total_threads_per_threadgroup() < threads
     {

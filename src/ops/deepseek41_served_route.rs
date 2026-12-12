@@ -14,6 +14,7 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const GATE_F32: &str = "deepseek41_served_route_gate_f32";
 const GATE_BF16: &str = "deepseek41_served_route_gate_bf16";
+const DECODE_GATE: &str = "deepseek41_served_route_decode_gate";
 const SELECT: &str = "deepseek41_served_route_select";
 const SWIGLU: &str = "deepseek41_served_route_swiglu";
 const SWIGLU_RAW: &str = "deepseek41_served_route_swiglu_raw";
@@ -27,6 +28,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_ROUTE_KERNELS
         .into_iter()
         .chain(DEEPSEEK41_SERVED_RAW_EXPERT_KERNELS)
+        .chain([DECODE_GATE])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_ROUTE_SHADER_SOURCE);
     }
@@ -89,8 +91,11 @@ pub fn dispatch_deepseek41_served_gate(
     if !(1..=16).contains(&rows) {
         return Err(error("short gate requires 1..=16 rows"));
     }
+    let decode =
+        matches!(shape, DeepSeek41Shape::Main) && rows <= 6 && gate_weight.dtype() == DType::BF16;
     let name = match gate_weight.dtype() {
         DType::F32 => GATE_F32,
+        DType::BF16 if decode => DECODE_GATE,
         DType::BF16 => GATE_BF16,
         _ => return Err(error("gate matrix must be BF16 or F32")),
     };
@@ -113,7 +118,7 @@ pub fn dispatch_deepseek41_served_gate(
             (2, KernelArg::Buffer(gate_weight)),
             (3, KernelArg::Buffer(logits)),
         ],
-        MTLSize::new((e / 8) as u64, rows as u64, 1),
+        MTLSize::new((e / if decode { 4 } else { 8 }) as u64, rows as u64, 1),
         MTLSize::new(32, 8, 1),
     );
     Ok(())
@@ -190,7 +195,16 @@ pub fn dispatch_deepseek41_served_swiglu(
     rows: usize,
 ) -> Result<()> {
     swiglu(
-        encoder, registry, device, gate, up, selected_weights, output, invalid_status, shape, rows,
+        encoder,
+        registry,
+        device,
+        gate,
+        up,
+        selected_weights,
+        output,
+        invalid_status,
+        shape,
+        rows,
         SWIGLU,
     )
 }
@@ -212,7 +226,16 @@ pub fn dispatch_deepseek41_served_swiglu_raw(
     rows: usize,
 ) -> Result<()> {
     swiglu(
-        encoder, registry, device, gate, up, selected_weights, output, invalid_status, shape, rows,
+        encoder,
+        registry,
+        device,
+        gate,
+        up,
+        selected_weights,
+        output,
+        invalid_status,
+        shape,
+        rows,
         SWIGLU_RAW,
     )
 }

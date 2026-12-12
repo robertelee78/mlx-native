@@ -121,3 +121,47 @@ fn served_attention_reductions_and_bf16_boundaries() {
         assert!(registry.pipeline_identity(name).unwrap().precise_fp32_math);
     }
 }
+
+#[test]
+fn control_projections_preserve_raw_pool_scores_and_ordered_folds() {
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let k = 5120;
+    for (rows, n, narrow) in [(1, 512, false), (6, 512, true), (3, 32, true)] {
+        let mut x = matrix(&d, rows, k);
+        let mut w = d
+            .alloc_buffer((n * k + 1) * 2, DType::BF16, vec![n * k + 1])
+            .unwrap()
+            .slice_view(2, n * k)
+            .with_shape(vec![n, k])
+            .unwrap();
+        let y = matrix(&d, rows, n);
+        for (i, r) in x
+            .as_logical_mut_slice::<f32>()
+            .unwrap()
+            .chunks_exact_mut(k)
+            .enumerate()
+        {
+            r.fill(1.);
+            r[k - 1] = (i + 1) as f32;
+        }
+        for r in w
+            .as_logical_mut_slice::<bf16>()
+            .unwrap()
+            .chunks_exact_mut(k)
+        {
+            r.fill(bf16::ZERO);
+            r[0] = bf16::from_f32(67_108_864.);
+            r[256] = bf16::ONE;
+            r[4096] = -r[0];
+            r[k - 2] = bf16::from_f32(1. / 512.);
+            r[k - 1] = bf16::ONE;
+        }
+        let mut enc = d.command_encoder().unwrap();
+        dispatch_deepseek41_served_linear_bf16(&mut enc, &mut reg, &d, &x, &w, &y, narrow).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (i, &v) in y.as_logical_slice::<f32>().unwrap().iter().enumerate() {
+            assert_eq!(v, (i / n + 1) as f32 + if narrow { 0. } else { 1. / 512. });
+        }
+    }
+}
