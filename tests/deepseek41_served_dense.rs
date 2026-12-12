@@ -96,24 +96,38 @@ fn short_prefill_preserves_partition_rounding_before_narrowing() {
         return;
     }
     let mut registry = KernelRegistry::new();
-    let (m, k, n) = (93, 5120, 1280);
-    let mut x = buffer(&device, DType::F32, &[m, k]);
-    x.as_mut_slice::<f32>().unwrap().fill(1.0);
-    let mut w = buffer(&device, DType::F32, &[n, k]);
-    let weights = w.as_mut_slice::<f32>().unwrap();
-    weights.fill(0.0);
-    // Within the second partition the unit disappears into the large
-    // negative term. With a continuous FMA chain it would survive.
-    weights[0] = 67_108_864.0;
-    weights[k / 4] = -weights[0];
-    weights[k / 4 + 16] = 1.;
-    weights[k / 2] = 2.;
-    weights[k * 3 / 4] = 4.;
-    let y = buffer(&device, DType::F32, &[m, n]);
-    let mut enc = device.command_encoder().unwrap();
-    dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
-    enc.commit_and_wait().unwrap();
-    for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
-        assert_eq!(row[0], 6.);
+    for (m, k, n, dtype) in [(93, 5120, 1280, DType::F32), (128, 5120, 512, DType::BF16)] {
+        let mut x = buffer(&device, DType::F32, &[m, k]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.0);
+        let mut w = buffer(&device, dtype, &[n, k]);
+        // The second partition loses the unit after the large negative
+        // term. A continuous FMA chain would return seven instead of six.
+        let entries = [
+            (0, 67_108_864.),
+            (k / 4, -67_108_864.),
+            (k / 4 + 16, 1.),
+            (k / 2, 2.),
+            (3 * k / 4, 4.),
+        ];
+        if dtype == DType::BF16 {
+            let dst = w.as_mut_slice::<bf16>().unwrap();
+            dst.fill(bf16::ZERO);
+            for (i, v) in entries {
+                dst[i] = bf16::from_f32(v);
+            }
+        } else {
+            let dst = w.as_mut_slice::<f32>().unwrap();
+            dst.fill(0.);
+            for (i, v) in entries {
+                dst[i] = v;
+            }
+        }
+        let y = buffer(&device, DType::F32, &[m, n]);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
+            assert_eq!(row[0], 6.);
+        }
     }
 }

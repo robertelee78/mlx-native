@@ -39,7 +39,8 @@ fn partitions(m: usize, n: usize, k: usize) -> usize {
 }
 
 /// `input [M,G*K]` and `output [M,G*N]` are F32. Weight `[G*N,K]`
-/// or `[G,N,K]` is decoded FP8 in F32 storage or resident BF16. Each
+/// or `[G,N,K]` is decoded FP8 in F32 or BF16 storage for a single
+/// group. Grouped output heads are dense BF16 without split K. Each
 /// group is independent. Round both inputs and the final result to BF16;
 /// accumulate in F32. Do not use for full-precision controls.
 /// All views contiguous and disjoint. Order prior writes before dispatch.
@@ -90,11 +91,7 @@ pub fn dispatch_deepseek41_served_dense(
     {
         return Err(err("unsupported SIMD width"));
     }
-    let parts = if groups == 1 && weight.dtype() == DType::F32 {
-        partitions(m, n, k)
-    } else {
-        1
-    };
+    let parts = if groups == 1 { partitions(m, n, k) } else { 1 };
     let params = [m as u32, n as u32, k as u32, groups as u32, parts as u32];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {

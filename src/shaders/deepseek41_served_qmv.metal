@@ -1,0 +1,99 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct DS41ServedQmvDims {
+    uint tile_rows, columns, packs; // Four K elements per packed load.
+};
+
+// Each weight already includes its 32-element group's power-of-two
+// scale. Both reduction shapes keep their inner sums within one scale.
+// Single row: reuse eight activations for four columns. Start a new
+// eight-term dot on every 256-element step, then add it to the lane.
+template<typename W>
+kernel void ds41_qmv_single(
+        constant DS41ServedQmvDims &p [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const W *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint first = group * 8 + simd * 4;
+    if (first >= p.columns) return;
+    float sums[4] = {};
+    for (uint i = 2 * lane; i < p.packs; i += 64) {
+        const float4 lo = float4(x[i]);
+        const float4 hi = float4(x[i + 1]);
+        #pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+            const uint pos = (first + c) * p.packs + i;
+            const float4 a = float4(w[pos]);
+            const float4 b = float4(w[pos + 1]);
+            float partial = 0.0f;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) partial = fma(lo[j], a[j], partial);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) partial = fma(hi[j], b[j], partial);
+            sums[c] += partial;
+        }
+    }
+    #pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+        const float result = simd_sum(sums[c]);
+        if (lane == 0) out[first + c] = float(bfloat(result));
+    }
+}
+
+// Multi-row: one half SIMD per column, one complete scale group per
+// lane. Stream each weight group once across the tile's activation rows.
+template<typename W>
+kernel void ds41_qmv_wide(
+        constant DS41ServedQmvDims &p [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const W *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint column = tile.x * 4 + tid / 16;
+    if (column >= p.columns) return;
+    const uint stripe = tid % 16;
+    w += column * p.packs;
+    x += tile.y * p.tile_rows * p.packs;
+    out += tile.y * p.tile_rows * p.columns + column;
+    float sums[5] = {};
+    for (uint i = 8 * stripe; i < p.packs; i += 128) {
+        float4 weights[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) weights[j] = float4(w[i + j]);
+        #pragma unroll
+        for (uint r = 0; r < 5; ++r) {
+            if (r < p.tile_rows) {
+                float group_sum = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    group_sum += dot(weights[j], float4(x[r * p.packs + i + j]));
+                }
+                sums[r] += group_sum;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < 5; ++r) {
+        if (r < p.tile_rows) {
+            float result = sums[r];
+            #pragma unroll
+            for (ushort step = 8; step != 0; step >>= 1)
+                result += simd_shuffle_xor(result, step);
+            if (stripe == 0) out[r * p.columns] = float(bfloat(result));
+        }
+    }
+}
+
+template [[host_name("deepseek41_served_qmv_single_bf16")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4>) ds41_qmv_single<packed_bfloat4>;
+template [[host_name("deepseek41_served_qmv_single_f32")]]
+kernel decltype(ds41_qmv_single<packed_float4>) ds41_qmv_single<packed_float4>;
+template [[host_name("deepseek41_served_qmv_wide_bf16")]]
+kernel decltype(ds41_qmv_wide<packed_bfloat4>) ds41_qmv_wide<packed_bfloat4>;
+template [[host_name("deepseek41_served_qmv_wide_f32")]]
+kernel decltype(ds41_qmv_wide<packed_float4>) ds41_qmv_wide<packed_float4>;

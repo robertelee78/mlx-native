@@ -1,0 +1,99 @@
+//! Short-row projections over losslessly expanded MXFP8/32 weights.
+
+use metal::MTLSize;
+
+use super::deepseek41::validate;
+use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
+use crate::error::{MlxError, Result};
+use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+
+const SINGLE_BF16: &str = "deepseek41_served_qmv_single_bf16";
+const SINGLE_F32: &str = "deepseek41_served_qmv_single_f32";
+const WIDE_BF16: &str = "deepseek41_served_qmv_wide_bf16";
+const WIDE_F32: &str = "deepseek41_served_qmv_wide_f32";
+const THREADS: u64 = 64;
+
+pub const DEEPSEEK41_SERVED_QMV_KERNELS: [&str; 4] = [SINGLE_BF16, SINGLE_F32, WIDE_BF16, WIDE_F32];
+pub static DEEPSEEK41_SERVED_QMV_SHADER_SOURCE: &str =
+    include_str!("../shaders/deepseek41_served_qmv.metal");
+
+pub fn register(registry: &mut KernelRegistry) {
+    for name in DEEPSEEK41_SERVED_QMV_KERNELS {
+        registry.register_source(name, DEEPSEEK41_SERVED_QMV_SHADER_SOURCE);
+    }
+}
+
+/// Multiply prepared BF16-rounded F32 `input [M,K]` by decoded MXFP8/32
+/// `weight [N,K]` in BF16 or F32 storage. Round the F32 dot once to BF16
+/// and widen into F32 `output [M,N]`. No activation quantization or bias.
+///
+/// Accepts 1..=5 rows for the draft FC, KV, Q-A/B, O-B and separate shared
+/// projections. At six rows only KV retains this reduction on M5; the other
+/// products use matrix units. Not the fused target attention reduction.
+/// Supply contiguous disjoint views and order input writes before dispatch.
+/// Includes the output barrier.
+pub fn dispatch_deepseek41_served_qmv(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    let error =
+        |message: &str| MlxError::InvalidArgument(format!("deepseek41_served_qmv: {message}"));
+    let (&[m, k], &[n, _]) = (input.shape(), weight.shape()) else {
+        return Err(error("expected rank-two input and weight"));
+    };
+    if !matches!(
+        (k, n),
+        (15360 | 8192 | 2304, 5120) | (5120, 512 | 1280 | 2304) | (1280, 32768)
+    ) {
+        return Err(error("unsupported projection geometry"));
+    }
+    let max_rows = if n == 512 { 6 } else { 5 };
+    if !(1..=max_rows).contains(&m) {
+        return Err(error("expected one to five rows, or six for KV"));
+    }
+    let name = match (m, weight.dtype()) {
+        (1, DType::BF16) => SINGLE_BF16,
+        (1, DType::F32) => SINGLE_F32,
+        (_, DType::BF16) => WIDE_BF16,
+        (_, DType::F32) => WIDE_F32,
+        _ => return Err(error("expected decoded BF16 or F32 weight")),
+    };
+    let x = validate(input, DType::F32, &[m, k], false)?;
+    let w = validate(weight, weight.dtype(), &[n, k], false)?;
+    let dst = validate(output, DType::F32, &[m, n], true)?;
+    for ((a, b), (c, d)) in [(x, w), (x, dst), (w, dst)] {
+        if a < d && c < b {
+            return Err(error("matrix ranges overlap"));
+        }
+    }
+    let pipeline = registry.get_pipeline(name, device.metal_device())?;
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < THREADS
+    {
+        return Err(error("unsupported SIMD or threadgroup size"));
+    }
+    let columns = if m == 1 { 8 } else { 4 };
+    let tiles = if m == 6 { 2 } else { 1 };
+    let dims = [(m / tiles) as u32, n as u32, (k / 4) as u32];
+    encoder.set_op_kind(CapturedOpKind::Other);
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![x, w], vec![dst]);
+    }
+    encoder.encode_threadgroups_with_args(
+        pipeline,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&dims))),
+            (1, KernelArg::Buffer(input)),
+            (2, KernelArg::Buffer(weight)),
+            (3, KernelArg::Buffer(output)),
+        ],
+        MTLSize::new((n / columns) as u64, tiles as u64, 1),
+        MTLSize::new(THREADS, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
+}

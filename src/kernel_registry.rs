@@ -128,6 +128,9 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_served_linear_")
         || name.starts_with("deepseek41_served_norm_")
         || name.starts_with("deepseek41_served_projection_")
+        || name == "deepseek41_served_markov"
+        || name.starts_with("deepseek41_served_phases_")
+        || name.starts_with("deepseek41_served_qmv_")
         || name.starts_with("deepseek41_served_route_")
         || name.starts_with("deepseek41_engram_")
         || name.starts_with("deepseek41_hc_")
@@ -148,7 +151,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 57] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 59] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -166,6 +169,8 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 57] = [
     crate::ops::deepseek41_served_norm::register,
     crate::ops::deepseek41_served_phases::register,
     crate::ops::deepseek41_served_projection::register,
+    crate::ops::deepseek41_served_markov::register,
+    crate::ops::deepseek41_served_qmv::register,
     crate::ops::deepseek41_served_route::register,
     crate::ops::deepseek41_candidates::register,
     crate::ops::deepseek41_engram::register,
@@ -2840,7 +2845,10 @@ mod tests {
             crate::ops::deepseek41_served_linear::DEEPSEEK41_SERVED_LINEAR_KERNELS[0],
             crate::ops::deepseek41_indexer::DEEPSEEK41_SERVED_INDEX_PREFILL,
             crate::ops::deepseek41_served_norm::DEEPSEEK41_SERVED_NORM_KERNELS[0],
+            "deepseek41_served_phases_forward",
             crate::ops::deepseek41_served_projection::DEEPSEEK41_SERVED_PROJECTION_KERNELS[0],
+            crate::ops::deepseek41_served_markov::DEEPSEEK41_SERVED_MARKOV_KERNELS[0],
+            crate::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_QMV_KERNELS[0],
             crate::ops::deepseek41_served_route::DEEPSEEK41_SERVED_ROUTE_KERNELS[0],
             crate::ops::deepseek41_hc::DEEPSEEK41_HC_KERNELS[0],
             "deepseek41_moe_swiglu_synthetic_main_f32",
