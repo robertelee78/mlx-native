@@ -1,0 +1,119 @@
+//! Served dense and grouped products on partial SIMD tiles.
+#![cfg(target_vendor = "apple")]
+use half::bf16;
+use mlx_native::ops::deepseek41_served_dense::*;
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+
+fn buffer(device: &MlxDevice, dtype: DType, shape: &[usize]) -> MlxBuffer {
+    let n = shape.iter().product::<usize>();
+    let base = device
+        .alloc_buffer(n * dtype.size_of() + 32, dtype, vec![n])
+        .unwrap();
+    base.slice_view(16, n).with_shape(shape.to_vec()).unwrap()
+}
+
+#[test]
+fn groups_offsets_and_partial_tiles_match_scalar_dots() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    for (rows, groups, n, k, ty) in [
+        (93, 1, 96, 128, DType::F32),
+        (8, 8, 32, 4096, DType::BF16),
+        (33, 2, 64, 80, DType::BF16),
+    ] {
+        let width = groups * k;
+        let mut x = buffer(&device, DType::F32, &[rows, width]);
+        let mut w = buffer(&device, ty, &[groups * n, k]);
+        let mut y = buffer(&device, DType::F32, &[rows, groups * n]);
+        y.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let xs = x.as_mut_slice::<f32>().unwrap();
+        for (i, v) in xs.iter_mut().enumerate() {
+            *v = ((i * 13 + i / width * 7) % 41) as f32 - 20.;
+            *v += 1. / 4096.;
+        }
+        let mut expected = vec![0.; rows * groups * n];
+        for col in 0..groups * n {
+            for j in 0..k {
+                let scalar = (((col * 53 + j * 19 + col * j) % 37) as f32 - 18.) / 8.;
+                if ty == DType::BF16 {
+                    w.as_mut_slice::<bf16>().unwrap()[col * k + j] = bf16::from_f32(scalar);
+                } else {
+                    w.as_mut_slice::<f32>().unwrap()[col * k + j] = scalar;
+                }
+                for row in 0..rows {
+                    let v = xs[row * width + col / n * k + j];
+                    expected[row * groups * n + col] += bf16::from_f32(v).to_f32() * scalar;
+                }
+            }
+        }
+        let w = if groups == 1 {
+            w
+        } else {
+            w.with_shape(vec![groups, n, k]).unwrap()
+        };
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (i, (got, want)) in y
+            .as_logical_slice::<f32>()
+            .unwrap()
+            .iter()
+            .zip(expected)
+            .enumerate()
+        {
+            assert_eq!(
+                *got,
+                bf16::from_f32(want).to_f32(),
+                "rows={rows} offset={i}"
+            );
+        }
+    }
+}
+#[test]
+fn rejects_alias_and_incomplete_group() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut enc = device.command_encoder().unwrap();
+    let x = buffer(&device, DType::F32, &[8, 64]);
+    let w = buffer(&device, DType::F32, &[64, 32]);
+    let wrong = buffer(&device, DType::F32, &[64, 48]);
+    let y = buffer(&device, DType::F32, &[8, 64]);
+    assert!(
+        dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &x).is_err()
+    );
+    assert!(
+        dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &wrong, &y).is_err()
+    );
+}
+
+#[test]
+fn short_prefill_preserves_partition_rounding_before_narrowing() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let (m, k, n) = (93, 5120, 1280);
+    let mut x = buffer(&device, DType::F32, &[m, k]);
+    x.as_mut_slice::<f32>().unwrap().fill(1.0);
+    let mut w = buffer(&device, DType::F32, &[n, k]);
+    let weights = w.as_mut_slice::<f32>().unwrap();
+    weights.fill(0.0);
+    // Within the second partition the unit disappears into the large
+    // negative term. With a continuous FMA chain it would survive.
+    weights[0] = 67_108_864.0;
+    weights[k / 4] = -weights[0];
+    weights[k / 4 + 16] = 1.;
+    weights[k / 2] = 2.;
+    weights[k * 3 / 4] = 4.;
+    let y = buffer(&device, DType::F32, &[m, n]);
+    let mut enc = device.command_encoder().unwrap();
+    dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+    enc.commit_and_wait().unwrap();
+    for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
+        assert_eq!(row[0], 6.);
+    }
+}

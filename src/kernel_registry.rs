@@ -123,6 +123,9 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_head_")
         || name.starts_with("deepseek41_prefill_")
         || name.starts_with("deepseek41_served_hc_")
+        || name.starts_with("deepseek41_served_dense_")
+        || name.starts_with("deepseek41_served_index_")
+        || name.starts_with("deepseek41_served_linear_")
         || name.starts_with("deepseek41_served_norm_")
         || name.starts_with("deepseek41_served_projection_")
         || name.starts_with("deepseek41_served_route_")
@@ -145,7 +148,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 55] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 57] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -158,6 +161,8 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 55] = [
     crate::ops::deepseek41_head::register,
     crate::ops::deepseek41_prefill::register,
     crate::ops::deepseek41_served_hc::register,
+    crate::ops::deepseek41_served_dense::register,
+    crate::ops::deepseek41_served_linear::register,
     crate::ops::deepseek41_served_norm::register,
     crate::ops::deepseek41_served_phases::register,
     crate::ops::deepseek41_served_projection::register,
@@ -2831,6 +2836,9 @@ mod tests {
             crate::ops::deepseek41_head::DEEPSEEK41_HEAD_KERNELS[0],
             crate::ops::deepseek41_prefill::DEEPSEEK41_PREFILL_KERNELS[0],
             crate::ops::deepseek41_served_hc::DEEPSEEK41_SERVED_HC_KERNELS[0],
+            crate::ops::deepseek41_served_dense::DEEPSEEK41_SERVED_DENSE_KERNELS[0],
+            crate::ops::deepseek41_served_linear::DEEPSEEK41_SERVED_LINEAR_KERNELS[0],
+            crate::ops::deepseek41_indexer::DEEPSEEK41_SERVED_INDEX_PREFILL,
             crate::ops::deepseek41_served_norm::DEEPSEEK41_SERVED_NORM_KERNELS[0],
             crate::ops::deepseek41_served_projection::DEEPSEEK41_SERVED_PROJECTION_KERNELS[0],
             crate::ops::deepseek41_served_route::DEEPSEEK41_SERVED_ROUTE_KERNELS[0],
