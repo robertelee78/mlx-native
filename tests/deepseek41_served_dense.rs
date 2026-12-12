@@ -186,7 +186,7 @@ fn router_and_compressor_preserve_partition_and_store_boundaries() {
         return;
     }
     let mut registry = KernelRegistry::new();
-    for (n, rounded) in [(384, false), (512, false), (32, true), (512, true)] {
+    for (n, rounded) in [(384, false), (512, false), (512, true)] {
         let project = if rounded {
             dispatch_deepseek41_served_span_mm
         } else if n == 384 {
@@ -223,6 +223,49 @@ fn router_and_compressor_preserve_partition_and_store_boundaries() {
             for row in y.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
                 assert_eq!(row[0], want);
             }
+        }
+    }
+}
+
+#[test]
+fn sparse_index_projections_use_the_span_reduction_before_rounding() {
+    let d = MlxDevice::new().unwrap();
+    if !d.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut reg = KernelRegistry::new();
+    for (m, n, k, want) in [
+        (256, 32, 5120, [0., 1.]),
+        (64, 512, 5120, [0., 1.]),
+        (64, 128, 512, [0., 1.]),
+        (65, 128, 512, [3., 0.]),
+        (128, 128, 512, [3., 0.]),
+        (256, 128, 512, [3., 1.]),
+    ] {
+        let mut x = buffer(&d, DType::F32, &[m, k]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.);
+        let mut w = buffer(&d, DType::BF16, &[n, k]);
+        let dst = w.as_mut_slice::<bf16>().unwrap();
+        dst.fill(bf16::ZERO);
+        // Column zero loses both small terms only in separate stripes. Column
+        // one loses its unit only when the second partition starts at 256.
+        for (i, v) in [
+            (0, 67108864.),
+            (64, -67108864.),
+            (80, 1.),
+            (256, 2.),
+            (k, 67108864.),
+            (k + 256, -67108864.),
+            (k + 272, 1.),
+        ] {
+            dst[i] = bf16::from_f32(v);
+        }
+        let out = buffer(&d, DType::F32, &[m, n]);
+        let mut enc = d.command_encoder().unwrap();
+        dispatch_deepseek41_served_span_mm(&mut enc, &mut reg, &d, &x, &w, &out).unwrap();
+        enc.commit_and_wait().unwrap();
+        for row in out.as_logical_slice::<f32>().unwrap().chunks_exact(n) {
+            assert_eq!(row[..2], want, "m={m} n={n}");
         }
     }
 }

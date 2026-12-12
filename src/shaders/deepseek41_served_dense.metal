@@ -8,7 +8,7 @@ struct ServedDense { uint m, n, k, groups, span, narrow; };
 
 // One SIMD group owns a complete tile. Read four adjacent channels per
 // lane directly into the matrix fragments. No transposed head workspace.
-template<typename W>
+template<typename W, bool Interleaved = false>
 kernel void served_dense(constant ServedDense &p [[buffer(0)]],
                          device const packed_float4 *input [[buffer(1)]],
                          device const W *weight [[buffer(2)]],
@@ -29,11 +29,16 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
     ulong stride = p.k / 4;
     // Accumulate each K partition independently and fold in increasing
     // order before the BF16 store. No extra device workspace or pass.
-    for (uint start = 0; start < stride; start += p.span) {
+    // Thin controls fold four independent sums of interleaved 64-element
+    // stripes. The regular path folds contiguous partitions instead.
+    const uint stop = Interleaved ? 4 : uint(stride);
+    for (uint start = 0; start < stop; start += Interleaved ? 1 : p.span) {
         auto partial = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                             remove_addrspace_t<decltype(b)>, float>();
         for (uint i = 0; i < partial.get_capacity(); ++i) partial[i] = 0.0f;
-        for (uint k = start + pack; k < min(start + p.span, uint(stride)); k += 4) {
+        const uint first_k = Interleaved ? start * 16 : start;
+        const uint end_k = Interleaved ? uint(stride) : min(start + p.span, uint(stride));
+        for (uint k = first_k + pack; k < end_k; k += 4) {
             #pragma unroll
             for (uint j = 0; j < 4; ++j) {
                 // Tail lanes may read the final valid row; stores stay masked.
@@ -46,6 +51,9 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
                 }
             }
             op.run(a, b, partial);
+            // Each step reads 16 values (four packs). After four steps,
+            // skip the other three 64-value stripes in this partition.
+            if (Interleaved && (k & 15) >= 12) k += 3 * 16;
         }
         for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] += partial[i];
     }
@@ -59,3 +67,4 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
 
 template [[host_name("deepseek41_served_dense_float")]] kernel decltype(served_dense<packed_float4>) served_dense<packed_float4>;
 template [[host_name("deepseek41_served_dense_bfloat")]] kernel decltype(served_dense<packed_bfloat4>) served_dense<packed_bfloat4>;
+template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_dense<packed_bfloat4, true>) served_dense<packed_bfloat4, true>;
