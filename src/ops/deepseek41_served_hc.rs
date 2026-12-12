@@ -1,0 +1,157 @@
+//! Flash-1017 served HC. Split decisions remain F32, while each
+//! collapse or expansion publishes a BF16 value in F32 storage.
+use super::deepseek41_hc::prepare;
+use crate::encoder::{as_bytes, KernelArg};
+use crate::{CommandEncoder, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
+use metal::MTLSize;
+
+pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
+    "deepseek41_served_hc_dot",
+    "deepseek41_served_hc_split",
+    "deepseek41_served_hc_collapse",
+    "deepseek41_served_hc_expand",
+];
+pub fn register(registry: &mut KernelRegistry) {
+    for kernel in DEEPSEEK41_SERVED_HC_KERNELS {
+        registry.register_source(
+            kernel,
+            include_str!("../shaders/deepseek41_served_hc.metal"),
+        );
+    }
+}
+
+/// Produce normalized `[rows,24]` control projections of `[rows,4,width]`.
+/// One group of 1024 threads computes six coefficients of up to four rows.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_dot(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weight: &MlxBuffer,
+    mixes: &MlxBuffer,
+    epsilon: f32,
+) -> Result<()> {
+    let invalid = || MlxError::InvalidArgument("invalid served HC dot geometry or epsilon".into());
+    let &[rows, 4, width] = x.shape() else {
+        return Err(invalid());
+    };
+    if width == 0
+        || width > 5120
+        || rows > u32::MAX as usize / (4 * width)
+        || !epsilon.is_finite()
+        || epsilon <= 0.
+    {
+        return Err(invalid());
+    }
+    let kernel = prepare(
+        encoder,
+        registry,
+        device,
+        DEEPSEEK41_SERVED_HC_KERNELS[0],
+        1024,
+        2,
+        [
+            (x, &[rows, 4, width]),
+            (weight, &[24, 4 * width]),
+            (mixes, &[rows, 24]),
+        ],
+    )?;
+    let params = [rows as u32, 4 * width as u32, epsilon.to_bits()];
+    encoder.encode_threadgroups_with_args(
+        kernel,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&params))),
+            (1, KernelArg::Buffer(x)),
+            (2, KernelArg::Buffer(weight)),
+            (3, KernelArg::Buffer(mixes)),
+        ],
+        MTLSize::new(4, rows.div_ceil(4) as u64, 1),
+        MTLSize::new(1024, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
+}
+
+/// Publish lagged pre, post and 20-iteration Sinkhorn weights from normalized mixes.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_split_sinkhorn(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    mixes: &MlxBuffer,
+    scale: &MlxBuffer,
+    base: &MlxBuffer,
+    pre: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    n_tokens: u32,
+) -> Result<()> {
+    super::deepseek41_hc::encode_split_sinkhorn(
+        DEEPSEEK41_SERVED_HC_KERNELS[1],
+        encoder,
+        registry,
+        device,
+        mixes,
+        scale,
+        base,
+        pre,
+        post,
+        comb,
+        n_tokens,
+    )
+}
+
+/// FMA collapse with the previous sublayer’s pre coefficients.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_pre(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weights: &MlxBuffer,
+    output: &MlxBuffer,
+    n_tokens: u32,
+    n_embd: u32,
+) -> Result<()> {
+    super::deepseek41_hc::encode_pre(
+        DEEPSEEK41_SERVED_HC_KERNELS[2],
+        encoder,
+        registry,
+        device,
+        x,
+        weights,
+        output,
+        n_tokens,
+        n_embd,
+    )
+}
+
+/// FMA residual expansion including the final weighted update.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_post(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    residual: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    output: &MlxBuffer,
+    n_tokens: u32,
+    n_embd: u32,
+) -> Result<()> {
+    super::deepseek41_hc::encode_post(
+        DEEPSEEK41_SERVED_HC_KERNELS[3],
+        encoder,
+        registry,
+        device,
+        x,
+        residual,
+        post,
+        comb,
+        output,
+        n_tokens,
+        n_embd,
+    )
+}

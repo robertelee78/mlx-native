@@ -1,0 +1,108 @@
+//! Served V4.1 grouped output A, downstream of fused target decode.
+
+use metal::MTLSize;
+
+use super::deepseek41::validate;
+use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
+use crate::error::{MlxError, Result};
+use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+
+const VECTOR: &str = "deepseek41_served_projection_vector";
+const MATRIX: &str = "deepseek41_served_projection_matrix";
+pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 2] = [VECTOR, MATRIX];
+pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
+    include_str!("../shaders/deepseek41_served_projection.metal");
+
+pub fn register(registry: &mut KernelRegistry) {
+    for name in DEEPSEEK41_SERVED_PROJECTION_KERNELS {
+        registry.register_source(name, DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE);
+    }
+}
+
+fn error(message: &str) -> MlxError {
+    MlxError::InvalidArgument(format!("deepseek41_served_projection: {message}"))
+}
+
+/// Project already inverse-rotated F32 `[R,64*512]` heads from fused decode.
+/// For 1..=3 rows keep F32 operands; for 4..=6 use the M5 BF16 tensor path.
+/// `weight` is the resident decoded BF16 `[G*rank,K]` or `[G,rank,K]`, where
+/// `K = (64/G)*512`. Each head gets its own F32 dot; sum in head order and
+/// round once to BF16, widened into F32 `output` `[R,G*rank]`.
+///
+/// Supply disjoint contiguous views, including across separate mappings.
+/// Order prior writes before calling. Includes the output barrier.
+pub fn dispatch_deepseek41_served_projection(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    const HEADS: usize = 64;
+    const DIM: usize = 512;
+    let rows = input.shape().first().copied().unwrap_or(0);
+    if !(1..=6).contains(&rows) {
+        return Err(error("expected 1..=6 rows"));
+    }
+    let k = weight.shape().last().copied().unwrap_or(0);
+    if k == 0 || k % DIM != 0 || (HEADS * DIM) % k != 0 {
+        return Err(error("weight width must partition 64 whole heads"));
+    }
+    let groups = HEADS * DIM / k;
+    let rank = match *weight.shape() {
+        [n, _] if n % groups == 0 => n / groups,
+        [g, rank, _] if g == groups => rank,
+        _ => return Err(error("expected [G*rank,K] or [G,rank,K] weight")),
+    };
+    // Keep the served wo_a plan's tile and extent limits, even though the
+    // local ordered reduction needs neither device counters nor scratch.
+    let (name, tile, columns) = if rows <= 3 {
+        (VECTOR, 64, 8)
+    } else {
+        (MATRIX, 128, 32)
+    };
+    if rank == 0 || rank % tile != 0 || rank / tile > 1024 / groups {
+        return Err(error("rank does not fit served projection tiles"));
+    }
+    let width = groups * rank;
+    let x = validate(input, DType::F32, &[rows, HEADS * DIM], false)?;
+    let w = validate(weight, DType::BF16, weight.shape(), false)?;
+    let out = validate(output, DType::F32, &[rows, width], true)?;
+    for ((a, b), (c, d)) in [(x, w), (x, out), (w, out)] {
+        if a < d && c < b {
+            return Err(error("matrix ranges overlap"));
+        }
+    }
+
+    let metal = device.metal_device();
+    if name == MATRIX && !metal.name().starts_with("Apple M5") {
+        return Err(error("requires M5 tensor register layout"));
+    }
+    let pipeline = registry.get_pipeline(name, metal)?;
+    let threads = (k / DIM).min(8) as u64 * 32;
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < threads
+        || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
+    {
+        return Err(error("unsupported threadgroup geometry"));
+    }
+    let params = [rows as u32, rank as u32, width as u32, (k / DIM) as u32];
+    encoder.set_op_kind(CapturedOpKind::Other);
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![x, w], vec![out]);
+    }
+    encoder.encode_threadgroups_with_args(
+        pipeline,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&params))),
+            (1, KernelArg::Buffer(input)),
+            (2, KernelArg::Buffer(weight)),
+            (3, KernelArg::Buffer(output)),
+        ],
+        MTLSize::new((rank / columns) as u64, groups as u64, 1),
+        MTLSize::new(threads, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
+}

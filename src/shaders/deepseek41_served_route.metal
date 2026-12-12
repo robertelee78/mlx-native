@@ -1,0 +1,172 @@
+#include <metal_stdlib>
+using namespace metal;
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+// A SIMD group owns one (token, expert). In particular, the eight neighbors
+// belong to a single sum, not eight independent accumulators or a vector dot.
+template<typename W>
+kernel void deepseek41_served_route_gate(
+        constant uint2 &dims [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const W *weight [[buffer(2)]],
+        device float *logits [[buffer(3)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint hidden = dims.x, experts = dims.y;
+    const uint expert = 8 * tile.x + group;
+    const uint input_base = tile.y * hidden, weight_base = expert * hidden;
+    float partial = 0.0f;
+    for (uint block = 0; block < hidden; block += 256) {
+        const uint start = block + 8 * lane;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) {
+            partial += x[input_base + start + i] * float(weight[weight_base + start + i]);
+        }
+    }
+    const float dot_product = simd_sum(partial);
+    if (lane == 0) logits[tile.y * experts + expert] = dot_product;
+}
+
+template [[host_name("deepseek41_served_route_gate_f32")]]
+kernel void deepseek41_served_route_gate<float>(
+    constant uint2 &, device const float *, device const float *, device float *,
+    uint2, uint, uint);
+template [[host_name("deepseek41_served_route_gate_bf16")]]
+kernel void deepseek41_served_route_gate<bfloat>(
+    constant uint2 &, device const float *, device const bfloat *, device float *,
+    uint2, uint, uint);
+
+namespace ds41_served_route {
+// For ordinary logits the rounding of 1 + tail BEFORE log is observable
+// in top-k ties. Only the small-tail branch avoids this addition.
+inline float score(float z) {
+    const float tail = precise::exp(-abs(z));
+    float correction;
+    if (tail < 1.0e-4f) {
+        const float coefficient = 0.5f - precise::divide(tail, 3.0f);
+        correction = tail * (1.0f - tail * coefficient);
+    } else {
+        correction = precise::log(1.0f + tail);
+    }
+    return precise::sqrt(max(0.0f, z) + correction);
+}
+
+struct Winner {
+    float value;
+    uint id;
+};
+
+inline Winner best_of_simd(float value, uint id) {
+    float highest = simd_max(value);
+    return {highest, simd_min(value == highest ? id : UINT_MAX)};
+}
+} // namespace ds41_served_route
+
+kernel void deepseek41_served_route_select(
+        constant uint2 &dims [[buffer(0)]],
+        device const float *logits [[buffer(1)]],
+        device const float *bias [[buffer(2)]],
+        device int *indices [[buffer(3)]],
+        device float *weights [[buffer(4)]],
+        device atomic_uint *invalid [[buffer(5)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint expert [[thread_index_in_threadgroup]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint groups [[simdgroups_per_threadgroup]]) {
+    using namespace ds41_served_route;
+    const uint experts = dims.x, k = dims.y;
+    const ulong base = ulong(token) * k;
+    threadgroup float raw[384];
+    threadgroup Winner leaders[12];
+    threadgroup uint picks[6];
+    float rank = -INFINITY;
+    if (expert < experts) {
+        const float z = logits[ulong(token) * experts + expert];
+        const float s = score(z);
+        raw[expert] = s;
+        const float biased = s + bias[expert];
+        // Force a bad producer to win the first round so even an unselected
+        // nonfinite lane rejects this token. Padded lanes always lose.
+        rank = isfinite(z) && isfinite(biased) ? biased : INFINITY;
+    }
+    for (uint slot = 0; slot < k; ++slot) {
+        const Winner local = best_of_simd(rank, expert);
+        if (lane == 0) leaders[group] = local;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            Winner candidate = {-INFINITY, UINT_MAX};
+            if (lane < groups) candidate = leaders[lane];
+            const Winner next = best_of_simd(candidate.value, candidate.id);
+            if (lane == 0) picks[slot] = isfinite(next.value) ? next.id : UINT_MAX;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint pick = picks[slot];
+        if (pick == UINT_MAX) {
+            if (expert < k) {
+                indices[base + expert] = -1;
+                weights[base + expert] = 0.0f;
+            }
+            if (expert == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+            return;
+        }
+        if (expert == pick) rank = -INFINITY;
+    }
+    if (expert == 0) {
+        // The bias never enters the sum; accumulate in selection order,
+        // not in expert order. Divide each score before applying the scale.
+        float sum = 0.0f;
+        for (uint slot = 0; slot < k; ++slot) sum += raw[picks[slot]];
+        const float denominator = sum + 1.0e-20f;
+        for (uint slot = 0; slot < k; ++slot) {
+            const uint id = picks[slot];
+            indices[base + slot] = int(id);
+            weights[base + slot] = precise::divide(raw[id], denominator) * 1.5f;
+        }
+    }
+}
+
+kernel void deepseek41_served_route_swiglu(
+        constant uint2 &dims [[buffer(0)]],
+        device const float *gate [[buffer(1)]],
+        device const float *up [[buffer(2)]],
+        device const float *weights [[buffer(3)]],
+        device float *output [[buffer(4)]],
+        device atomic_uint *invalid [[buffer(5)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint width = dims.x;
+    const ulong base = ulong(row) * width + tid;
+    const float weight = dims.y != 0 ? weights[row] : 1.0f;
+    // Hold one row in registers until the whole row is known to be valid.
+    float values[9];
+    bool bad = !isfinite(weight);
+    #pragma clang loop unroll(full)
+    for (uint part = 0; part < 9; ++part) {
+        if (part * 256 < width) {
+            const ulong index = base + part * 256;
+            const float a = gate[index], b = up[index];
+            const float g = min(a, 10.0f);
+            const float u = clamp(b, -10.0f, 10.0f);
+            const float tail = precise::divide(1.0f, 1.0f + precise::exp(abs(g)));
+            const float sigmoid = g < 0.0f ? tail : 1.0f - tail;
+            values[part] = float(bfloat(((g * sigmoid) * u) * weight));
+            bad |= !isfinite(a) || !isfinite(b) || !isfinite(values[part]);
+        }
+    }
+    threadgroup uint faults[8];
+    const bool group_bad = simd_any(bad);
+    if (lane == 0) faults[group] = uint(group_bad);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool reject = simd_any(lane < 8 && faults[lane] != 0);
+    if (reject && tid == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    #pragma clang loop unroll(full)
+    for (uint part = 0; part < 9; ++part) {
+        if (part * 256 < width) output[base + part * 256] = reject ? 0.0f : values[part];
+    }
+}

@@ -1,0 +1,112 @@
+//! FMA residual order and control mixing across a partial four-row tile.
+#![cfg(target_vendor = "apple")]
+use half::bf16;
+use mlx_native::ops::deepseek41_served_hc::*;
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+fn bf(x: f32) -> f32 {
+    bf16::from_f32(x).to_f32()
+}
+#[test]
+fn served_coefficients_and_lagged_expansion() {
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let alloc = |shape: &[usize]| {
+        d.alloc_buffer(
+            4 * shape.iter().product::<usize>(),
+            DType::F32,
+            shape.to_vec(),
+        )
+        .unwrap()
+    };
+    let fill = |shape: &[usize], f: fn(usize) -> f32| {
+        let mut a = alloc(shape);
+        for (i, x) in a.as_mut_slice::<f32>().unwrap().iter_mut().enumerate() {
+            *x = f(i);
+        }
+        a
+    };
+    const D: usize = 5120;
+    const R: usize = 5;
+    let x = fill(&[R, 4, D], |i| {
+        ((i / D % 4 + 1) as f32)
+            * if (i / (4 * D) + i) % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+    });
+    let w = fill(&[24, 4 * D], |i| {
+        if i % (4 * D) == (i / (4 * D)) * 3 {
+            0.5
+        } else {
+            0.
+        }
+    });
+    let scale = fill(&[3], |i| [1., -0.5, 0.25][i]);
+    let bias = fill(&[24], |i| (i as f32 - 12.) / 16.);
+    let mixes = alloc(&[R, 24]);
+    let pre = alloc(&[R, 4]);
+    let post = alloc(&[R, 4]);
+    let comb = alloc(&[R, 4, 4]);
+    let update = alloc(&[R, D]);
+    let out = alloc(&[R, 4, D]);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_served_hc_dot(&mut e, &mut reg, &d, &x, &w, &mixes, 1e-6).unwrap();
+    dispatch_served_hc_split_sinkhorn(
+        &mut e, &mut reg, &d, &mixes, &scale, &bias, &pre, &post, &comb, R as u32,
+    )
+    .unwrap();
+    dispatch_served_hc_pre(&mut e, &mut reg, &d, &x, &pre, &update, R as u32, D as u32).unwrap();
+    dispatch_served_hc_post(
+        &mut e, &mut reg, &d, &update, &x, &post, &comb, &out, R as u32, D as u32,
+    )
+    .unwrap();
+    e.commit_and_wait().unwrap();
+    fn f(x: &MlxBuffer) -> &[f32] {
+        x.as_slice().unwrap()
+    }
+    for r in 0..R {
+        let mut z = [0.; 24];
+        for i in 0..24 {
+            let m = f(&x)[r * 4 * D + i * 3] * 0.5 / (7.5f32 + 1e-6).sqrt();
+            assert!((m - f(&mixes)[r * 24 + i]).abs() < 1e-6);
+            z[i] = m.mul_add(f(&scale)[(i / 4).min(2)], f(&bias)[i]);
+        }
+        let mut a = [0f32; 16];
+        for i in 0..4 {
+            let p = 1. / (1. + (-z[i]).exp()) + 1e-6;
+            let q = 2. / (1. + (-z[4 + i]).exp());
+            assert!((f(&pre)[4 * r + i] - p).abs() < 1e-6);
+            assert!((f(&post)[4 * r + i] - q).abs() < 1e-6);
+            let row = &z[8 + 4 * i..12 + 4 * i];
+            let sum: f32 = row.iter().map(|v| v.exp()).sum();
+            for j in 0..4 {
+                a[4 * i + j] = row[j].exp() / sum + 1e-6;
+            }
+        }
+        for step in 0..39 {
+            for k in 0..4 {
+                let at = |j: usize| if step % 2 == 0 { 4 * j + k } else { 4 * k + j };
+                let sum = (0..4).map(|j| a[at(j)]).sum::<f32>() + 1e-6;
+                for j in 0..4 {
+                    a[at(j)] /= sum;
+                }
+            }
+        }
+        for (v, b) in a.iter().zip(&f(&comb)[16 * r..]) {
+            assert!((v - b).abs() < 1e-6);
+        }
+        for col in 0..D {
+            let row = |i: usize| f(&x)[(r * 4 + i) * D + col];
+            let u = bf((0..4).fold(0., |s, i| row(i).mul_add(f(&pre)[4 * r + i], s)));
+            assert_eq!(f(&update)[r * D + col], u);
+            for j in 0..4 {
+                let v = (0..4).fold(0., |s, i| row(i).mul_add(f(&comb)[16 * r + i * 4 + j], s));
+                assert_eq!(
+                    f(&out)[(4 * r + j) * D + col],
+                    bf(u.mul_add(f(&post)[4 * r + j], v))
+                );
+            }
+        }
+    }
+}

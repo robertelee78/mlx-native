@@ -35,11 +35,12 @@ fn invalid(message: &str) -> MlxError {
     MlxError::InvalidArgument(format!("deepseek41_hc: {message}"))
 }
 
-fn prepare<'a, const N: usize>(
+pub(super) fn prepare<'a, const N: usize>(
     encoder: &mut CommandEncoder,
     registry: &'a mut KernelRegistry,
     device: &MlxDevice,
     kernel: &str,
+    threads: u64,
     inputs: usize,
     buffers: [(&MlxBuffer, &[usize]); N],
 ) -> Result<&'a ComputePipelineState> {
@@ -55,7 +56,6 @@ fn prepare<'a, const N: usize>(
         ranges[i] = (start, end);
     }
     let pipeline = registry.get_pipeline(kernel, device.metal_device())?;
-    let threads = if kernel == SPLIT { 32 } else { VECTOR_THREADS };
     if pipeline.thread_execution_width() != 32
         || pipeline.max_total_threads_per_threadgroup() < threads
     {
@@ -84,12 +84,32 @@ pub fn dispatch_hc_split_sinkhorn(
     comb: &MlxBuffer,
     n_tokens: u32,
 ) -> Result<()> {
+    encode_split_sinkhorn(
+        SPLIT, encoder, registry, device, mixes, scale, base, pre, post, comb, n_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_split_sinkhorn(
+    kernel: &str,
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    mixes: &MlxBuffer,
+    scale: &MlxBuffer,
+    base: &MlxBuffer,
+    pre: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    n_tokens: u32,
+) -> Result<()> {
     let t = n_tokens as usize;
     let pipeline = prepare(
         encoder,
         registry,
         device,
-        SPLIT,
+        kernel,
+        32,
         3,
         [
             (mixes, &[t, 24]),
@@ -130,12 +150,30 @@ pub fn dispatch_hc_pre(
     n_tokens: u32,
     n_embd: u32,
 ) -> Result<()> {
+    encode_pre(
+        PRE, encoder, registry, device, x, weights, output, n_tokens, n_embd,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_pre(
+    kernel: &str,
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weights: &MlxBuffer,
+    output: &MlxBuffer,
+    n_tokens: u32,
+    n_embd: u32,
+) -> Result<()> {
     let (t, d) = (n_tokens as usize, n_embd as usize);
     let pipeline = prepare(
         encoder,
         registry,
         device,
-        PRE,
+        kernel,
+        VECTOR_THREADS,
         2,
         [(x, &[t, 4, d]), (weights, &[t, 4]), (output, &[t, d])],
     )?;
@@ -174,12 +212,32 @@ pub fn dispatch_hc_post(
     n_tokens: u32,
     n_embd: u32,
 ) -> Result<()> {
+    encode_post(
+        POST, encoder, registry, device, x, residual, post, comb, output, n_tokens, n_embd,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_post(
+    kernel: &str,
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    residual: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    output: &MlxBuffer,
+    n_tokens: u32,
+    n_embd: u32,
+) -> Result<()> {
     let (t, d) = (n_tokens as usize, n_embd as usize);
     let pipeline = prepare(
         encoder,
         registry,
         device,
-        POST,
+        kernel,
+        VECTOR_THREADS,
         4,
         [
             (x, &[t, d]),

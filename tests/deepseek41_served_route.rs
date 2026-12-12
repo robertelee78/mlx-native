@@ -1,0 +1,420 @@
+//! Served routing and weighted activation, including biased ties at the cut.
+#![cfg(target_vendor = "apple")]
+
+use half::bf16;
+use mlx_native::ops::deepseek41::DeepSeek41Shape;
+use mlx_native::ops::deepseek41_served_route::{
+    dispatch_deepseek41_served_gate, dispatch_deepseek41_served_route,
+    dispatch_deepseek41_served_swiglu,
+};
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+
+const SHAPES: [DeepSeek41Shape; 4] = [
+    DeepSeek41Shape::Main,
+    DeepSeek41Shape::Dspark,
+    DeepSeek41Shape::SyntheticMain,
+    DeepSeek41Shape::SyntheticDspark,
+];
+
+fn buffer(device: &MlxDevice, dtype: DType, shape: &[usize]) -> MlxBuffer {
+    let n = shape.iter().product::<usize>();
+    let root = device
+        .alloc_buffer(n * dtype.size_of() + 32, dtype, vec![n])
+        .unwrap();
+    root.slice_view(16, n).with_shape(shape.to_vec()).unwrap()
+}
+
+fn status(device: &MlxDevice) -> MlxBuffer {
+    let mut flag = buffer(device, DType::U32, &[1]);
+    flag.as_mut_slice::<u32>().unwrap()[0] = 0x80;
+    flag
+}
+
+#[test]
+fn short_gate_preserves_the_eight_neighbor_lane_order_and_f32_result() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    for shape in SHAPES {
+        let (e, h) = (shape.experts(), shape.hidden_dim());
+        let rows = match shape {
+            DeepSeek41Shape::Main => 1,
+            DeepSeek41Shape::Dspark => 5,
+            _ => 16,
+        };
+        let mut x = buffer(&device, DType::F32, &[rows, h]);
+        for (row, input) in x
+            .as_mut_slice::<f32>()
+            .unwrap()
+            .chunks_exact_mut(h)
+            .enumerate()
+        {
+            input.fill(1.0);
+            input[h - 1] = (row + 1) as f32;
+        }
+        let logits = buffer(&device, DType::F32, &[rows, e]);
+        for dtype in [DType::BF16, DType::F32] {
+            let mut w = buffer(&device, dtype, &[e, h]);
+            let mut set = |index: usize, value: f32| match dtype {
+                DType::BF16 => w.as_mut_slice::<bf16>().unwrap()[index] = bf16::from_f32(value),
+                _ => w.as_mut_slice::<f32>().unwrap()[index] = value,
+            };
+            // Lane zero loses the neighbor at +1 before cancellation at +256;
+            // the +8 term survives in lane one. A serial dot gives zero.
+            set(0, 16_777_216.0);
+            set(1, 1.0);
+            set(8, 1.0);
+            set(256, -16_777_216.0);
+            for expert in 1..e {
+                set(expert * h + (expert * 17) % (h - 1), (expert % 127) as f32);
+                set((expert + 1) * h - 1, 1.0 / 1024.0);
+            }
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_served_gate(
+                &mut enc,
+                &mut registry,
+                &device,
+                &x,
+                &w,
+                &logits,
+                shape,
+                rows,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            for (row, result) in logits
+                .as_slice::<f32>()
+                .unwrap()
+                .chunks_exact(e)
+                .enumerate()
+            {
+                assert_eq!(result[0], 1.0);
+                for (expert, &value) in result.iter().enumerate().skip(1) {
+                    assert_eq!(value, (expert % 127) as f32 + (row + 1) as f32 / 1024.0);
+                }
+            }
+        }
+    }
+}
+
+// Use the library log1p for small tails and a full CPU sort instead of the
+// shader's polynomial and successive two-level max/min tournaments.
+fn expected_routes(logits: &[f32], bias: &[f32], k: usize) -> Vec<(i32, f32)> {
+    let mut scores = logits
+        .iter()
+        .enumerate()
+        .map(|(id, &z)| {
+            let y = (-z.abs()).exp();
+            let delta = if y < 1e-4 { y.ln_1p() } else { (1.0 + y).ln() };
+            let raw = (z.max(0.0) + delta).sqrt();
+            (id, raw, raw + bias[id])
+        })
+        .collect::<Vec<_>>();
+    scores.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    scores.truncate(k);
+    let sum = scores.iter().fold(0.0f32, |sum, entry| sum + entry.1);
+    scores
+        .iter()
+        .map(|&(id, raw, _)| (id as i32, raw / (sum + 1e-20) * 1.5))
+        .collect()
+}
+
+#[test]
+fn wide_selection_respects_f32_ties_selection_only_bias_and_rank_order_normalization() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    for shape in SHAPES {
+        let (e, k, rows) = (shape.experts(), shape.top_k(), 17);
+        let mut logits = buffer(&device, DType::F32, &[rows, e]);
+        let mut bias = buffer(&device, DType::F32, &[e]);
+        let ids = buffer(&device, DType::I32, &[rows, k]);
+        let weights = buffer(&device, DType::F32, &[rows, k]);
+        let flag = status(&device);
+        bias.as_mut_slice::<f32>().unwrap()[e - 1] = 4.0;
+        for (r, row) in logits
+            .as_mut_slice::<f32>()
+            .unwrap()
+            .chunks_exact_mut(e)
+            .enumerate()
+        {
+            row.fill(-1000.0);
+            match r {
+                0 => (), // Zero scores are valid; bias alone picks the last expert first.
+                1 => {
+                    // More than k ties, across SIMD groups for real shapes.
+                    for i in 0..=k {
+                        row[i * (e - 2) / k] = 25.0;
+                    }
+                }
+                2 => {
+                    // Distinct logits collide only after the F32 addition 1 + exp(z).
+                    row.fill(-9.0);
+                    row[e - 2] = -8.99999;
+                }
+                3 => {
+                    row.fill(-10.0);
+                    row[e - 2] = -9.25;
+                    row[e - 1] = -20.0;
+                }
+                4 => {
+                    // Selected 2^28 comes first: subsequent scores of 9 vanish
+                    // one by one. Accumulating by expert ID changes the sum.
+                    row.fill(81.0);
+                    row[e - 1] = (1u64 << 56) as f32;
+                }
+                5 => row.fill(-80.0), // normalization epsilon is observable
+                6 => {
+                    // Scores 5 and 6 sum to exactly 16 (draft) or 32 (target).
+                    row.fill(25.0);
+                    row[..k / 3].fill(36.0);
+                }
+                _ => {
+                    for (id, z) in row.iter_mut().enumerate() {
+                        *z = 1.0 - ((id * 17 + r * 13) % e) as f32 * 0.25;
+                    }
+                }
+            }
+        }
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_route(
+            &mut enc,
+            &mut registry,
+            &device,
+            &logits,
+            &bias,
+            &ids,
+            &weights,
+            &flag,
+            shape,
+            rows,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(flag.as_slice::<u32>().unwrap(), &[0x80]);
+        let ids = ids.as_slice::<i32>().unwrap();
+        let weights = weights.as_slice::<f32>().unwrap();
+        for (r, row) in logits
+            .as_slice::<f32>()
+            .unwrap()
+            .chunks_exact(e)
+            .enumerate()
+        {
+            let expected = expected_routes(row, bias.as_slice::<f32>().unwrap(), k);
+            for (slot, (id, w)) in expected.into_iter().enumerate() {
+                let n = r * k + slot;
+                assert_eq!(ids[n], id, "{shape:?} row {r} slot {slot}");
+                if matches!(r, 0 | 4 | 6) {
+                    assert_eq!(weights[n], w);
+                } else {
+                    assert!(
+                        (weights[n] - w).abs() < 1e-6,
+                        "{shape:?} row {r} slot {slot}: {} vs {w}",
+                        weights[n]
+                    );
+                }
+            }
+        }
+        assert_eq!(ids[2 * k], (e - 1) as i32);
+        assert_eq!(ids[2 * k + 1], 0);
+    }
+}
+
+#[test]
+fn activation_clamps_asymmetrically_and_rounds_after_multiplying_the_route() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let pairs = [
+        (-1000.0, 3.0),
+        (-13.0, -12.0),
+        (-3.5, 4.0),
+        (-0.25, 0.125),
+        (0.0, 5.0),
+        (1.0, -15.5),
+        (1.25, 3.0),
+        (2.5, 4.75),
+        (11.5, 12.0),
+    ];
+    let scales = [0.3123457f32, 1.5, 0.0];
+    let rows = scales.len();
+    let mut weights = buffer(&device, DType::F32, &[rows]);
+    weights
+        .as_mut_slice::<f32>()
+        .unwrap()
+        .copy_from_slice(&scales);
+    for shape in SHAPES {
+        let width = shape.intermediate_dim();
+        let matrix = || buffer(&device, DType::F32, &[rows, width]);
+        let (mut gate, mut up, out) = (matrix(), matrix(), matrix());
+        let flag = status(&device);
+        for (n, (g, u)) in gate
+            .as_mut_slice::<f32>()
+            .unwrap()
+            .iter_mut()
+            .zip(up.as_mut_slice::<f32>().unwrap())
+            .enumerate()
+        {
+            (*g, *u) = pairs[n % pairs.len()];
+        }
+        for weight in [None, Some(&weights)] {
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_served_swiglu(
+                &mut enc,
+                &mut registry,
+                &device,
+                &gate,
+                &up,
+                weight,
+                &out,
+                &flag,
+                shape,
+                rows,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(flag.as_slice::<u32>().unwrap(), &[0x80]);
+            for (n, &value) in out.as_slice::<f32>().unwrap().iter().enumerate() {
+                let (gate, up) = pairs[n % pairs.len()];
+                let g = f64::from(gate.min(10.0));
+                let u = f64::from(up.clamp(-10.0, 10.0));
+                let w = weight.map_or(1.0, |_| f64::from(scales[n / width]));
+                let expected = bf16::from_f64(g / (1.0 + (-g).exp()) * u * w);
+                assert_eq!(value, expected.to_f32(), "{shape:?} element {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_inputs_fail_only_the_affected_rows_and_preserve_other_status_bits() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let shape = DeepSeek41Shape::Dspark;
+    let (e, k, rows) = (shape.experts(), shape.top_k(), 4);
+    let mut logits = buffer(&device, DType::F32, &[rows, e]);
+    let mut bias = buffer(&device, DType::F32, &[e]);
+    let ids = buffer(&device, DType::I32, &[rows, k]);
+    let weights = buffer(&device, DType::F32, &[rows, k]);
+    logits.as_mut_slice::<f32>().unwrap()[2 * e - 1] = f32::NEG_INFINITY;
+    for poison_bias in [false, true] {
+        let flag = status(&device);
+        if poison_bias {
+            bias.as_mut_slice::<f32>().unwrap()[e - 1] = f32::NAN;
+        }
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_route(
+            &mut enc,
+            &mut registry,
+            &device,
+            &logits,
+            &bias,
+            &ids,
+            &weights,
+            &flag,
+            shape,
+            rows,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(flag.as_slice::<u32>().unwrap(), &[0x81]);
+        for n in 0..rows * k {
+            let bad = poison_bias || n / k == 1;
+            assert_eq!(
+                ids.as_slice::<i32>().unwrap()[n],
+                if bad { -1 } else { (n % k) as i32 }
+            );
+            assert_eq!(weights.as_slice::<f32>().unwrap()[n] == 0.0, bad);
+        }
+    }
+    let width = shape.intermediate_dim();
+    let mut gate = buffer(&device, DType::F32, &[rows, width]);
+    let mut up = buffer(&device, DType::F32, &[rows, width]);
+    let out = buffer(&device, DType::F32, &[rows, width]);
+    let mut scales = buffer(&device, DType::F32, &[rows]);
+    let flag = status(&device);
+    scales
+        .as_mut_slice::<f32>()
+        .unwrap()
+        .copy_from_slice(&[1.0, 1.0, f32::NAN, f32::MAX]);
+    gate.as_mut_slice::<f32>().unwrap().fill(2.0);
+    up.as_mut_slice::<f32>().unwrap().fill(1.0);
+    up.as_mut_slice::<f32>().unwrap()[2 * width - 1] = f32::INFINITY;
+    let mut enc = device.command_encoder().unwrap();
+    dispatch_deepseek41_served_swiglu(
+        &mut enc,
+        &mut registry,
+        &device,
+        &gate,
+        &up,
+        Some(&scales),
+        &out,
+        &flag,
+        shape,
+        rows,
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+    assert_eq!(flag.as_slice::<u32>().unwrap(), &[0x81]);
+    let values = out.as_slice::<f32>().unwrap();
+    assert!(values[..width].iter().all(|&v| v > 1.0));
+    assert!(values[width..].iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn rejects_long_gate_incorrect_dtype_and_overlapping_views_before_encoding() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut enc = device.command_encoder().unwrap();
+    let shape = DeepSeek41Shape::SyntheticMain;
+    let (e, h, k, rows) = (shape.experts(), shape.hidden_dim(), shape.top_k(), 17);
+    let x = buffer(&device, DType::F32, &[rows, h]);
+    let gate = buffer(&device, DType::F32, &[e, h]);
+    let logits = buffer(&device, DType::F32, &[rows, e]);
+    assert!(dispatch_deepseek41_served_gate(
+        &mut enc,
+        &mut registry,
+        &device,
+        &x,
+        &gate,
+        &logits,
+        shape,
+        rows
+    )
+    .is_err());
+    let bias = buffer(&device, DType::F32, &[e]);
+    let wrong = buffer(&device, DType::U32, &[rows, k]);
+    let ids = buffer(&device, DType::I32, &[rows, k]);
+    let output = buffer(&device, DType::F32, &[rows, k]);
+    let overlap = logits
+        .slice_view(4, rows * k)
+        .with_shape(vec![rows, k])
+        .unwrap();
+    let flag = status(&device);
+    for (id, w) in [(&wrong, &output), (&ids, &overlap)] {
+        assert!(dispatch_deepseek41_served_route(
+            &mut enc,
+            &mut registry,
+            &device,
+            &logits,
+            &bias,
+            id,
+            w,
+            &flag,
+            shape,
+            rows
+        )
+        .is_err());
+    }
+    let matrix = buffer(&device, DType::F32, &[rows, shape.intermediate_dim()]);
+    assert!(dispatch_deepseek41_served_swiglu(
+        &mut enc,
+        &mut registry,
+        &device,
+        &matrix,
+        &matrix,
+        None,
+        &matrix,
+        &flag,
+        shape,
+        rows
+    )
+    .is_err());
+}
