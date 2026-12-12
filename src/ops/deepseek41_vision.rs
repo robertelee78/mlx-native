@@ -2,8 +2,8 @@
 //!
 //! Authority: checkpoint 08c8657f02291e11b6f6b63e0e16014f8e748518,
 //! vision.py SHA-256 5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c.
-//! This is not a vision graph or a model-admission API. Dense projections,
-//! RMSNorm, residuals, attention and layout copies reuse their generic APIs.
+//! This is not a vision graph or a model-admission API. Use `served` for the
+//! separately rounded Flash-1017 inference graph.
 //!
 //! All activation storage here is contiguous F32. Logical BF16 inputs must
 //! already be BF16-rounded and widened; inputs are never implicitly rounded.
@@ -11,6 +11,8 @@
 //! widens exactly, following the existing activation-precision convention.
 //! All outputs must be disjoint from inputs, including overlapping views.
 //! Dispatches allocate no buffers or scratch and do not submit commands.
+
+pub mod served;
 
 use metal::MTLSize;
 
@@ -22,6 +24,7 @@ pub static DEEPSEEK41_VISION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_vision.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
+    served::register(registry);
     for name in [
         "deepseek41_vision_rope_f32",
         "deepseek41_vision_unfold3x3_f32",

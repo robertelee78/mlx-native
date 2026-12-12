@@ -240,7 +240,7 @@ impl Case {
 fn oracle(blocks: &[Vec<&[bf16]>], q: &[bf16], sink: f32, phase: &[f32], route: Route) -> [f32; D] {
     let wide = route == Route::Wide;
     let scale = (D as f32).sqrt().recip();
-    let score = |key: &&[bf16]| {
+    let dot = |key: &&[bf16]| {
         let mut dot = 0.;
         for (a, b) in q.iter().zip(*key) {
             let (mut a, mut b) = (a.to_f32(), b.to_f32());
@@ -250,6 +250,10 @@ fn oracle(blocks: &[Vec<&[bf16]>], q: &[bf16], sink: f32, phase: &[f32], route: 
             }
             dot = a.mul_add(b, dot);
         }
+        dot
+    };
+    let score = |key: &&[bf16]| {
+        let dot = dot(key);
         if wide {
             half(dot) * (scale * 32.)
         } else {
@@ -266,7 +270,7 @@ fn oracle(blocks: &[Vec<&[bf16]>], q: &[bf16], sink: f32, phase: &[f32], route: 
             out.iter_mut().for_each(|v| *v *= rescale);
             let mut extra = 0.;
             for kv in block {
-                let e = (score(kv) - peak).exp();
+                let e = dot(kv).mul_add(scale, -peak).exp();
                 extra += e;
                 for (v, x) in out.iter_mut().zip(*kv) {
                     *v = half(e).mul_add(x.to_f32(), *v);

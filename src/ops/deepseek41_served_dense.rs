@@ -130,7 +130,30 @@ pub fn dispatch_deepseek41_served_pool_mm(
     )
 }
 
+/// BF16-rounded ratio-one KV or indexer control over compressor spans.
+/// `[M,5120]` times `[512|32,5120]` gives `[M,512|32]` in widened F32.
+/// Same input, alias and ordering rules as [`dispatch_deepseek41_served_pool_mm`].
+pub fn dispatch_deepseek41_served_span_mm(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Product::Span,
+    )
+}
+
 enum Product {
+    Span,
     Dense,
     Slice(usize),
     Wide(usize),
@@ -190,17 +213,29 @@ fn dispatch(
         return Err(err("unsupported SIMD width"));
     }
     let (span, narrow) = match product {
-        // Router and pooled projections accumulate 2048 + 2048 + 1024 on the served Ultra
-        // schedule below the regular GEMM crossover. Do not round its store.
-        Product::Wide(cols) => {
+        // Compressor projections operate on logical 256-row spans, not
+        // the whole prefill. Only the router crosses over to a single K pass.
+        Product::Wide(_) | Product::Span => {
+            let (cols, narrow) = match product {
+                Product::Wide(cols) => (cols, false),
+                Product::Span if matches!(n, 32 | 512) => (n, true),
+                _ => return Err(err("invalid compressor projection")),
+            };
             if m <= 16
                 || weight.dtype() != DType::BF16
                 || weight.shape() != [cols, 5120]
                 || groups != 1
             {
-                return Err(err("invalid unrounded projection"));
+                return Err(err("invalid control projection"));
             }
-            (if k >= 3 * m.max(n) { 2048 } else { k }, false)
+            (
+                if cols == 384 && k < 3 * m.max(n) {
+                    k
+                } else {
+                    2048
+                },
+                narrow,
+            )
         }
         Product::Slice(cols) => (k / partitions(m, cols, k), true),
         Product::Dense if groups == 1 => (k / partitions(m, n, k), true),

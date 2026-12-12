@@ -136,3 +136,30 @@ kernel void deepseek41_vision_swiglu_bf16_f32(
     const float activated = float(bfloat(g / (1.0f + exp(-g))));
     output[id] = float(bfloat(activated * up[id]));
 }
+
+// The served graph materializes each stage of the stable sigmoid in BF16.
+kernel void deepseek41_vision_served_swiglu(
+    constant uint &elements [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    device const float *up [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= elements) return;
+    const bfloat g = bfloat(gate[i]);
+    const float e = float(bfloat(precise::exp(abs(float(g)))));
+    const float tail = float(bfloat(1.f / float(bfloat(1.f + e))));
+    const bfloat prob = bfloat(float(g) < 0 ? tail : 1.f - tail);
+    out[i] = float(bfloat(float(bfloat(float(g) * float(prob))) * up[i]));
+}
+
+kernel void deepseek41_vision_served_gelu(
+    constant uint &elements [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= elements) return;
+    const float t = float(bfloat(x[i] * 0.70703125f));
+    const float e = float(bfloat(deepseek41_vision_erf(t)));
+    const float r = float(bfloat(x[i] * float(bfloat(e + 1.f))));
+    out[i] = float(bfloat(r * 0.5f));
+}

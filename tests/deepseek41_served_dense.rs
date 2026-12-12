@@ -180,14 +180,16 @@ fn projection_slice_uses_joined_width_for_partition_rounding() {
 }
 
 #[test]
-fn router_and_gated_compressor_preserve_partial_last_partition_and_f32_output() {
+fn router_and_compressor_preserve_partition_and_store_boundaries() {
     let device = MlxDevice::new().unwrap();
     if !device.name().starts_with("Apple M5") {
         return;
     }
     let mut registry = KernelRegistry::new();
-    for n in [384, 512] {
-        let project = if n == 384 {
+    for (n, rounded) in [(384, false), (512, false), (32, true), (512, true)] {
+        let project = if rounded {
+            dispatch_deepseek41_served_span_mm
+        } else if n == 384 {
             dispatch_deepseek41_served_router_mm
         } else {
             dispatch_deepseek41_served_pool_mm
@@ -204,7 +206,14 @@ fn router_and_gated_compressor_preserve_partial_last_partition_and_f32_output() 
         ] {
             ws[i] = bf16::from_f32(v);
         }
-        for (m, want) in [(1706, 2. + 1. / 1024.), (1707, 3. + 1. / 1024.)] {
+        for m in [1706, 1707] {
+            let want = if rounded {
+                2.
+            } else if n == 384 && m == 1707 {
+                3. + 1. / 1024.
+            } else {
+                2. + 1. / 1024.
+            };
             let mut x = buffer(&device, DType::F32, &[m, 5120]);
             x.as_mut_slice::<f32>().unwrap().fill(1.);
             let y = buffer(&device, DType::F32, &[m, n]);
