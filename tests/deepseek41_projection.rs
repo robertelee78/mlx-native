@@ -1,0 +1,225 @@
+//! Ordered V4.1 HC and head projections, including cancellation and FMA witnesses.
+#![cfg(target_vendor = "apple")]
+
+use half::bf16;
+use mlx_native::ops::deepseek41_projection::*;
+use mlx_native::{DType, KernelPipelineOrigin, KernelRegistry, MlxBuffer, MlxDevice};
+
+fn matrix(device: &MlxDevice, dtype: DType, rows: usize, cols: usize) -> MlxBuffer {
+    let n = rows * cols;
+    let base = device
+        .alloc_buffer(n * dtype.size_of() + 32, dtype, vec![n])
+        .unwrap();
+    base.slice_view(16, n).with_shape(vec![rows, cols]).unwrap()
+}
+
+fn project(
+    device: &MlxDevice,
+    registry: &mut KernelRegistry,
+    x: &MlxBuffer,
+    w: &MlxBuffer,
+) -> MlxBuffer {
+    let mut out = matrix(device, DType::F32, x.shape()[0], w.shape()[0]);
+    out.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+    let mut enc = device.command_encoder().unwrap();
+    dispatch_deepseek41_projection(&mut enc, registry, device, x, w, &out).unwrap();
+    enc.commit_and_wait().unwrap();
+    out
+}
+
+fn reference<T: Copy + Into<f32>>(x: &[f32], w: &[T]) -> f32 {
+    let mut lanes = [0.0f32; 64];
+    for (i, (&a, &b)) in x.iter().zip(w).enumerate() {
+        lanes[i % 64] = a.mul_add(b.into(), lanes[i % 64]);
+    }
+    for stride in [32, 16, 8, 4] {
+        for i in 0..stride {
+            lanes[i] += lanes[i + stride];
+        }
+    }
+    ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3]
+}
+
+fn check_shape<T: bytemuck::Pod + Into<f32>>(
+    device: &MlxDevice,
+    registry: &mut KernelRegistry,
+    k: usize,
+    n: usize,
+    dtype: DType,
+    pack: impl Fn(f32) -> T,
+) {
+    let mut seed = 0x24b1_947du32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32) as f32 * (1.0 / 2147483648.0)
+    };
+    let mut x = matrix(device, DType::F32, 3, k);
+    let data = x.as_mut_slice::<f32>().unwrap();
+    data[..k].fill(1.0);
+    data[65] += f32::EPSILON;
+    data[k..2 * k].fill_with(&mut sample);
+    data[2 * k..].fill_with(|| bf16::from_f32(sample()).to_f32());
+
+    let mut w = matrix(device, dtype, n, k);
+    let weights = w.as_mut_slice::<T>().unwrap();
+    let big = 67108864.0;
+    // The final four must be summed left-to-right (1), not in pairs (0).
+    for (v, value) in weights[..4].iter_mut().zip([big, 1.0, -big, 1.0]) {
+        *v = pack(value);
+    }
+    // Cancel a large pair at each reduction level before adding the unit.
+    for (col, stride) in [32, 16, 8, 4].into_iter().enumerate() {
+        let base = (col + 1) * k;
+        weights[base] = pack(big);
+        weights[base + stride] = pack(-big);
+        weights[base + stride / 2] = pack(1.0);
+    }
+    // Within a lane, the unit is lost before cancellation. In the next
+    // column only a fused multiply-add retains the full residual.
+    weights[5 * k] = pack(big);
+    weights[5 * k + 64] = pack(1.0);
+    weights[5 * k + 128] = pack(-big);
+    let factor = 1.0 + 1.0 / 128.0;
+    weights[6 * k + 1] = pack(-factor);
+    weights[6 * k + 65] = pack(factor);
+    weights[7 * k..].fill_with(|| pack(sample()));
+
+    let out = project(device, registry, &x, &w);
+    let result = out.as_slice::<f32>().unwrap();
+    assert_eq!(
+        &result[..7],
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, factor * f32::EPSILON]
+    );
+    for (r, row) in x.as_slice::<f32>().unwrap().chunks_exact(k).enumerate() {
+        for (c, weight) in w.as_slice::<T>().unwrap().chunks_exact(k).enumerate() {
+            assert_eq!(
+                result[r * n + c].to_bits(),
+                reference(row, weight).to_bits(),
+                "{dtype:?} K={k} N={n} row={r} column={c}"
+            );
+        }
+    }
+}
+
+fn check_blocks(device: &MlxDevice, registry: &mut KernelRegistry, k: usize) {
+    let mut x = matrix(device, DType::F32, 3, k);
+    let mut w = matrix(device, DType::F32, 2, k);
+    let out = matrix(device, DType::F32, 3, 2);
+    let big = 67108864.0;
+    for (i, row) in x
+        .as_mut_slice::<f32>()
+        .unwrap()
+        .chunks_exact_mut(k)
+        .enumerate()
+    {
+        row.fill(i as f32 + 1.0);
+    }
+    let data = w.as_mut_slice::<f32>().unwrap();
+    data.fill(0.0);
+    // Across blocks, adding the unit between two large terms loses it.
+    data[0] = big;
+    data[32] = 1.0;
+    data[64] = -big;
+    // Within a block the two pairs are evaluated before their sum.
+    data[k..k + 4].copy_from_slice(&[big, 1.0, -big, 1.0]);
+    data[2 * k - 1] = 1.0;
+    let mut enc = device.command_encoder().unwrap();
+    dispatch_deepseek41_block32(&mut enc, registry, device, &x, &w, &out).unwrap();
+    enc.commit_and_wait().unwrap();
+    assert_eq!(out.as_slice::<f32>().unwrap(), &[0., 1., 0., 2., 0., 3.]);
+}
+
+#[test]
+fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
+    let device = MlxDevice::new().unwrap();
+    for explicit in [false, true] {
+        let mut registry = KernelRegistry::new();
+        if explicit {
+            register(&mut registry);
+        }
+        for (k, n) in [(4096, 24), (20480, 24), (1024, 64), (5120, 64)] {
+            check_shape(&device, &mut registry, k, n, DType::F32, |f| f);
+            check_shape(&device, &mut registry, k, n, DType::BF16, bf16::from_f32);
+        }
+        for k in [128, 1024, 1280, 5120] {
+            check_blocks(&device, &mut registry, k);
+        }
+        let runtime = explicit
+            || matches!(
+                std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
+                Ok("0" | "false" | "off")
+            );
+        for name in DEEPSEEK41_PROJECTION_KERNELS {
+            let id = registry.pipeline_identity(name).unwrap();
+            assert!(id.precise_fp32_math);
+            assert_eq!(
+                id.origin,
+                if runtime {
+                    KernelPipelineOrigin::RuntimeSource
+                } else {
+                    KernelPipelineOrigin::PrecompiledMetallib
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn single_row_addresses_every_vocabulary_column_at_minimum_k() {
+    const N: usize = 129280;
+    let device = MlxDevice::new().unwrap();
+    let mut x = matrix(&device, DType::F32, 1, 64);
+    x.as_mut_slice::<f32>().unwrap()[63] = 1.0;
+    let mut w = matrix(&device, DType::BF16, N, 64);
+    for (i, row) in w
+        .as_mut_slice::<bf16>()
+        .unwrap()
+        .chunks_exact_mut(64)
+        .enumerate()
+    {
+        row[63] = bf16::from_f32((i % 251 + 1) as f32);
+    }
+    let out = project(&device, &mut KernelRegistry::new(), &x, &w);
+    for (i, &v) in out.as_slice::<f32>().unwrap().iter().enumerate() {
+        assert_eq!(v.to_bits(), ((i % 251 + 1) as f32).to_bits(), "column {i}");
+    }
+}
+
+#[test]
+fn rejects_malformed_matrices_and_overlaps_before_encoding() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut enc = device.command_encoder().unwrap();
+    let x = matrix(&device, DType::F32, 2, 64);
+    let w = matrix(&device, DType::F32, 3, 64);
+    let out = matrix(&device, DType::F32, 2, 3);
+    let mut reject = |x: &MlxBuffer, w: &MlxBuffer, out: &MlxBuffer| {
+        assert!(
+            dispatch_deepseek41_projection(&mut enc, &mut registry, &device, x, w, out).is_err()
+        );
+    };
+    reject(
+        &matrix(&device, DType::F32, 2, 65),
+        &matrix(&device, DType::F32, 3, 65),
+        &out,
+    );
+    reject(&x, &matrix(&device, DType::F32, 3, 128), &out);
+    reject(&x, &w, &out.with_shape(vec![3, 2]).unwrap());
+    reject(&x.with_shape(vec![1, 2, 64]).unwrap(), &w, &out);
+    reject(&matrix(&device, DType::BF16, 2, 64), &w, &out);
+    reject(&x, &matrix(&device, DType::F16, 3, 64), &out);
+    reject(&x, &w, &matrix(&device, DType::BF16, 2, 3));
+    reject(
+        &x,
+        &device.alloc_buffer(4, DType::F32, vec![3, 64]).unwrap(),
+        &out,
+    );
+    let unaligned = w.slice_view(1, 128).with_shape(vec![2, 64]).unwrap();
+    reject(&unaligned, &matrix(&device, DType::F32, 3, 64), &out);
+    for input in [&x, &w] {
+        let alias = input.slice_view(4, 6).with_shape(vec![2, 3]).unwrap();
+        reject(&x, &w, &alias);
+    }
+    reject(&x, &x, &matrix(&device, DType::F32, 2, 2));
+    assert_eq!(registry.cached_count(), 0);
+}

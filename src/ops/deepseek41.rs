@@ -3,6 +3,48 @@
 //! The existing DeepSeek-V4-0731 entrypoints retain their original geometry
 //! and shaders. These shapes select only the separately registered V4.1 ops.
 
+use crate::encoder::MemRange;
+use crate::error::{MlxError, Result};
+use crate::{DType, MlxBuffer};
+
+/// Logical byte range used for alias checks and graph capture.
+pub(super) fn validate(
+    buf: &MlxBuffer,
+    dtype: DType,
+    shape: &[usize],
+    writable: bool,
+) -> Result<MemRange> {
+    let error = |message: &str| MlxError::InvalidArgument(format!("deepseek41: {message}"));
+    let bytes = shape
+        .iter()
+        .try_fold(dtype.size_of(), |n, &d| n.checked_mul(d))
+        .ok_or_else(|| error("byte extent overflow"))?;
+    let base = buf.contents_ptr() as usize;
+    let offset = usize::try_from(buf.byte_offset()).map_err(|_| error("offset overflow"))?;
+    if buf.dtype() != dtype
+        || buf.shape() != shape
+        || buf.data_byte_len() != bytes
+        || base == 0
+        || base % dtype.size_of() != 0
+        || offset % dtype.size_of() != 0
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > buf.byte_len())
+        || (writable && (buf.is_file_backed() || !buf.is_cpu_writable()))
+    {
+        return Err(error(
+            "invalid buffer shape, dtype, extent, alignment or access",
+        ));
+    }
+    let start = base
+        .checked_add(offset)
+        .ok_or_else(|| error("address overflow"))?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or_else(|| error("address overflow"))?;
+    Ok((start, end))
+}
+
 /// Checkpoint and oracle geometries admitted by the V4.1 native primitives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeepSeek41Shape {

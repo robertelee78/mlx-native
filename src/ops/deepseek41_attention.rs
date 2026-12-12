@@ -5,7 +5,8 @@
 
 use metal::{ComputePipelineState, MTLSize};
 
-use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg, MemRange};
+use super::deepseek41::validate;
+use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -42,29 +43,6 @@ pub struct DeepSeek41AttentionParams {
 
 fn error(message: &str) -> MlxError {
     MlxError::InvalidArgument(format!("deepseek41_attention: {message}"))
-}
-
-fn validate(buf: &MlxBuffer, dtype: DType, shape: &[usize], writable: bool) -> Result<MemRange> {
-    let bytes = shape
-        .iter()
-        .try_fold(dtype.size_of(), |n, &d| n.checked_mul(d))
-        .ok_or_else(|| error("byte extent overflow"))?;
-    let base = buf.contents_ptr() as usize;
-    let offset = usize::try_from(buf.byte_offset()).map_err(|_| error("offset overflow"))?;
-    if buf.dtype() != dtype
-        || buf.shape() != shape
-        || buf.data_byte_len() != bytes
-        || base == 0
-        || base % dtype.size_of() != 0
-        || offset % dtype.size_of() != 0
-        || offset.checked_add(bytes).is_none_or(|end| end > buf.byte_len())
-        || (writable && (buf.is_file_backed() || !buf.is_cpu_writable()))
-    {
-        return Err(error("invalid buffer shape, dtype, extent, alignment or access"));
-    }
-    let start = base.checked_add(offset).ok_or_else(|| error("address overflow"))?;
-    let end = start.checked_add(bytes).ok_or_else(|| error("address overflow"))?;
-    Ok((start, end))
 }
 
 fn pipeline<'a>(
