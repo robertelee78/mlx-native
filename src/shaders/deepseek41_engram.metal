@@ -81,3 +81,52 @@ kernel void deepseek41_engram_gate_bf16(
         output[h0 + d] = bfloat(float(stream[h0 + d]) + update);
     }
 }
+
+// The served row reduction consumes four adjacent values per thread before
+// the SIMD and threadgroup folds. Changing either order affects BF16 ties.
+kernel void deepseek41_engram_served(
+    constant DeepSeek41EngramGateParams &p [[buffer(0)]], device const bfloat *stream [[buffer(1)]],
+    device const bfloat *projected_kv [[buffer(2)]], device const float *gate_weight [[buffer(3)]],
+    device const uchar *token_mask [[buffer(4)]], device bfloat *output [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = group.x;
+    const uint lane = group.y;
+    if (row >= p.rows || lane >= 4 || p.stripes == 0 || p.stripes > 10) return;
+    const ulong h0 = (ulong(row) * 4 + lane) * p.width;
+    const uint threads = p.width == 5120 ? 1024 : 128;
+    if (p.masked && token_mask[row] == 0) {
+        for (uint d = tid; d < p.width; d += threads) output[h0 + d] = stream[h0 + d];
+        return;
+    }
+    const ulong kv0 = ulong(row) * 5 * p.width;
+    const uint w0 = lane * p.width;
+    float3 v = 0.0f;
+    for (uint i = 4 * tid; i < p.width; i += threads * 4) {
+        for (uint j = i; j < i + 4; ++j) {
+            const float x = float(stream[h0 + j]);
+            const float k = float(projected_kv[kv0 + w0 + j]);
+            v += float3(x * x, k * k, (x * gate_weight[w0 + j]) * k);
+        }
+    }
+    threadgroup float3 parts[32];
+    threadgroup float gate;
+    v = simd_sum(v);
+    if ((tid & 31) == 0) parts[tid / 32] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        const float3 total = simd_sum(tid < threads / 32 ? parts[tid] : float3(0.0f));
+        if (tid == 0) {
+            const float2 scale = precise::rsqrt(total.xy * (1.f / float(p.width)) + p.norm_eps);
+            const float dot = (total.z * (scale.x * scale.y)) * p.dot_scale;
+            const float root = precise::sqrt(max(abs(dot), 1.0e-6f));
+            const float tail = precise::divide(1.f, 1.f + precise::exp(root));
+            gate = dot < 0.f ? tail : 1.f - tail;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong value0 = kv0 + 4 * p.width;
+    for (uint d = tid; d < p.width; d += threads) {
+        const float update = gate * float(projected_kv[value0 + d]);
+        output[h0 + d] = bfloat(float(stream[h0 + d]) + update);
+    }
+}

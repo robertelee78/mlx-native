@@ -10,8 +10,14 @@ pub const DEEPSEEK41_ENGRAM_GATE_KERNEL: &str = "deepseek41_engram_gate_bf16";
 pub static DEEPSEEK41_ENGRAM_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_engram.metal");
 
+const SERVED: &str = "deepseek41_engram_served";
+
 pub fn register(registry: &mut KernelRegistry) {
-    registry.register_source(DEEPSEEK41_ENGRAM_GATE_KERNEL, DEEPSEEK41_ENGRAM_SHADER_SOURCE);
+    registry.register_source(
+        DEEPSEEK41_ENGRAM_GATE_KERNEL,
+        DEEPSEEK41_ENGRAM_SHADER_SOURCE,
+    );
+    registry.register_source(SERVED, DEEPSEEK41_ENGRAM_SHADER_SOURCE);
 }
 
 #[repr(C)]
@@ -41,7 +47,9 @@ fn range(buf: &MlxBuffer, dtype: DType, shape: &[usize]) -> Result<(usize, usize
         || buf.data_byte_len() < bytes
         || base == 0
         || offset % dtype.size_of() != 0
-        || offset.checked_add(bytes).is_none_or(|end| end > buf.byte_len())
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > buf.byte_len())
     {
         return Err(invalid("buffer dtype, shape, alignment or extent mismatch"));
     }
@@ -83,6 +91,61 @@ pub fn dispatch_deepseek41_engram_gate_bf16(
     output: &MlxBuffer,
     norm_eps: f32,
 ) -> Result<()> {
+    encode(
+        encoder,
+        registry,
+        device,
+        stream,
+        projected_kv,
+        gate_weight,
+        token_mask,
+        output,
+        norm_eps,
+        false,
+    )
+}
+
+/// Served variant of [`dispatch_deepseek41_engram_gate_bf16`]. Uses four adjacent columns per thread, SIMD
+/// reductions and the stable signed sigmoid for widths 1024 and 5120.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_engram_served(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    stream: &MlxBuffer,
+    projected_kv: &MlxBuffer,
+    gate_weight: &MlxBuffer,
+    token_mask: Option<&MlxBuffer>,
+    output: &MlxBuffer,
+    norm_eps: f32,
+) -> Result<()> {
+    encode(
+        encoder,
+        registry,
+        device,
+        stream,
+        projected_kv,
+        gate_weight,
+        token_mask,
+        output,
+        norm_eps,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    stream: &MlxBuffer,
+    projected_kv: &MlxBuffer,
+    gate_weight: &MlxBuffer,
+    token_mask: Option<&MlxBuffer>,
+    output: &MlxBuffer,
+    norm_eps: f32,
+    served: bool,
+) -> Result<()> {
     let &[batch, length, 4, width] = stream.shape() else {
         return Err(invalid("expected [batch, length, 4, width] stream"));
     };
@@ -117,9 +180,34 @@ pub fn dispatch_deepseek41_engram_gate_bf16(
         stripes: width.div_ceil(512) as u32,
         masked: u32::from(mask.is_some()),
         norm_eps,
-        dot_scale: (width as f64).sqrt().recip() as f32,
+        dot_scale: if served {
+            (width as f32).sqrt().recip()
+        } else {
+            (width as f64).sqrt().recip() as f32
+        },
     };
-    let pipeline = registry.get_pipeline(DEEPSEEK41_ENGRAM_GATE_KERNEL, device.metal_device())?;
+    let (kernel, threads) = if served {
+        (
+            SERVED,
+            match width {
+                1024 => 128,
+                5120 => 1024,
+                _ => return Err(invalid("unsupported served width")),
+            },
+        )
+    } else {
+        (
+            DEEPSEEK41_ENGRAM_GATE_KERNEL,
+            u64::from(params.stripes) * 32,
+        )
+    };
+    let pipeline = registry.get_pipeline(kernel, device.metal_device())?;
+    if served
+        && (pipeline.thread_execution_width() != 32
+            || pipeline.max_total_threads_per_threadgroup() < threads)
+    {
+        return Err(invalid("unsupported served SIMD geometry"));
+    }
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         let mut reads = Vec::with_capacity(3 + usize::from(mask.is_some()));
@@ -139,7 +227,7 @@ pub fn dispatch_deepseek41_engram_gate_bf16(
             (5, KernelArg::Buffer(output)),
         ],
         MTLSize::new(u64::from(rows), 4, 1),
-        MTLSize::new(u64::from(params.stripes) * 32, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
     Ok(())
 }

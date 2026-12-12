@@ -19,6 +19,18 @@ pub(super) fn validate(
         .iter()
         .try_fold(dtype.size_of(), |n, &d| n.checked_mul(d))
         .ok_or_else(|| error("byte extent overflow"))?;
+    validate_storage(buf, dtype, shape, bytes, writable)
+}
+
+/// Packed GGUF banks expose their logical dimensions but occupy fewer bytes.
+pub(super) fn validate_storage(
+    buf: &MlxBuffer,
+    dtype: DType,
+    shape: &[usize],
+    bytes: usize,
+    writable: bool,
+) -> Result<MemRange> {
+    let error = |message: &str| MlxError::InvalidArgument(format!("deepseek41: {message}"));
     let base = buf.contents_ptr() as usize;
     let offset = usize::try_from(buf.byte_offset()).map_err(|_| error("offset overflow"))?;
     if buf.dtype() != dtype
