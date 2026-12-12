@@ -50,7 +50,7 @@ inline float score(float z) {
         const float coefficient = 0.5f - precise::divide(tail, 3.0f);
         correction = tail * (1.0f - tail * coefficient);
     } else {
-        correction = precise::log(1.0f + tail);
+        correction = fast::log(1.0f + tail);
     }
     return fast::sqrt(max(0.0f, z) + correction);
 }
