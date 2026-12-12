@@ -145,6 +145,28 @@ typedef struct {
 static_assert(sizeof(block_iq3_xxs) == 98, "IQ3_XXS block geometry");
 static_assert(sizeof(block_iq2_s) == 82, "IQ2_S block geometry");
 
+// Packed 256-value blocks; consecutive blocks are only two-byte aligned.
+typedef struct {
+    half d;
+    uint8_t qs[QK_K / 4];
+    uint8_t qh[QK_K / 32];
+    uint8_t signs[QK_K / 8];
+    uint8_t scales[QK_K / 64];
+} block_iq3_s;
+typedef struct {
+    half d;
+    uint16_t qs[QK_K / 8];
+    uint8_t scales[QK_K / 32];
+} block_iq2_xs;
+typedef struct {
+    half d;
+    uint8_t qs[QK_K / 8];
+    uint16_t qh[QK_K / 32];
+} block_iq1_s;
+static_assert(sizeof(block_iq3_s) == 110, "IQ3_S block geometry");
+static_assert(sizeof(block_iq2_xs) == 74, "IQ2_XS block geometry");
+static_assert(sizeof(block_iq1_s) == 50, "IQ1_S block geometry");
+
 typedef struct { uint8_t e; uint8_t qs[16]; } block_mxfp4;
 constant int8_t mxfp4_doubled_tensor[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
@@ -1584,6 +1606,49 @@ void dq_iq2_s_id(device const block_iq2_s * xb, short il, thread type4x4 & reg) 
     }
 }
 
+// il indexes 16-value fragments; ib indexes 32-value sub-blocks.
+template <typename type4x4>
+void dq_iq3_s_id(device const block_iq3_s * xb, short il, thread type4x4 & reg) {
+    const int ib = il / 2;
+    const int sc = (xb->scales[ib / 2] >> (4 * (ib % 2))) & 15;
+    const float dl = float(xb->d) * (1 + 2 * sc);
+    const uint8_t qh = xb->qh[ib] >> (4 * (il % 2));
+    for (int l = 0; l < 4; ++l) {
+        const int idx = xb->qs[4 * il + l] | (((qh >> l) & 1) << 8);
+        constant const uint8_t * grid = (constant const uint8_t *)(iq3s_grid + idx);
+        const uint8_t signs = xb->signs[2 * il + l / 2] >> (4 * (l % 2));
+        for (int j = 0; j < 4; ++j)
+            reg[l][j] = dl * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+    }
+}
+
+template <typename type4x4>
+void dq_iq2_xs_id(device const block_iq2_xs * xb, short il, thread type4x4 & reg) {
+    const int sc = (xb->scales[il / 2] >> (4 * (il % 2))) & 15;
+    const float dl = float(xb->d) * (0.5f + sc) * 0.25f;
+    for (int l = 0; l < 2; ++l) {
+        const uint16_t q = xb->qs[2 * il + l];
+        constant const uint8_t * grid = (constant const uint8_t *)(iq2xs_grid + (q & 511));
+        const uint8_t signs = ksigns_iq2xs[q >> 9];
+        for (int j = 0; j < 8; ++j)
+            reg[2 * l + j / 4][j % 4] = dl * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+    }
+}
+
+template <typename type4x4>
+void dq_iq1_s_id(device const block_iq1_s * xb, short il, thread type4x4 & reg) {
+    const uint16_t qh = xb->qh[il / 2];
+    const float dl = float(xb->d) * (1 + 2 * ((qh >> 12) & 7));
+    const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+    for (int l = 0; l < 2; ++l) {
+        const int hi = (qh >> (6 * (il % 2) + 3 * l)) & 7;
+        const int idx = xb->qs[2 * il + l] | (hi << 8);
+        constant const int8_t * grid = (constant const int8_t *)(iq1s_grid + idx);
+        for (int j = 0; j < 8; ++j)
+            reg[2 * l + j / 4][j % 4] = dl * (grid[j] + delta);
+    }
+}
+
 // ADR-013 P16 — Q4_K dequant for tensor-API MMA-tile path.
 // Spec source: reference `dequantize_q4_K`.
 template <typename type4x4>
@@ -2002,6 +2067,24 @@ kernel void hf2q_mul_mm_id_tensor_impl<block_iq2_s, QK_NL, dq_iq2_s_id>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_iq3_s_tensor_f32")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_iq3_s, QK_NL, dq_iq3_s_id>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_iq2_xs_tensor_f32")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_iq2_xs, QK_NL, dq_iq2_xs_id>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_iq1_s_tensor_f32")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_iq1_s, QK_NL, dq_iq1_s_id>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_mxfp4_tensor_f32")]]
 kernel void hf2q_mul_mm_id_tensor_impl<block_mxfp4, 2, dq_mxfp4_id>(
     constant GgmlMatmulIdMmTensor_MmParams &,
@@ -2107,6 +2190,24 @@ kernel void hf2q_mul_mm_id_tensor_impl<block_iq3_xxs, QK_NL, dq_iq3_xxs_id, true
 
 template [[host_name("kernel_mul_mm_id_iq2_s_tensor_f32_c")]]
 kernel void hf2q_mul_mm_id_tensor_impl<block_iq2_s, QK_NL, dq_iq2_s_id, true>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_iq3_s_tensor_f32_c")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_iq3_s, QK_NL, dq_iq3_s_id, true>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_iq2_xs_tensor_f32_c")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_iq2_xs, QK_NL, dq_iq2_xs_id, true>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_iq1_s_tensor_f32_c")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_iq1_s, QK_NL, dq_iq1_s_id, true>(
     constant GgmlMatmulIdMmTensor_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
