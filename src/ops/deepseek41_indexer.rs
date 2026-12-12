@@ -15,6 +15,8 @@ pub const DEEPSEEK41_INDEXER_TOP_K: usize = 512;
 pub const DEEPSEEK41_INDEXER_SCORE_KERNEL: &str = "deepseek41_indexer_score_bf16";
 pub const DEEPSEEK41_INDEXER_SCORE_RNE_KERNEL: &str = "deepseek41_indexer_score_rne_bf16";
 pub const DEEPSEEK41_INDEXER_SCORE_MMA_KERNEL: &str = "deepseek41_indexer_score_mma_bf16";
+pub const DEEPSEEK41_SERVED_INDEX_DECODE: &str = "deepseek41_served_index_decode";
+pub const DEEPSEEK41_SERVED_INDEX_PREFILL: &str = "deepseek41_served_index_prefill";
 pub const DEEPSEEK41_INDEXER_TOPK_BLOCK_KERNEL: &str = "deepseek41_indexer_topk_block_i32";
 pub const DEEPSEEK41_INDEXER_TOPK_MERGE_KERNEL: &str = "deepseek41_indexer_topk_merge_i32";
 pub const DEEPSEEK41_INDEXER_TOPK_FINALIZE_KERNEL: &str = "deepseek41_indexer_topk_finalize_i32";
@@ -26,6 +28,8 @@ const TOPK_MERGE_THREADS: u64 = 256;
 
 pub static DEEPSEEK41_INDEXER_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_indexer.metal");
+pub static DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE: &str =
+    include_str!("../shaders/deepseek41_served_index.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(
@@ -39,6 +43,14 @@ pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(
         DEEPSEEK41_INDEXER_SCORE_MMA_KERNEL,
         DEEPSEEK41_INDEXER_SHADER_SOURCE,
+    );
+    registry.register_source(
+        DEEPSEEK41_SERVED_INDEX_DECODE,
+        DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE,
+    );
+    registry.register_source(
+        DEEPSEEK41_SERVED_INDEX_PREFILL,
+        DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE,
     );
     registry.register_source(
         DEEPSEEK41_INDEXER_TOPK_BLOCK_KERNEL,
@@ -289,6 +301,50 @@ pub fn dispatch_deepseek41_indexer_into_bf16(
     )
 }
 
+/// M5 served scoring with BF16 queries and keys and already scaled F32 weights.
+/// Dots, ReLU, weighted contributions and totals stay in F32. Decode (1..=6
+/// queries) reduces four head partitions; prefill adds heads in order.
+///
+/// Like [`dispatch_deepseek41_indexer_into_bf16`], leaves all causal scores
+/// in `scratch` (future or nonfinite scores are `-inf`) and writes the top
+/// 512 in position order, including `offset`, with `-1` padding.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_indexer_into_served(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    topk_scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    output_row_stride: usize,
+    output_column_offset: usize,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    let kernel = if params.query_len <= 6 {
+        DEEPSEEK41_SERVED_INDEX_DECODE
+    } else {
+        DEEPSEEK41_SERVED_INDEX_PREFILL
+    };
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        topk_scratch,
+        output,
+        output_row_stride,
+        output_column_offset,
+        params,
+        kernel,
+    )
+}
+
 /// Encode the indexer with the same half-staged simdgroup-MMA arithmetic
 /// used by the reference Metal lightning-indexer kernel.
 ///
@@ -423,7 +479,41 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         query_tiles::physical_range(output)?,
     ])?;
 
-    let score_pipeline = registry.get_pipeline(score_kernel, device.metal_device())?;
+    let metal = device.metal_device();
+    let served = matches!(
+        score_kernel,
+        DEEPSEEK41_SERVED_INDEX_DECODE | DEEPSEEK41_SERVED_INDEX_PREFILL
+    );
+    if served && !metal.name().starts_with("Apple M5") {
+        return Err(MlxError::InvalidArgument(
+            "deepseek41_indexer: served scores require M5 tensor register layout".into(),
+        ));
+    }
+    let (groups_x, groups_y, threads) = match score_kernel {
+        // Four SIMD groups stream disjoint sets of 16 keys, reusing Q
+        // across iterations for long contexts.
+        DEEPSEEK41_SERVED_INDEX_DECODE => (queries, kv_len.div_ceil(64).min(256), 128),
+        DEEPSEEK41_SERVED_INDEX_PREFILL => {
+            let rows = if queries <= 16 { 16 } else { 32 };
+            (queries.div_ceil(rows), kv_len.div_ceil(32), 2 * rows as u64)
+        }
+        _ => (
+            kv_len.div_ceil(SCORE_KEYS_PER_GROUP),
+            queries.div_ceil(SCORE_QUERIES_PER_GROUP),
+            SCORE_THREADS,
+        ),
+    };
+    let score_pipeline = registry.get_pipeline(score_kernel, metal)?;
+    if served
+        && (score_pipeline.thread_execution_width() != 32
+            || score_pipeline.max_total_threads_per_threadgroup() < threads
+            || score_pipeline.static_threadgroup_memory_length()
+                > metal.max_threadgroup_memory_length())
+    {
+        return Err(MlxError::InvalidArgument(
+            "deepseek41_indexer: unsupported served score threadgroup geometry".into(),
+        ));
+    }
     encoder.set_op_kind(CapturedOpKind::Other);
     let score_params = DeepSeek41IndexerParams {
         batch: 1,
@@ -446,12 +536,8 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
                     (3, KernelArg::Buffer(weights)),
                     (4, KernelArg::Buffer(scratch)),
                 ],
-                MTLSize::new(
-                    kv_len.div_ceil(SCORE_KEYS_PER_GROUP) as u64,
-                    queries.div_ceil(SCORE_QUERIES_PER_GROUP) as u64,
-                    1,
-                ),
-                MTLSize::new(SCORE_THREADS, 1, 1),
+                MTLSize::new(groups_x as u64, groups_y as u64, 1),
+                MTLSize::new(threads, 1, 1),
             );
         };
     if batch == 1 {

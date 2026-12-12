@@ -1,4 +1,4 @@
-//! Served DeepSeek-V4.1 and DSpark router and expert activation.
+//! Served DeepSeek-V4.1 and DSpark routing, expert activation and reduction.
 //!
 //! These dispatches use the served arithmetic, not the diagnostic model's
 //! softplus or SiLU. Callers order dependent dispatches and check the sticky
@@ -16,12 +16,18 @@ const GATE_F32: &str = "deepseek41_served_route_gate_f32";
 const GATE_BF16: &str = "deepseek41_served_route_gate_bf16";
 const SELECT: &str = "deepseek41_served_route_select";
 const SWIGLU: &str = "deepseek41_served_route_swiglu";
+const SWIGLU_RAW: &str = "deepseek41_served_route_swiglu_raw";
+const REDUCE: &str = "deepseek41_served_route_reduce";
 pub const DEEPSEEK41_SERVED_ROUTE_KERNELS: [&str; 4] = [GATE_F32, GATE_BF16, SELECT, SWIGLU];
+pub const DEEPSEEK41_SERVED_RAW_EXPERT_KERNELS: [&str; 2] = [SWIGLU_RAW, REDUCE];
 pub static DEEPSEEK41_SERVED_ROUTE_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_route.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_SERVED_ROUTE_KERNELS {
+    for name in DEEPSEEK41_SERVED_ROUTE_KERNELS
+        .into_iter()
+        .chain(DEEPSEEK41_SERVED_RAW_EXPERT_KERNELS)
+    {
         registry.register_source(name, DEEPSEEK41_SERVED_ROUTE_SHADER_SOURCE);
     }
 }
@@ -183,6 +189,48 @@ pub fn dispatch_deepseek41_served_swiglu(
     shape: DeepSeek41Shape,
     rows: usize,
 ) -> Result<()> {
+    swiglu(
+        encoder, registry, device, gate, up, selected_weights, output, invalid_status, shape, rows,
+        SWIGLU,
+    )
+}
+
+/// Like [`dispatch_deepseek41_served_swiglu`], but read raw F32 projections
+/// `[rows, intermediate]` and round each gate and up to BF16 before clamping.
+/// A nonfinite after this conversion also rejects the whole activation row.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_swiglu_raw(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    gate: &MlxBuffer,
+    up: &MlxBuffer,
+    selected_weights: Option<&MlxBuffer>,
+    output: &MlxBuffer,
+    invalid_status: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+) -> Result<()> {
+    swiglu(
+        encoder, registry, device, gate, up, selected_weights, output, invalid_status, shape, rows,
+        SWIGLU_RAW,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swiglu(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    gate: &MlxBuffer,
+    up: &MlxBuffer,
+    selected_weights: Option<&MlxBuffer>,
+    output: &MlxBuffer,
+    invalid_status: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+    kernel: &str,
+) -> Result<()> {
     check_rows(rows)?;
     let width = shape.intermediate_dim();
     let layout = [rows, width];
@@ -195,7 +243,7 @@ pub fn dispatch_deepseek41_served_swiglu(
     let outputs = [validate(output, DType::F32, &layout, true)?, status];
     let reads = [g, u, w.unwrap_or(g)];
     let inputs = &reads[..2 + usize::from(w.is_some())];
-    let pass = pipeline(registry, device, SWIGLU, 256, inputs, &outputs)?;
+    let pass = pipeline(registry, device, kernel, 256, inputs, &outputs)?;
     if encoder.is_capturing() {
         let reads = inputs.iter().copied().chain([status]).collect();
         encoder.set_pending_buffer_ranges(reads, outputs.to_vec());
@@ -213,6 +261,52 @@ pub fn dispatch_deepseek41_served_swiglu(
         ],
         MTLSize::new(rows as u64, 1, 1),
         MTLSize::new(256, 1, 1),
+    );
+    Ok(())
+}
+
+/// Combine raw F32 down projections `[rows, top_k, hidden]` in router slot
+/// order. Weights must already have been applied to the activations. Round
+/// each projection to BF16, sum in F32, add BF16-rounded F32 `shared` last,
+/// and round to BF16 in F32 `output`. Both matrices are `[rows, hidden]`.
+/// Nonfinite inputs or rounded results zero the affected row and OR bit zero
+/// into caller-owned U32 `invalid_status` `[1]`. Validate IDs upstream.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_reduce(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    routed: &MlxBuffer,
+    shared: &MlxBuffer,
+    output: &MlxBuffer,
+    invalid_status: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+) -> Result<()> {
+    check_rows(rows)?;
+    let (h, k) = (shape.hidden_dim(), shape.top_k());
+    let inputs = [
+        validate(routed, DType::F32, &[rows, k, h], false)?,
+        validate(shared, DType::F32, &[rows, h], false)?,
+    ];
+    let status = validate(invalid_status, DType::U32, &[1], true)?;
+    let outputs = [validate(output, DType::F32, &[rows, h], true)?, status];
+    let pass = pipeline(registry, device, REDUCE, 512, &inputs, &outputs)?;
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![inputs[0], inputs[1], status], outputs.to_vec());
+    }
+    let dims = [h as u32, k as u32];
+    encoder.encode_threadgroups_with_args(
+        pass,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&dims))),
+            (1, KernelArg::Buffer(routed)),
+            (2, KernelArg::Buffer(shared)),
+            (3, KernelArg::Buffer(output)),
+            (4, KernelArg::Buffer(invalid_status)),
+        ],
+        MTLSize::new(rows as u64, 1, 1),
+        MTLSize::new(512, 1, 1),
     );
     Ok(())
 }

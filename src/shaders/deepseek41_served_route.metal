@@ -63,6 +63,17 @@ inline Winner best_of_simd(float value, uint id) {
     float highest = simd_max(value);
     return {highest, simd_min(value == highest ? id : UINT_MAX)};
 }
+
+template<uint Groups>
+inline bool reject_row(bool bad, threadgroup uint *faults, device atomic_uint *invalid,
+                       uint tid, uint group, uint lane) {
+    const bool group_bad = simd_any(bad);
+    if (lane == 0) faults[group] = uint(group_bad);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool reject = simd_any(lane < Groups && faults[lane] != 0);
+    if (reject && tid == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    return reject;
+}
 } // namespace ds41_served_route
 
 kernel void deepseek41_served_route_select(
@@ -129,7 +140,8 @@ kernel void deepseek41_served_route_select(
     }
 }
 
-kernel void deepseek41_served_route_swiglu(
+template<bool Raw>
+kernel void deepseek41_served_route_swiglu_impl(
         constant uint2 &dims [[buffer(0)]],
         device const float *gate [[buffer(1)]],
         device const float *up [[buffer(2)]],
@@ -150,7 +162,8 @@ kernel void deepseek41_served_route_swiglu(
     for (uint part = 0; part < 9; ++part) {
         if (part * 256 < width) {
             const ulong index = base + part * 256;
-            const float a = gate[index], b = up[index];
+            const float a = Raw ? float(bfloat(gate[index])) : gate[index];
+            const float b = Raw ? float(bfloat(up[index])) : up[index];
             const float g = min(a, 10.0f);
             const float u = clamp(b, -10.0f, 10.0f);
             const float tail = precise::divide(1.0f, 1.0f + precise::exp(abs(g)));
@@ -160,13 +173,56 @@ kernel void deepseek41_served_route_swiglu(
         }
     }
     threadgroup uint faults[8];
-    const bool group_bad = simd_any(bad);
-    if (lane == 0) faults[group] = uint(group_bad);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const bool reject = simd_any(lane < 8 && faults[lane] != 0);
-    if (reject && tid == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    const bool reject = ds41_served_route::reject_row<8>(bad, faults, invalid, tid, group, lane);
     #pragma clang loop unroll(full)
     for (uint part = 0; part < 9; ++part) {
         if (part * 256 < width) output[base + part * 256] = reject ? 0.0f : values[part];
+    }
+}
+
+template [[host_name("deepseek41_served_route_swiglu")]]
+kernel void deepseek41_served_route_swiglu_impl<false>(
+    constant uint2 &, device const float *, device const float *, device const float *,
+    device float *, device atomic_uint *, uint, uint, uint, uint);
+template [[host_name("deepseek41_served_route_swiglu_raw")]]
+kernel void deepseek41_served_route_swiglu_impl<true>(
+    constant uint2 &, device const float *, device const float *, device const float *,
+    device float *, device atomic_uint *, uint, uint, uint, uint);
+
+kernel void deepseek41_served_route_reduce(
+        constant uint2 &dims [[buffer(0)]],
+        device const float *routed [[buffer(1)]],
+        device const float *shared [[buffer(2)]],
+        device float *output [[buffer(3)]],
+        device atomic_uint *invalid [[buffer(4)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint width = dims.x, k = dims.y;
+    const ulong base = ulong(row) * width;
+    // One group owns all 5120 (or 1024) features so any fault can reject
+    // the entire row without staging the result in device memory.
+    float values[10];
+    bool bad = false;
+    #pragma clang loop unroll(full)
+    for (uint part = 0; part < 10; ++part) {
+        const uint col = part * 512 + tid;
+        if (col < width) {
+            float sum = 0.0f;
+            for (uint slot = 0; slot < k; ++slot) {
+                sum += float(bfloat(routed[base * k + slot * width + col]));
+            }
+            // Only additions follow the loads, so nonfinites propagate.
+            values[part] = float(bfloat(sum + shared[base + col]));
+            bad |= !isfinite(values[part]);
+        }
+    }
+    threadgroup uint faults[16];
+    const bool reject = ds41_served_route::reject_row<16>(bad, faults, invalid, tid, group, lane);
+    #pragma clang loop unroll(full)
+    for (uint part = 0; part < 10; ++part) {
+        const uint col = part * 512 + tid;
+        if (col < width) output[base + col] = reject ? 0.0f : values[part];
     }
 }
