@@ -61,9 +61,11 @@ kernel void deepseek41_served_hc_split(
         ushort lane [[thread_index_in_simdgroup]]) {
     constexpr float eps = 1.0e-6f;
     const ushort id = lane < 16 ? lane + 8 : lane & 7;
+    // Match the served sigmoid and Sinkhorn exponentials. Keep the FMA
+    // above the split and the ordered sums independent of that choice.
     const float z = fma(mix[ulong(row) * 24 + id], scale[min(2u, uint(id / 4))], bias[id]);
     if (lane >= 16 && lane < 24) {
-        const float prob = 1.0f / (1.0f + metal::exp(-z));
+        const float prob = 1.0f / (1.0f + metal::fast::exp(-z));
         const ulong index = ulong(row) * 4 + (id & 3);
         if (id < 4) pre[index] = prob + eps;
         else post[index] = 2.0f * prob;
@@ -71,7 +73,7 @@ kernel void deepseek41_served_hc_split(
     const ushort horizontal = lane & 12, vertical = lane & 3;
     float mx = simd_shuffle(z, horizontal);
     for (ushort j = 1; j < 4; ++j) mx = max(mx, simd_shuffle(z, ushort(horizontal + j)));
-    float v = metal::exp(z - mx);
+    float v = metal::fast::exp(z - mx);
     v = v / served_hc_sum(v, horizontal, 1) + eps;
     for (ushort i = 0; i < 20; ++i) {
         if (i) v /= served_hc_sum(v, horizontal, 1) + eps;

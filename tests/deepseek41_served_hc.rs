@@ -109,4 +109,20 @@ fn served_coefficients_and_lagged_expansion() {
             }
         }
     }
+
+    // One row of asymmetric biases, with zero mix. The served reference
+    // rounds differently from precise exp at both nonlinear boundaries.
+    let zero = fill(&[1, 24], |_| 0.);
+    let bias = fill(&[24], |i| (((13 * i + 11) % 37) as f32 - 19.) * 0.25);
+    let pre = alloc(&[1, 4]);
+    let post = alloc(&[1, 4]);
+    let comb = alloc(&[1, 4, 4]);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_served_hc_split_sinkhorn(
+        &mut e, &mut reg, &d, &zero, &scale, &bias, &pre, &post, &comb, 1,
+    )
+    .unwrap();
+    e.commit_and_wait().unwrap();
+    assert_eq!(f(&pre)[2].to_bits(), 0x3c0c_8cc8);
+    assert_eq!(f(&comb)[0].to_bits(), 0x3ba2_cd04);
 }
