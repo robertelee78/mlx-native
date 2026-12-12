@@ -115,3 +115,73 @@ kernel void deepseek41_served_hc_expand(
         out[(first+k) * width + pos.x] = float(bfloat(fma(y, post[first+k], acc[k])));
     }
 }
+
+// Short target rows: a SIMD partial covers all four streams across 256
+// attention channels or 128 FFN channels. Reduce the 20 or 40 partials
+// with a second SIMD fold, not the prefill path's serial reduction.
+kernel void deepseek41_served_hc_decode_dot(
+        constant ServedHcTile &p [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const float *w [[buffer(2)]],
+        device float *mix [[buffer(3)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 sums[40];
+    const uint width = p.width; // adjacent channels per stream and thread
+    const uint groups = 5120 / (32 * width);
+    for (uint t = tid; t < groups * 32; t += 640) {
+        float dot = 0, energy = 0;
+        for (uint stream = 0; stream < 4; ++stream) {
+            const uint first = stream * 5120 + t * width;
+            for (uint j = 0; j < width; ++j) {
+                const float u = x[tile.y * 20480 + first + j];
+                dot = fma(u, w[tile.x * 20480 + first + j], dot);
+                energy = fma(u, u, energy);
+            }
+        }
+        const float2 pair = simd_sum(float2(dot, energy));
+        if (lane == 0) sums[t / 32] = pair;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float2 pair = lane < groups ? sums[lane] : float2(0);
+        if (lane + 32 < groups) pair += sums[lane + 32];
+        pair = simd_sum(pair);
+        if (lane == 0) mix[tile.y * 24 + tile.x] = pair.x * precise::rsqrt(pair.y / 20480.f + p.epsilon);
+    }
+}
+
+// One quad per FFN matrix. Keep serial row sums, tree column sums.
+kernel void deepseek41_served_hc_decode_split(
+        device const float *mix [[buffer(0)]],
+        device const float *scale [[buffer(1)]],
+        device const float *bias [[buffer(2)]],
+        device float *pre [[buffer(3)]],
+        device float *post [[buffer(4)]],
+        device float *comb [[buffer(5)]],
+        uint row [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (lane >= 4) return;
+    constexpr float eps = 1.0e-6f;
+    const ulong start = ulong(row) * 24;
+    const ulong offset = ulong(row) * 4 + lane;
+    const float a = fma(mix[start + lane], scale[0], bias[lane]);
+    const float b = fma(mix[start + 4 + lane], scale[1], bias[4 + lane]);
+    pre[offset] = 1.f / (1.f + fast::exp(-a)) + eps;
+    post[offset] = 2.f / (1.f + fast::exp(-b));
+    float4 v;
+    for (ushort i = 0; i < 4; ++i) {
+        const ushort at = 8 + 4 * lane + i;
+        v[i] = fma(mix[start + at], scale[2], bias[at]);
+    }
+    const float peak = max(max(v.x, v.y), max(v.z, v.w));
+    v = fast::exp(v - peak);
+    v = v / (v.x + v.y + v.z + v.w) + eps;
+    for (ushort i = 0; i < 20; ++i) {
+        if (i) v /= v.x + v.y + v.z + v.w + eps;
+        v /= quad_sum(v) + eps;
+    }
+    for (ushort i = 0; i < 4; ++i) comb[4 * offset + i] = v[i];
+}

@@ -11,13 +11,14 @@ fn bf(x: f32) -> f32 {
 fn scale_is_applied_to_rounded_normalized_values() {
     let d = MlxDevice::new().unwrap();
     let mut reg = KernelRegistry::new();
-    for (width, mode) in [
-        (512, ServedNorm::Strided),
-        (5120, ServedNorm::Strided),
-        (1280, ServedNorm::Decode),
-        (5120, ServedNorm::Decode),
-        (1280, ServedNorm::Matrix),
-        (5120, ServedNorm::Matrix),
+    for (width, mode, ffn) in [
+        (5120, ServedNorm::Decode, true),
+        (512, ServedNorm::Strided, false),
+        (5120, ServedNorm::Strided, false),
+        (1280, ServedNorm::Decode, false),
+        (5120, ServedNorm::Decode, false),
+        (1280, ServedNorm::Matrix, false),
+        (5120, ServedNorm::Matrix, false),
     ] {
         let rows = 3;
         let matrix = || {
@@ -46,7 +47,14 @@ fn scale_is_applied_to_rounded_normalized_values() {
             };
         }
         let mut e = d.command_encoder().unwrap();
-        dispatch_deepseek41_served_norm(&mut e, &mut reg, &d, &x, &w, &y, 1e-6, mode).unwrap();
+        if ffn {
+            mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_ffn_norm(
+                &mut e, &mut reg, &d, &x, &w, &y, 1e-6,
+            )
+            .unwrap();
+        } else {
+            dispatch_deepseek41_served_norm(&mut e, &mut reg, &d, &x, &w, &y, 1e-6, mode).unwrap();
+        }
         e.commit_and_wait().unwrap();
         let mut sensitive = false;
         for (input, actual) in x

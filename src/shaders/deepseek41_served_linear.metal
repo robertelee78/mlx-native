@@ -14,13 +14,16 @@ inline float ds41_linear_round(float value) {
 // Each fragment lies wholly inside one 32-value power-of-two scale block.
 // With the scale already in w, keep the same fragment boundaries and fold
 // order. Packed loads also admit views starting on a single float boundary.
-template<uint Packs, uint Width>
+inline float4 ds41_linear_unpack(packed_float4 w) { return float4(w); }
+inline float4 ds41_linear_unpack(packed_ushort4 w) { return as_type<float4>(uint4(ushort4(w)) << 16); }
+
+template<uint Packs, uint Width, typename W>
 inline void ds41_linear_fragment(device const packed_float4 *x,
-                                 device const packed_float4 *w,
+                                 device const W *w,
                                  uint rows, thread float (&acc)[6]) {
     float4 weights[Packs];
     #pragma unroll
-    for (uint p = 0; p < Packs; ++p) weights[p] = float4(w[p]);
+    for (uint p = 0; p < Packs; ++p) weights[p] = ds41_linear_unpack(w[p]);
     #pragma unroll
     for (uint r = 0; r < 6; ++r) {
         if (r < rows) {
@@ -38,10 +41,11 @@ inline void ds41_linear_fragment(device const packed_float4 *x,
 
 // Q-A and KV: twenty independent 256-element sums per column. The last
 // fold is serial in ascending K, not a second SIMD reduction.
-kernel void deepseek41_served_linear_input(
+template<typename W, bool Narrow>
+kernel void ds41_linear_input(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
-        device const packed_float4 *w [[buffer(2)]],
+        device const W *w [[buffer(2)]],
         device float *out [[buffer(3)]],
         uint column [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
@@ -61,9 +65,22 @@ kernel void deepseek41_served_linear_input(
     if (tid < dims.rows) {
         float sum = 0.0f;
         for (uint i = 0; i < 20; ++i) sum += partial[tid][i];
-        out[tid * dims.columns + column] = ds41_linear_round(sum);
+        out[tid * dims.columns + column] = Narrow ? ds41_linear_round(sum) : sum;
     }
 }
+
+template [[host_name("deepseek41_served_linear_input")]]
+kernel void ds41_linear_input<packed_float4, true>(
+    constant DS41ServedLinearDims &, device const packed_float4 *,
+    device const packed_float4 *, device float *, uint, uint, uint);
+template [[host_name("deepseek41_served_linear_control")]]
+kernel void ds41_linear_input<packed_ushort4, true>(
+    constant DS41ServedLinearDims &, device const packed_float4 *,
+    device const packed_ushort4 *, device float *, uint, uint, uint);
+template [[host_name("deepseek41_served_linear_pool")]]
+kernel void ds41_linear_input<packed_ushort4, false>(
+    constant DS41ServedLinearDims &, device const packed_float4 *,
+    device const packed_ushort4 *, device float *, uint, uint, uint);
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.

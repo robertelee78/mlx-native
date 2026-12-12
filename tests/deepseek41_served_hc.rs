@@ -50,66 +50,77 @@ fn served_coefficients_and_lagged_expansion() {
     let comb = alloc(&[R, 4, 4]);
     let update = alloc(&[R, D]);
     let out = alloc(&[R, 4, D]);
-    let mut e = d.command_encoder().unwrap();
-    dispatch_served_hc_dot(&mut e, &mut reg, &d, &x, &w, &mixes, 1e-6).unwrap();
-    dispatch_served_hc_split_sinkhorn(
-        &mut e, &mut reg, &d, &mixes, &scale, &bias, &pre, &post, &comb, R as u32,
-    )
-    .unwrap();
-    dispatch_served_hc_pre(&mut e, &mut reg, &d, &x, &pre, &update, R as u32, D as u32).unwrap();
-    dispatch_served_hc_post(
-        &mut e, &mut reg, &d, &update, &x, &post, &comb, &out, R as u32, D as u32,
-    )
-    .unwrap();
-    e.commit_and_wait().unwrap();
     fn f(x: &MlxBuffer) -> &[f32] {
         x.as_slice().unwrap()
     }
-    for r in 0..R {
-        let mut z = [0.; 24];
-        for i in 0..24 {
-            let m = f(&x)[r * 4 * D + i * 3] * 0.5 / (7.5f32 + 1e-6).sqrt();
-            assert!((m - f(&mixes)[r * 24 + i]).abs() < 1e-6);
-            z[i] = m.mul_add(f(&scale)[(i / 4).min(2)], f(&bias)[i]);
+    for decode in [None, Some(false), Some(true)] {
+        let mut e = d.command_encoder().unwrap();
+        if let Some(ffn) = decode {
+            dispatch_served_hc_decode_dot(&mut e, &mut reg, &d, &x, &w, &mixes, 1e-6, ffn).unwrap();
+        } else {
+            dispatch_served_hc_dot(&mut e, &mut reg, &d, &x, &w, &mixes, 1e-6).unwrap();
         }
-        let mut a = [0f32; 16];
-        for i in 0..4 {
-            let p = 1. / (1. + (-z[i]).exp()) + 1e-6;
-            let q = 2. / (1. + (-z[4 + i]).exp());
-            assert!((f(&pre)[4 * r + i] - p).abs() < 1e-6);
-            assert!((f(&post)[4 * r + i] - q).abs() < 1e-6);
-            let row = &z[8 + 4 * i..12 + 4 * i];
-            let sum: f32 = row.iter().map(|v| v.exp()).sum();
-            for j in 0..4 {
-                a[4 * i + j] = row[j].exp() / sum + 1e-6;
+        let split = if decode == Some(true) {
+            dispatch_served_hc_ffn_split
+        } else {
+            dispatch_served_hc_split_sinkhorn
+        };
+        split(
+            &mut e, &mut reg, &d, &mixes, &scale, &bias, &pre, &post, &comb, R as u32,
+        )
+        .unwrap();
+        dispatch_served_hc_pre(&mut e, &mut reg, &d, &x, &pre, &update, R as u32, D as u32)
+            .unwrap();
+        dispatch_served_hc_post(
+            &mut e, &mut reg, &d, &update, &x, &post, &comb, &out, R as u32, D as u32,
+        )
+        .unwrap();
+        e.commit_and_wait().unwrap();
+        for r in 0..R {
+            let mut z = [0.; 24];
+            for i in 0..24 {
+                let m = f(&x)[r * 4 * D + i * 3] * 0.5 / (7.5f32 + 1e-6).sqrt();
+                assert!((m - f(&mixes)[r * 24 + i]).abs() < 1e-6);
+                z[i] = m.mul_add(f(&scale)[(i / 4).min(2)], f(&bias)[i]);
             }
-        }
-        for step in 0..39 {
-            for k in 0..4 {
-                let at = |j: usize| if step % 2 == 0 { 4 * j + k } else { 4 * k + j };
-                let sum = (0..4).map(|j| a[at(j)]).sum::<f32>() + 1e-6;
+            let mut a = [0f32; 16];
+            for i in 0..4 {
+                let p = 1. / (1. + (-z[i]).exp()) + 1e-6;
+                let q = 2. / (1. + (-z[4 + i]).exp());
+                assert!((f(&pre)[4 * r + i] - p).abs() < 1e-6);
+                assert!((f(&post)[4 * r + i] - q).abs() < 1e-6);
+                let row = &z[8 + 4 * i..12 + 4 * i];
+                let sum: f32 = row.iter().map(|v| v.exp()).sum();
                 for j in 0..4 {
-                    a[at(j)] /= sum;
+                    a[4 * i + j] = row[j].exp() / sum + 1e-6;
+                }
+            }
+            for step in 0..39 {
+                for k in 0..4 {
+                    let at = |j: usize| if step % 2 == 0 { 4 * j + k } else { 4 * k + j };
+                    let sum = (0..4).map(|j| a[at(j)]).sum::<f32>() + 1e-6;
+                    for j in 0..4 {
+                        a[at(j)] /= sum;
+                    }
+                }
+            }
+            for (v, b) in a.iter().zip(&f(&comb)[16 * r..]) {
+                assert!((v - b).abs() < 1e-6);
+            }
+            for col in 0..D {
+                let row = |i: usize| f(&x)[(r * 4 + i) * D + col];
+                let u = bf((0..4).fold(0., |s, i| row(i).mul_add(f(&pre)[4 * r + i], s)));
+                assert_eq!(f(&update)[r * D + col], u);
+                for j in 0..4 {
+                    let v = (0..4).fold(0., |s, i| row(i).mul_add(f(&comb)[16 * r + i * 4 + j], s));
+                    assert_eq!(
+                        f(&out)[(4 * r + j) * D + col],
+                        bf(u.mul_add(f(&post)[4 * r + j], v))
+                    );
                 }
             }
         }
-        for (v, b) in a.iter().zip(&f(&comb)[16 * r..]) {
-            assert!((v - b).abs() < 1e-6);
-        }
-        for col in 0..D {
-            let row = |i: usize| f(&x)[(r * 4 + i) * D + col];
-            let u = bf((0..4).fold(0., |s, i| row(i).mul_add(f(&pre)[4 * r + i], s)));
-            assert_eq!(f(&update)[r * D + col], u);
-            for j in 0..4 {
-                let v = (0..4).fold(0., |s, i| row(i).mul_add(f(&comb)[16 * r + i * 4 + j], s));
-                assert_eq!(
-                    f(&out)[(4 * r + j) * D + col],
-                    bf(u.mul_add(f(&post)[4 * r + j], v))
-                );
-            }
-        }
     }
-
     // One row of asymmetric biases, with zero mix. The served reference
     // rounds differently from precise exp at both nonlinear boundaries.
     let zero = fill(&[1, 24], |_| 0.);

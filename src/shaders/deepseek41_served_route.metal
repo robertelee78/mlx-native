@@ -39,6 +39,34 @@ kernel void deepseek41_served_route_gate<bfloat>(
     constant uint2 &, device const float *, device const bfloat *, device float *,
     uint2, uint, uint);
 
+// Short Flash router. Each adjacent SIMD pair owns a single expert;
+// combining the two K halves before the SIMD fold changes biased ties.
+kernel void deepseek41_served_route_decode_gate(
+        constant uint2 &dims [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const bfloat *weight [[buffer(2)]],
+        device float *logits [[buffer(3)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[8];
+    const uint expert = 4 * tile.x + group / 2;
+    const uint start = (group % 2) * 2560 + lane * 8;
+    float dot = 0;
+    for (uint block = 0; block < 2560; block += 256) {
+        for (uint i = 0; i < 8; ++i) {
+            const uint k = start + block + i;
+            dot = fma(x[tile.y * 5120 + k], float(weight[expert * 5120 + k]), dot);
+        }
+    }
+    const float sum = simd_sum(dot);
+    if (lane == 0) partial[group] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0 && group % 2 == 0) {
+        logits[tile.y * dims.y + expert] = partial[group] + partial[group + 1];
+    }
+}
+
 namespace ds41_served_route {
 // For ordinary logits the rounding of 1 + tail BEFORE log is observable
 // in top-k ties. Only the small-tail branch avoids this addition.

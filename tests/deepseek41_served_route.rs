@@ -459,3 +459,31 @@ fn negative_router_logits_keep_the_served_normalized_weights() {
     }
     assert_eq!(invalid.as_slice::<u32>().unwrap(), &[0x80]);
 }
+
+#[test]
+fn short_main_gate_cancels_only_after_the_two_halves_are_folded() {
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let shape = DeepSeek41Shape::Main;
+    let (h, e) = (shape.hidden_dim(), shape.experts());
+    let mut w = buffer(&d, DType::BF16, &[e, h]);
+    for row in w.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(h) {
+        row.fill(bf16::ZERO);
+        row[0] = bf16::from_f32(67_108_864.);
+        row[2560] = -row[0];
+        row[2816] = bf16::ONE;
+    }
+    for (rows, expected) in [(1, 0.), (6, 0.), (7, 1.)] {
+        let mut x = buffer(&d, DType::F32, &[rows, h]);
+        x.as_mut_slice::<f32>().unwrap().fill(1.);
+        let out = buffer(&d, DType::F32, &[rows, e]);
+        let mut enc = d.command_encoder().unwrap();
+        dispatch_deepseek41_served_gate(&mut enc, &mut reg, &d, &x, &w, &out, shape, rows).unwrap();
+        enc.commit_and_wait().unwrap();
+        assert!(out
+            .as_logical_slice::<f32>()
+            .unwrap()
+            .iter()
+            .all(|&v| v == expected));
+    }
+}
