@@ -217,6 +217,10 @@ const BLOCK_IQ3_XXS_BYTES: u32 = 98;
 /// IQ2_S: 256 values, fp16 scale + qs[64] + qh[8] + scales[8].
 const BLOCK_IQ2_S_BYTES: u32 = 82;
 
+const BLOCK_IQ2_XS_BYTES: u32 = 74;
+const BLOCK_IQ1_S_BYTES: u32 = 50;
+const BLOCK_IQ3_S_BYTES: u32 = 110;
+
 // ---- Public types ----
 
 /// GGML quantization type.
@@ -296,6 +300,15 @@ pub enum GgmlType {
     /// Unscaled E4M3, upstream wire 43: one byte per value.
     #[serde(rename = "f8_e4m3")]
     F8_E4M3,
+    /// Wire 17: 256 values, 32 packed grid/sign words and eight scale bytes.
+    #[serde(rename = "iq2_xs")]
+    IQ2_XS,
+    /// Wire 19: 256 ternary grid values with per-group scale and delta.
+    #[serde(rename = "iq1_s")]
+    IQ1_S,
+    /// Wire 21: 256 values, 9-bit grid indices and explicit signs.
+    #[serde(rename = "iq3_s")]
+    IQ3_S,
 }
 
 impl GgmlType {
@@ -319,6 +332,7 @@ impl GgmlType {
             GgmlType::IQ4_NL => QK4_NL,
             GgmlType::IQ4_XS => QK6_K, // super-block size = QK_K = 256
             GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => QK6_K,
+            GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => QK6_K,
             GgmlType::MXFP4 | GgmlType::MXFP8 => 32,
             GgmlType::F8_E4M3 => 1,
         }
@@ -346,6 +360,9 @@ impl GgmlType {
             GgmlType::IQ2_XXS => BLOCK_IQ2_XXS_BYTES,
             GgmlType::IQ3_XXS => BLOCK_IQ3_XXS_BYTES,
             GgmlType::IQ2_S => BLOCK_IQ2_S_BYTES,
+            GgmlType::IQ2_XS => BLOCK_IQ2_XS_BYTES,
+            GgmlType::IQ1_S => BLOCK_IQ1_S_BYTES,
+            GgmlType::IQ3_S => BLOCK_IQ3_S_BYTES,
             GgmlType::MXFP4 => 17,
             GgmlType::MXFP8 => 33,
             GgmlType::F8_E4M3 => 1,
@@ -380,7 +397,10 @@ impl GgmlType {
             // kernel via tests/iq4_xs_metal_parity.rs.
             GgmlType::IQ4_XS => "kernel_mul_mv_iq4_xs_f32",
             // Grid formats have expert-routed kernels only; no dense mv.
-            GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mv" }),
+            GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S
+            | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mv" });
+            }
         })
     }
 
@@ -406,7 +426,10 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_iq4_nl_f32",
             // ADR-033 §Pi 2026-05-22 — Metal mm kernel port pending (Task #16).
-            GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mm" }),
+            GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S
+            | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mm" });
+            }
         })
     }
 
@@ -433,7 +456,10 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_q5_1_tensor_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_iq4_nl_tensor_f32",
             // ADR-033 §Pi 2026-05-22 — Metal tensor mm port pending (Task #16).
-            GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_mm" }),
+            GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S
+            | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_mm" });
+            }
         })
     }
 
@@ -458,7 +484,10 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_q5_1_tensor_v2_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_iq4_nl_tensor_v2_f32",
             // ADR-033 §Pi 2026-05-22 — Metal tensor-v2 mm port pending (Task #16).
-            GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_v2_mm" }),
+            GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S
+            | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => {
+                return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_v2_mm" });
+            }
         })
     }
 }
@@ -731,7 +760,7 @@ pub fn quantized_matmul_ggml_with_policy(
         // MM_ROUTING_THRESHOLD = 8 (the critical decode-time hot
         // path on Qwen MoE expert tensors).
         | GgmlType::IQ4_XS => {}
-        GgmlType::IQ3_XXS | GgmlType::IQ2_S => {
+        GgmlType::IQ3_XXS | GgmlType::IQ2_S | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => {
             return Err(MlxError::UnsupportedGgmlOperation {
                 ggml_type: params.ggml_type,
                 operation: if params.m <= MM_ROUTING_THRESHOLD { "dense_mv" } else { "dense_mm" },
@@ -1144,7 +1173,10 @@ pub(crate) fn quantized_matmul_ggml_broadcast_batched_mm_with_policy(
         )));
     }
     let batch_geometry = GgmlMmBatchGeometry::shared_weight(params.batch)?;
-    if matches!(params.ggml_type, GgmlType::IQ3_XXS | GgmlType::IQ2_S) {
+    if matches!(
+        params.ggml_type,
+        GgmlType::IQ3_XXS | GgmlType::IQ2_S | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S
+    ) {
         return Err(MlxError::UnsupportedGgmlOperation {
             ggml_type: params.ggml_type,
             operation: "dense_mm",
@@ -1884,7 +1916,7 @@ fn validate_mm_for_test(params: &GgmlQuantizedMatmulParams) -> Result<()> {
         | GgmlType::Q6_K
         | GgmlType::Q5_1
         | GgmlType::IQ4_NL => {}
-        GgmlType::IQ3_XXS | GgmlType::IQ2_S => {
+        GgmlType::IQ3_XXS | GgmlType::IQ2_S | GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => {
             return Err(MlxError::UnsupportedGgmlOperation {
                 ggml_type: params.ggml_type,
                 operation: "dense_mm",

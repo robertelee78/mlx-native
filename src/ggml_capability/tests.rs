@@ -395,8 +395,14 @@ fn iq2_xxs_is_expert_only() {
 }
 
 #[test]
-fn n3_iq_formats_admit_v41_experts_without_claiming_dense_kernels() {
-    for ggml_type in [GgmlType::IQ3_XXS, GgmlType::IQ2_S] {
+fn iq_formats_admit_v41_experts_without_claiming_dense_kernels() {
+    for ggml_type in [
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ1_S,
+        GgmlType::IQ3_S,
+    ] {
         for (k, n) in [(5_120, 2_304), (2_304, 5_120)] {
             let matrix_bytes = ggml_matrix_bytes(ggml_type, n, k).unwrap();
             let mut request = dense_request(1, GgmlWorkloadClass::DecodeSingle);

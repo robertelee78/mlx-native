@@ -440,17 +440,22 @@ fn quantized_matmul_type(ggml_type: GgmlType) -> bool {
             | GgmlType::Q5_1
             | GgmlType::IQ4_NL
             | GgmlType::IQ4_XS
-            | GgmlType::IQ2_XXS
-            | GgmlType::IQ3_XXS
-            | GgmlType::IQ2_S
-            | GgmlType::MXFP4
-    )
+    ) || expert_only_type(ggml_type)
 }
 
 /// Block types whose only native kernels are expert-routed (`mv_id`/`mm_id`).
 /// IQ grid formats and MXFP4 ship no dense mv or mm kernel.
 fn expert_only_type(ggml_type: GgmlType) -> bool {
-    matches!(ggml_type, GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S | GgmlType::MXFP4)
+    matches!(
+        ggml_type,
+        GgmlType::IQ2_XXS
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ1_S
+            | GgmlType::IQ3_S
+            | GgmlType::MXFP4
+    )
 }
 
 fn dense_kernel_missing(request: &GgmlCapabilityRequest) -> Option<GgmlCapability> {

@@ -226,6 +226,28 @@ typedef struct {
 static_assert(sizeof(block_iq3_xxs) == 98, "IQ3_XXS block geometry");
 static_assert(sizeof(block_iq2_s) == 82, "IQ2_S block geometry");
 
+// Packed 256-value blocks; consecutive blocks are only two-byte aligned.
+typedef struct {
+    half d;
+    uint8_t qs[QK_K / 4];
+    uint8_t qh[QK_K / 32];
+    uint8_t signs[QK_K / 8];
+    uint8_t scales[QK_K / 64];
+} block_iq3_s;
+typedef struct {
+    half d;
+    uint16_t qs[QK_K / 8];
+    uint8_t scales[QK_K / 32];
+} block_iq2_xs;
+typedef struct {
+    half d;
+    uint8_t qs[QK_K / 8];
+    uint16_t qh[QK_K / 32];
+} block_iq1_s;
+static_assert(sizeof(block_iq3_s) == 110, "IQ3_S block geometry");
+static_assert(sizeof(block_iq2_xs) == 74, "IQ2_XS block geometry");
+static_assert(sizeof(block_iq1_s) == 50, "IQ1_S block geometry");
+
 // BEGIN GENERATED iq_tables
 // Generated from src/quant/iq_tables.rs by tests/iq_tables.rs
 // (MLX_BLESS_IQ_TABLES=1). Do not edit by hand.
@@ -3490,6 +3512,102 @@ kernel void kernel_mul_mv_id_iq2_s_f32(
             dst[output_row * p.ne0 + first_row + row] = total * 0.25f;
     }
 }
+
+// One 32-value sub-block per lane. Each IQ3_S sign byte covers two
+// four-value grids; the eight high index bits share one byte.
+inline float dot_iq32(device const block_iq3_s * xb, int ib, thread const float * y) {
+    const int sc = (xb->scales[ib / 2] >> (4 * (ib % 2))) & 15;
+    const float dl = float(xb->d) * (1 + 2 * sc);
+    const uint8_t qh = xb->qh[ib];
+    float4 sum = 0.f;
+    for (int l = 0; l < 8; ++l) {
+        const int idx = xb->qs[8 * ib + l] | (((qh >> l) & 1) << 8);
+        constant const uint8_t * grid = (constant const uint8_t *)(iq3s_grid + idx);
+        const uint8_t signs = xb->signs[4 * ib + l / 2] >> (4 * (l % 2));
+        for (int j = 0; j < 4; ++j)
+            sum[j] += y[4 * l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+    }
+    return dl * (sum[0] + sum[1] + sum[2] + sum[3]);
+}
+
+inline float dot_iq32(device const block_iq2_xs * xb, int ib, thread const float * y) {
+    const uint8_t sc = xb->scales[ib];
+    const float d = float(xb->d) * 0.25f;
+    float2 sum = 0.f;
+    for (int l = 0; l < 4; ++l) {
+        const uint16_t q = xb->qs[4 * ib + l];
+        constant const uint8_t * grid = (constant const uint8_t *)(iq2xs_grid + (q & 511));
+        const uint8_t signs = ksigns_iq2xs[q >> 9];
+        for (int j = 0; j < 8; ++j)
+            sum[l / 2] += y[8 * l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+    }
+    return d * ((0.5f + (sc & 15)) * sum[0] + (0.5f + (sc >> 4)) * sum[1]);
+}
+
+inline float dot_iq32(device const block_iq1_s * xb, int ib, thread const float * y) {
+    const uint16_t qh = xb->qh[ib];
+    const float dl = float(xb->d) * (1 + 2 * ((qh >> 12) & 7));
+    const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+    float4 sum = 0.f;
+    for (int l = 0; l < 4; ++l) {
+        const int idx = xb->qs[4 * ib + l] | (((qh >> (3 * l)) & 7) << 8);
+        constant const int8_t * grid = (constant const int8_t *)(iq1s_grid + idx);
+        for (int j = 0; j < 8; ++j)
+            sum[l] += y[8 * l + j] * (grid[j] + delta);
+    }
+    return dl * (sum[0] + sum[1] + sum[2] + sum[3]);
+}
+
+// Two independent simdgroups, each reusing its input over four expert rows.
+template <typename block_q>
+kernel void kernel_mul_mv_id_iq_f32_impl(
+    device const char * src0 [[buffer(0)]],
+    device const float * src1 [[buffer(1)]],
+    device float * dst [[buffer(2)]],
+    device const uint * ids [[buffer(3)]],
+    constant GgmlMatvecIdParams & p [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]]
+) {
+    const int output_row = tgpig.y;
+    const int first_row = (tgpig.x * N_SIMDGROUP + sgitg) * N_DST;
+    if (output_row >= p.ne1 || first_row >= p.ne01) return;
+    const uint expert_id = ids[output_row];
+    if (poison_invalid_expert_id(
+            dst, p, expert_id, output_row, first_row, N_DST, tiisg == 0)) return;
+
+    const int nb = p.ne00 / QK_K;
+    device const block_q * x = (device const block_q *)(
+        src0 + uint64_t(expert_id) * p.expert_stride) + uint64_t(first_row) * nb;
+    device const float * y = src1 + (output_row / p.top_k) * p.ne10;
+    float sumf[N_DST] = {0.f};
+    for (int ib32 = tiisg; ib32 < nb * 8; ib32 += N_SIMDWIDTH) {
+        float yl[32];
+        for (int j = 0; j < 32; ++j) yl[j] = y[32 * ib32 + j];
+        for (int row = 0; row < N_DST && first_row + row < p.ne01; ++row)
+            sumf[row] += dot_iq32(x + row * nb + ib32 / 8, ib32 % 8, yl);
+    }
+    for (int row = 0; row < N_DST && first_row + row < p.ne01; ++row) {
+        const float total = simd_sum(sumf[row]);
+        if (tiisg == 0) dst[output_row * p.ne0 + first_row + row] = total;
+    }
+}
+
+template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_iq3_s>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_iq2_xs_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_iq2_xs>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_iq1_s_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_s>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
 
 // ====================================================================
 // Expert-grouped Q4_K gate_up with the moe_swiglu_batch GELU epilogue

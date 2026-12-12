@@ -89,7 +89,10 @@ const GGML_TYPE_Q4_K: u32 = 12;
 const GGML_TYPE_Q5_K: u32 = 13;
 const GGML_TYPE_Q6_K: u32 = 14;
 const GGML_TYPE_IQ2_XXS: u32 = 16;
+const GGML_TYPE_IQ2_XS: u32 = 17;
 const GGML_TYPE_IQ3_XXS: u32 = 18;
+const GGML_TYPE_IQ1_S: u32 = 19;
+const GGML_TYPE_IQ3_S: u32 = 21;
 const GGML_TYPE_IQ2_S: u32 = 22;
 const GGML_TYPE_I16: u32 = 25;
 const GGML_TYPE_IQ4_NL: u32 = 20;
@@ -424,7 +427,10 @@ fn ggml_type_from_u32(id: u32) -> Result<GgmlType> {
         GGML_TYPE_Q5_K => Ok(GgmlType::Q5_K),
         GGML_TYPE_Q6_K => Ok(GgmlType::Q6_K),
         GGML_TYPE_IQ2_XXS => Ok(GgmlType::IQ2_XXS),
+        GGML_TYPE_IQ2_XS => Ok(GgmlType::IQ2_XS),
         GGML_TYPE_IQ3_XXS => Ok(GgmlType::IQ3_XXS),
+        GGML_TYPE_IQ1_S => Ok(GgmlType::IQ1_S),
+        GGML_TYPE_IQ3_S => Ok(GgmlType::IQ3_S),
         GGML_TYPE_IQ2_S => Ok(GgmlType::IQ2_S),
         GGML_TYPE_I16 => Ok(GgmlType::I16),
         GGML_TYPE_IQ4_NL => Ok(GgmlType::IQ4_NL),
@@ -1383,6 +1389,9 @@ fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Re
         GgmlType::IQ2_XXS => dequantize_iq2_xxs(data, output),
         GgmlType::IQ3_XXS => iq::decode_iq3_xxs(data, output),
         GgmlType::IQ2_S => iq::decode_iq2_s(data, output),
+        GgmlType::IQ2_XS => iq::decode_iq2_xs(data, output),
+        GgmlType::IQ1_S => iq::decode_iq1_s(data, output),
+        GgmlType::IQ3_S => iq::decode_iq3_s(data, output),
         GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => microscaling::decode(data, ggml_type, output),
     }
 }
@@ -1752,6 +1761,9 @@ impl GgufFile {
             // ADR-066 N-IQ2XXS — opaque U8 blocks for the expert kernels.
             | GgmlType::IQ2_XXS
             | GgmlType::IQ3_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ1_S
+            | GgmlType::IQ3_S
             | GgmlType::IQ2_S => {
                 // Store raw GGML blocks as a U8 buffer. Where a Metal
                 // quantized-matmul kernel exists for the type, it consumes
@@ -2009,6 +2021,9 @@ fn raw_tensor_dtype(ggml_type: GgmlType) -> DType {
         | GgmlType::IQ4_XS
         | GgmlType::IQ2_XXS
         | GgmlType::IQ3_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ1_S
+        | GgmlType::IQ3_S
         | GgmlType::IQ2_S => DType::U8,
     }
 }

@@ -162,6 +162,9 @@ impl GgmlType {
             GgmlType::IQ2_XXS => "kernel_mul_mv_id_iq2_xxs_f32",
             GgmlType::IQ3_XXS => "kernel_mul_mv_id_iq3_xxs_f32",
             GgmlType::IQ2_S => "kernel_mul_mv_id_iq2_s_f32",
+            GgmlType::IQ2_XS => "kernel_mul_mv_id_iq2_xs_f32",
+            GgmlType::IQ1_S => "kernel_mul_mv_id_iq1_s_f32",
+            GgmlType::IQ3_S => "kernel_mul_mv_id_iq3_s_f32",
         })
     }
 
@@ -196,6 +199,9 @@ impl GgmlType {
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32",
             GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_f32",
             GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_f32",
+            GgmlType::IQ2_XS => "kernel_mul_mm_id_iq2_xs_f32",
+            GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_f32",
+            GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32",
         })
     }
 
@@ -229,6 +235,9 @@ impl GgmlType {
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32",
             GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_tensor_f32",
             GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_tensor_f32",
+            GgmlType::IQ2_XS => "kernel_mul_mm_id_iq2_xs_tensor_f32",
+            GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_tensor_f32",
+            GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32",
         })
     }
 
@@ -249,6 +258,9 @@ impl GgmlType {
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_f32_c",
             GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_f32_c",
             GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_f32_c",
+            GgmlType::IQ2_XS => "kernel_mul_mm_id_iq2_xs_f32_c",
+            GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_f32_c",
+            GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
@@ -274,6 +286,9 @@ impl GgmlType {
             GgmlType::IQ2_XXS => "kernel_mul_mm_id_iq2_xxs_tensor_f32_c",
             GgmlType::IQ3_XXS => "kernel_mul_mm_id_iq3_xxs_tensor_f32_c",
             GgmlType::IQ2_S => "kernel_mul_mm_id_iq2_s_tensor_f32_c",
+            GgmlType::IQ2_XS => "kernel_mul_mm_id_iq2_xs_tensor_f32_c",
+            GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_tensor_f32_c",
+            GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
@@ -1644,6 +1659,7 @@ fn dispatch_id_mv(
         GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => (2u64, 32u64, 2usize),
         // ADR-066 N-IQ2XXS — two simdgroups of 32 lanes, four rows each.
         GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => (32u64, 2u64, 8usize),
+        GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => (32u64, 2u64, 8usize),
         GgmlType::F32
         | GgmlType::F16
         | GgmlType::BF16
@@ -3708,6 +3724,9 @@ fn dispatch_id_mm_with_layout(
         | GgmlType::IQ2_XXS
         | GgmlType::IQ3_XXS
         | GgmlType::IQ2_S
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ1_S
+        | GgmlType::IQ3_S
         | GgmlType::MXFP4 => {}
         other => {
             return Err(MlxError::UnsupportedGgmlOperation {
