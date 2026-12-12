@@ -6,6 +6,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+// Served softmax uses fast exponentials with ordered accumulation.
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 
@@ -184,12 +185,12 @@ inline void pf41_online(threadgroup Prefill41Tile &t, uint sg, uint lane,
             local_max = max(local_max, s[j]);
         }
         const float next = simd_max(local_max);
-        const float alpha = exp(peak[i] - next);
+        const float alpha = metal::fast::exp(peak[i] - next);
         float sum = 0;
         if (lane < 16) {
             for (ushort j = 0; j < 8; ++j) {
                 const uint k = first + (j & 3) + (j >> 2) * 16;
-                const float w = exp(s[j] - next);
+                const float w = metal::fast::exp(s[j] - next);
                 t.prob[h][k] = half(w);
                 sum += w;
             }
@@ -273,10 +274,10 @@ kernel void pf41_attention(
         for (ushort i = 0; i < 4; ++i) peak[i] = simd_max(peak[i]);
         float4 den = 0.f;
         for (uint j = 0; j < tiles * 4; ++j) {
-            logits[j] = exp(logits[j] - peak);
+            logits[j] = metal::fast::exp(logits[j] - peak);
             den += logits[j];
         }
-        for (ushort i = 0; i < 4; ++i) den[i] = simd_sum(den[i]) + exp(sink[i] - peak[i]);
+        for (ushort i = 0; i < 4; ++i) den[i] = simd_sum(den[i]) + metal::fast::exp(sink[i] - peak[i]);
         mass = 1.f / den;
     }
 

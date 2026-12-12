@@ -24,6 +24,8 @@ pub mod deepseek41_served_linear;
 pub mod deepseek41_served_norm;
 pub mod deepseek41_served_phases;
 pub mod deepseek41_served_projection;
+pub mod deepseek41_served_markov;
+pub mod deepseek41_served_qmv;
 pub mod deepseek41_served_route;
 pub mod deepseek41_engram;
 pub mod deepseek41_hc;
