@@ -101,7 +101,7 @@ inline void pf41_vector_qk(const device bfloat *q, const device bfloat *slab,
 inline uint pf41_row(uint lane) { return ((lane >> 2) & 4) | ((lane >> 1) & 3); }
 inline uint pf41_col(uint lane) { return (lane & 8) | ((lane & 1) << 2); }
 
-template<typename T, bool Wide>
+template<typename T, bool Wide, bool Flash>
 inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
                     const device bfloat *slab, const device bfloat *window,
                     threadgroup Prefill41Tile &t, uint tile, uint sg, uint lane) {
@@ -159,7 +159,7 @@ inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
         const uint k = base + ix[0], h = ix[1];
         float value = -INFINITY;
         if (t.slot[k].x) {
-            value = Wide ? float(half(sums[i])) * (32.f * scale) : sums[i] * scale;
+            value = Wide ? float(half(sums[i])) * (32.f * scale) : (Flash ? sums[i] : sums[i] * scale);
             if (!isfinite(value)) {
                 pf41_fail(t, 1u << h);
                 value = -INFINITY;
@@ -174,6 +174,9 @@ inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
 // four consecutive columns, then another four 16 positions further on.
 inline void pf41_online(threadgroup Prefill41Tile &t, uint sg, uint lane,
                         thread float4 &peak, thread float4 &mass) {
+    // The flash path centers unscaled F32 dot products with one FMA.
+    // Rounding before subtracting the maximum can flip half probabilities.
+    constexpr float scale = 0.04419417382415922f;
     const uint first = (lane >> 2) * 32 + (lane & 3) * 4;
     for (ushort i = 0; i < 4; ++i) {
         const uint h = sg * 4 + i;
@@ -182,7 +185,7 @@ inline void pf41_online(threadgroup Prefill41Tile &t, uint sg, uint lane,
         for (ushort j = 0; j < 8; ++j) {
             const uint k = first + (j & 3) + (j >> 2) * 16;
             s[j] = lane < 16 ? t.score[h][k] : -INFINITY;
-            local_max = max(local_max, s[j]);
+            local_max = max(local_max, s[j] * scale);
         }
         const float next = simd_max(local_max);
         const float alpha = metal::fast::exp(peak[i] - next);
@@ -190,7 +193,7 @@ inline void pf41_online(threadgroup Prefill41Tile &t, uint sg, uint lane,
         if (lane < 16) {
             for (ushort j = 0; j < 8; ++j) {
                 const uint k = first + (j & 3) + (j >> 2) * 16;
-                const float w = metal::fast::exp(s[j] - next);
+                const float w = metal::fast::exp(fma(scale, s[j], -next));
                 t.prob[h][k] = half(w);
                 sum += w;
             }
@@ -251,7 +254,7 @@ kernel void pf41_attention(
             if (Wide && (b ? p.k : p.prefix + p.rows) == 1)
                 pf41_vector_qk(q + offset, slab, window, t, b ? 0 : 127, sg, lane);
             else
-                pf41_qk<T, Wide>(p, q + offset, slab, window, t, b, sg, lane);
+                pf41_qk<T, Wide, Flash>(p, q + offset, slab, window, t, b, sg, lane);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     };
