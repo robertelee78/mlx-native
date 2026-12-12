@@ -115,3 +115,27 @@ fn dense_embedding_rejects_out_of_range_token_before_encoding() {
     .expect_err("out-of-range token must fail closed");
     assert!(error.to_string().contains("exceeds vocabulary"));
 }
+
+#[test]
+fn queued_ids_use_the_gpu_value_and_mask_invalid_rows() {
+    use mlx_native::ops::embedding_dense::embedding_gather_dense_gpu_ids;
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut weight = device.alloc_buffer(8, DType::BF16, vec![2, 2]).unwrap();
+    weight.as_mut_slice::<bf16>().unwrap().copy_from_slice(
+        &[bf16::ONE, bf16::ZERO, bf16::ZERO, bf16::ONE],
+    );
+    let mut source = device.alloc_buffer(12, DType::I32, vec![3]).unwrap();
+    source.as_mut_slice::<i32>().unwrap().copy_from_slice(&[1, -1, 2]);
+    let mut ids = device.alloc_buffer(12, DType::I32, vec![3]).unwrap();
+    ids.as_mut_slice::<i32>().unwrap().fill(-1);
+    let output = device.alloc_buffer(24, DType::F32, vec![3, 2]).unwrap();
+    let mut encoder = device.command_encoder().unwrap();
+    encoder.blit_copy_bytes(&source, 0, &ids, 0, 12).unwrap();
+    embedding_gather_dense_gpu_ids(
+        &mut encoder, &mut registry, &device, &weight, &ids, &output,
+        &EmbeddingDenseParams { vocab_size: 2, embed_dim: 2, n_tokens: 3 },
+    ).unwrap();
+    encoder.commit_and_wait().unwrap();
+    assert_eq!(output.as_slice::<f32>().unwrap(), &[0., 1., 0., 0., 0., 0.]);
+}

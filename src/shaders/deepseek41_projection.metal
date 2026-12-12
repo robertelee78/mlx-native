@@ -22,9 +22,10 @@ inline void ds41_project(constant DeepSeek41ProjectionDims &p,
     x += ulong(group.y) * p.k;
     weight += ulong(group.x) * p.k;
     float lo = 0.0f, hi = 0.0f;
-    for (uint i = lane; i < p.k; i += 64) {
+    for (ulong i = lane; i < p.k; i += 64) {
         lo = fma(x[i], ds41_projection_weight(weight[i]), lo);
-        hi = fma(x[i + 32], ds41_projection_weight(weight[i + 32]), hi);
+        // The synthetic Markov rank and confidence tail are half a tile.
+        if (i + 32 < p.k) hi = fma(x[i + 32], ds41_projection_weight(weight[i + 32]), hi);
     }
 
     // XOR keeps every source lane valid. At each level only the lower

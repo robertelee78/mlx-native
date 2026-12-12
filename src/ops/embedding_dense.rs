@@ -68,6 +68,38 @@ pub fn embedding_gather_dense_with_precision(
     params: &EmbeddingDenseParams,
     precision: ActivationPrecision,
 ) -> Result<()> {
+    gather(encoder, registry, device, weight, token_ids, output, params, precision, true)
+}
+
+/// Consume queued I32/U32 indices without reading them on the host. The
+/// caller orders the producer and must reject invalid IDs after completion.
+/// The shader writes zeros for out-of-range indices, including negative I32s.
+pub fn embedding_gather_dense_gpu_ids(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    weight: &MlxBuffer,
+    token_ids: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &EmbeddingDenseParams,
+) -> Result<()> {
+    gather(
+        encoder, registry, device, weight, token_ids, output, params, ActivationPrecision::F32, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    weight: &MlxBuffer,
+    token_ids: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &EmbeddingDenseParams,
+    precision: ActivationPrecision,
+    host_ids: bool,
+) -> Result<()> {
     if params.vocab_size == 0 || params.embed_dim == 0 || params.n_tokens == 0 {
         return Err(MlxError::InvalidArgument(
             "embedding_dense: all dimensions must be greater than zero".into(),
@@ -86,9 +118,10 @@ pub fn embedding_gather_dense_with_precision(
             )))
         }
     };
-    if token_ids.dtype() != DType::U32 || output.dtype() != DType::F32 {
+    let signed = !host_ids && token_ids.dtype() == DType::I32;
+    if (token_ids.dtype() != DType::U32 && !signed) || output.dtype() != DType::F32 {
         return Err(MlxError::InvalidArgument(format!(
-            "embedding_dense: expected token/output U32/F32, got {:?}/{:?}",
+            "embedding_dense: invalid token/output types {:?}/{:?}",
             token_ids.dtype(),
             output.dtype()
         )));
@@ -119,17 +152,23 @@ pub fn embedding_gather_dense_with_precision(
             )));
         }
     }
-    let ids = token_ids.as_slice::<u32>()?;
-    if let Some((position, id)) = ids
-        .iter()
-        .take(params.n_tokens)
-        .enumerate()
-        .find(|(_, id)| **id as usize >= params.vocab_size)
-    {
-        return Err(MlxError::InvalidArgument(format!(
-            "embedding_dense: token_ids[{position}]={id} exceeds vocabulary {}",
-            params.vocab_size
-        )));
+    if host_ids {
+        let ids = token_ids.as_slice::<u32>()?;
+        if let Some((position, id)) = ids
+            .iter()
+            .take(params.n_tokens)
+            .enumerate()
+            .find(|(_, id)| **id as usize >= params.vocab_size)
+        {
+            return Err(MlxError::InvalidArgument(format!(
+                "embedding_dense: token_ids[{position}]={id} exceeds vocabulary {}",
+                params.vocab_size
+            )));
+        }
+    } else if params.vocab_size.max(params.n_tokens) > u32::MAX as usize / params.embed_dim {
+        return Err(MlxError::InvalidArgument(
+            "embedding_dense: GPU row addressing exceeds u32".into(),
+        ));
     }
 
     let gpu_params = GpuEmbeddingDenseParams {

@@ -199,6 +199,48 @@ fn check_serial(case: &Case, device: &MlxDevice, registry: &mut KernelRegistry) 
 }
 
 #[test]
+fn dspark_every_query_reads_the_same_physical_prefix_and_whole_block() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    for (visible, rows) in [(2, 2), (62, 5), (127, 2), (128, 5)] {
+        let mut case = Case::new(&device, visible, rows, 0);
+        case.q.as_mut_slice::<bf16>().unwrap().fill(bf16::ZERO);
+        case.sinks.as_mut_slice::<f32>().unwrap().fill(0.);
+        // Unwritten ring rows are poisoned. One-hot values identify every
+        // row read, including the last draft value for the first query.
+        let mut ring = case.slab.slice_view(3 * D as u64 * 2, RING * D)
+            .with_shape(vec![1, RING, D]).unwrap();
+        for (i, row) in ring.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(D).take(visible)
+            .chain(case.window.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(D)).enumerate()
+        {
+            row.fill(bf16::ZERO);
+            row[i] = bf16::ONE;
+        }
+        let mut invalid = buffer(&device, DType::U32, &[1]);
+        invalid.as_mut_slice::<u32>().unwrap()[0] = STICKY;
+        let out = buffer(&device, DType::BF16, case.q.shape());
+        let mut enc = device.command_encoder().unwrap();
+        for count in [0, 129] {
+            assert!(dispatch_deepseek41_dspark_attention(
+                &mut enc, &mut registry, &device, &case.q, &ring, &case.window, &case.sinks,
+                &invalid, &out, count,
+            ).is_err());
+        }
+        dispatch_deepseek41_dspark_attention(
+            &mut enc, &mut registry, &device, &case.q, &ring, &case.window, &case.sinks,
+            &invalid, &out, visible as u32,
+        ).unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(invalid.as_slice::<u32>().unwrap(), &[STICKY]);
+        let mut expected = [bf16::ZERO; D];
+        expected[..visible + rows].fill(bf16::from_f32(1. / (visible + rows + 1) as f32));
+        for row in out.as_slice::<bf16>().unwrap().chunks_exact(D) {
+            assert_eq!(row, expected);
+        }
+    }
+}
+
+#[test]
 fn serial_ring_wrap_partial_tiles_and_full_selection_on_both_origins() {
     let device = MlxDevice::new().unwrap();
     for explicit in [false, true] {

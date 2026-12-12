@@ -137,7 +137,7 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
         if explicit {
             register(&mut registry);
         }
-        for (k, n) in [(4096, 24), (20480, 24), (1024, 64), (5120, 64)] {
+        for (k, n) in [(4096, 24), (20480, 24), (1024, 64), (5120, 64), (1056, 8), (5376, 8)] {
             check_shape(&device, &mut registry, k, n, DType::F32, |f| f);
             check_shape(&device, &mut registry, k, n, DType::BF16, bf16::from_f32);
         }
@@ -168,16 +168,16 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
 fn single_row_addresses_every_vocabulary_column_at_minimum_k() {
     const N: usize = 129280;
     let device = MlxDevice::new().unwrap();
-    let mut x = matrix(&device, DType::F32, 1, 64);
-    x.as_mut_slice::<f32>().unwrap()[63] = 1.0;
-    let mut w = matrix(&device, DType::BF16, N, 64);
+    let mut x = matrix(&device, DType::F32, 1, 32);
+    x.as_mut_slice::<f32>().unwrap()[31] = 1.0;
+    let mut w = matrix(&device, DType::BF16, N, 32);
     for (i, row) in w
         .as_mut_slice::<bf16>()
         .unwrap()
-        .chunks_exact_mut(64)
+        .chunks_exact_mut(32)
         .enumerate()
     {
-        row[63] = bf16::from_f32((i % 251 + 1) as f32);
+        row[31] = bf16::from_f32((i % 251 + 1) as f32);
     }
     let out = project(&device, &mut KernelRegistry::new(), &x, &w);
     for (i, &v) in out.as_slice::<f32>().unwrap().iter().enumerate() {

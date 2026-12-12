@@ -145,6 +145,62 @@ pub fn dispatch_deepseek41_attention(
     output: &MlxBuffer,
     p: &DeepSeek41AttentionParams,
 ) -> Result<()> {
+    dispatch(
+        encoder, registry, device, q, slab, window, sinks, top_k, scores, invalid, output, p, 0,
+    )
+}
+
+/// DSpark queries share the same noncausal key set: the first `visible`
+/// physical rows of the already updated BF16 `[1,128,512]` target ring, then
+/// every row of the BF16 `[1,block,512]` draft. Neither input is mutated.
+/// Q and output are `[1,block,64,512]`, block is 2 (oracle) or 5 (1017).
+/// Sink, fault, ordering and alias contracts match `dispatch_deepseek41_attention`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_dspark_attention(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    ring: &MlxBuffer,
+    block: &MlxBuffer,
+    sinks: &MlxBuffer,
+    invalid: &MlxBuffer,
+    output: &MlxBuffer,
+    visible: u32,
+) -> Result<()> {
+    if !(1..=WINDOW).contains(&visible)
+        || ring.shape() != [1, WINDOW as usize, DIM]
+        || !matches!(q.shape(), [1, 2 | 5, HEADS, DIM])
+    {
+        return Err(error("invalid DSpark ring, visible length or block geometry"));
+    }
+    let p = DeepSeek41AttentionParams {
+        start_pos: 0,
+        window_offset: 0,
+        compressed_offset: 0,
+        ratio: 0,
+    };
+    dispatch(
+        encoder, registry, device, q, ring, block, sinks, None, None, invalid, output, &p, visible,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    slab: &MlxBuffer,
+    window: &MlxBuffer,
+    sinks: &MlxBuffer,
+    top_k: Option<&MlxBuffer>,
+    scores: Option<&MlxBuffer>,
+    invalid: &MlxBuffer,
+    output: &MlxBuffer,
+    p: &DeepSeek41AttentionParams,
+    draft_visible: u32,
+) -> Result<()> {
     let rows = q.shape().get(1).copied().unwrap_or(0);
     let capacity = slab.shape().get(1).copied().unwrap_or(0);
     if rows == 0 || p.ratio > 2 {
@@ -209,10 +265,14 @@ pub fn dispatch_deepseek41_attention(
     let threads = MTLSize::new(THREADS, 1, 1);
     // With no visible compressed keys, disable the entire suffix, including
     // its index reads. The unused Metal binding needs no extra allocation.
-    let params = DeepSeek41AttentionParams {
-        ratio: if visible == 0 { 0 } else { p.ratio },
-        ..*p
-    };
+    let params = [
+        p.start_pos,
+        p.window_offset,
+        p.compressed_offset,
+        if visible == 0 { 0 } else { p.ratio },
+        draft_visible,
+        rows as u32,
+    ];
     let top = top_k.unwrap_or(sinks);
     if let Some((buf, pass)) = score_pass {
         encoder.set_op_kind(CapturedOpKind::Sdpa);

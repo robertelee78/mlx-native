@@ -36,6 +36,7 @@ kernel void deepseek41_attention_rotate_bf16(
 
 struct DeepSeek41AttentionParams {
     uint start_pos, window_offset, compressed_offset, ratio;
+    uint draft_visible, rows;
 };
 
 enum : uint { DS41_PAD, DS41_RING_OR_COMPRESSED, DS41_INCOMING, DS41_BAD };
@@ -55,6 +56,11 @@ inline ushort ds41_round(float value) {
 
 inline DS41Slot ds41_slot(constant DeepSeek41AttentionParams &p,
                           device const int *top, uint query, uint slot) {
+    if (p.draft_visible) {
+        if (slot < p.draft_visible) return {DS41_RING_OR_COMPRESSED, slot};
+        if (slot - p.draft_visible < p.rows) return {DS41_INCOMING, slot - p.draft_visible};
+        return {DS41_PAD, 0};
+    }
     const uint t = p.start_pos + query;
     // Serial position zero uses just its incoming KV. Later steps list all
     // 128 slots oldest first, with leading holes while the ring is filling.
@@ -127,7 +133,8 @@ inline void ds41_attend(
         threadgroup DS41Tile &tile) {
     const ulong head = ulong(group.y) * 64 + group.x;
     const uint width = p.start_pos + group.y == 0 ? 1u : 128u;
-    const uint count = width + (p.ratio == 0 ? 0u : 512u);
+    const uint count = p.draft_visible ? p.draft_visible + p.rows
+                                       : width + (p.ratio == 0 ? 0u : 512u);
     float maximum = -1e30f;
     float sum = 0.0f;
     float2 acc = 0.0f;
