@@ -120,6 +120,9 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_activation_quant_")
         || name.starts_with("deepseek41_attention_")
         || name.starts_with("deepseek41_engram_")
+        || name.starts_with("deepseek41_hc_")
+        || name.starts_with("deepseek41_projection_")
+        || name.starts_with("deepseek41_rms_")
         || name.starts_with("deepseek41_vision_")
 }
 
@@ -131,7 +134,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 44] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 47] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -142,6 +145,9 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 44] = [
     crate::ops::deepseek41_attention::register,
     crate::ops::deepseek41_candidates::register,
     crate::ops::deepseek41_engram::register,
+    crate::ops::deepseek41_hc::register,
+    crate::ops::deepseek41_projection::register,
+    crate::ops::deepseek41_rms::register,
     crate::ops::deepseek41_indexer::register,
     crate::ops::deepseek41_moe_activation::register,
     crate::ops::deepseek41_moe_routing::register,
@@ -2802,6 +2808,9 @@ mod tests {
             "deepseek41_activation_quant_kvfp4_e2m1_e4m3_b16_fake_bf16",
             crate::ops::deepseek41_engram::DEEPSEEK41_ENGRAM_GATE_KERNEL,
             crate::ops::deepseek41_attention::DEEPSEEK41_ATTENTION_KERNELS[0],
+            crate::ops::deepseek41_hc::DEEPSEEK41_HC_KERNELS[0],
+            crate::ops::deepseek41_projection::DEEPSEEK41_PROJECTION_KERNELS[0],
+            crate::ops::deepseek41_rms::DEEPSEEK41_RMS_KERNEL,
         ] {
             assert!(requires_precise_fp32_math(name), "{name}");
         }

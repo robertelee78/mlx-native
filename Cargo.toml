@@ -1,10 +1,10 @@
 [package]
 name = "mlx-native"
-version = "0.28.3"
+version = "0.28.4"
 edition = "2021"
 rust-version = "1.82.0"
 description = "Pure-Rust Metal GPU compute library for MLX-compatible inference on Apple Silicon"
-license = "MIT AND Apache-2.0"
+license = "MIT AND Apache-2.0 AND BSL-1.0"
 authors = ["mlx-native contributors"]
 repository = "https://github.com/robertelee78/mlx-native"
 homepage = "https://github.com/robertelee78/mlx-native"

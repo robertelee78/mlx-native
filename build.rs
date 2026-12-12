@@ -192,6 +192,9 @@ fn main() {
             || stem == "deepseek41_vision"
             || stem == "deepseek41_engram"
             || stem == "deepseek41_attention"
+            || stem == "deepseek41_hc"
+            || stem == "deepseek41_projection"
+            || stem == "deepseek41_rms"
         {
             command.args([
                 "-fno-fast-math",

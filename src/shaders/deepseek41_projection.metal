@@ -1,0 +1,92 @@
+// V4.1 full-forward projections. Compile with precise math: both the FMA
+// chains and the final sequence of additions are part of the result.
+#include <metal_stdlib>
+using namespace metal;
+
+struct DeepSeek41ProjectionDims {
+    uint rows, n, k;
+};
+
+inline float ds41_projection_weight(float value) { return value; }
+inline float ds41_projection_weight(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+// One SIMD group owns one output. Each thread carries two of the 64
+// independent reference lanes, separated by exactly half a block.
+template<typename Weight>
+inline void ds41_project(constant DeepSeek41ProjectionDims &p,
+                         device const float *x, device const Weight *weight,
+                         device float *output, uint2 group, uint lane) {
+    if (group.x >= p.n || group.y >= p.rows) return;
+    x += ulong(group.y) * p.k;
+    weight += ulong(group.x) * p.k;
+    float lo = 0.0f, hi = 0.0f;
+    for (uint i = lane; i < p.k; i += 64) {
+        lo = fma(x[i], ds41_projection_weight(weight[i]), lo);
+        hi = fma(x[i + 32], ds41_projection_weight(weight[i + 32]), hi);
+    }
+
+    // XOR keeps every source lane valid. At each level only the lower
+    // half contributes to lanes 0..3 of the final reduction.
+    float sum = lo + hi;
+    sum += simd_shuffle_xor(sum, 16);
+    sum += simd_shuffle_xor(sum, 8);
+    sum += simd_shuffle_xor(sum, 4);
+    const float a1 = simd_shuffle(sum, 1);
+    const float a2 = simd_shuffle(sum, 2);
+    const float a3 = simd_shuffle(sum, 3);
+    if (lane == 0) {
+        output[ulong(group.y) * p.n + group.x] = ((sum + a1) + a2) + a3;
+    }
+}
+
+kernel void deepseek41_projection_f32(
+        constant DeepSeek41ProjectionDims &p [[buffer(0)]],
+        device const float *x                [[buffer(1)]],
+        device const float *weight           [[buffer(2)]],
+        device float *output                 [[buffer(3)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    ds41_project(p, x, weight, output, group, lane);
+}
+
+kernel void deepseek41_projection_bf16(
+        constant DeepSeek41ProjectionDims &p [[buffer(0)]],
+        device const float *x                [[buffer(1)]],
+        device const ushort *weight          [[buffer(2)]],
+        device float *output                 [[buffer(3)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    ds41_project(p, x, weight, output, group, lane);
+}
+
+// Each lane owns one complete 32-wide block. Never fold lanes across
+// blocks with simd_sum: cancellation at a block boundary changes BF16.
+kernel void deepseek41_projection_block32(
+        constant DeepSeek41ProjectionDims &p [[buffer(0)]],
+        device const float *x                [[buffer(1)]],
+        device const float *weight           [[buffer(2)]],
+        device float *output                 [[buffer(3)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    x += ulong(group.y) * p.k;
+    weight += ulong(group.x) * p.k;
+    float sum = 0.0f;
+    for (uint block = 0; block < p.k / 32; block += 32) {
+        float4 partial = 0.0f;
+        if (block + lane < p.k / 32) {
+            const uint offset = (block + lane) * 32;
+            for (uint j = 0; j < 32; j += 4) {
+                const uint i = offset + j;
+                const float4 a(x[i], x[i+1], x[i+2], x[i+3]);
+                const float4 b(weight[i], weight[i+1], weight[i+2], weight[i+3]);
+                partial = fma(a, b, partial);
+            }
+        }
+        const float dot = (partial.x + partial.y) + (partial.z + partial.w);
+        for (uint j = 0; j < min(32u, p.k / 32 - block); ++j)
+            sum += simd_shuffle(dot, ushort(j));
+    }
+    if (lane == 0) output[ulong(group.y) * p.n + group.x] = sum;
+}
