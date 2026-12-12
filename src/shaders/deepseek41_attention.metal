@@ -2,6 +2,37 @@
 // reduction, 64-slot online normalization and BF16 probability boundary.
 #include <metal_stdlib>
 using namespace metal;
+#ifndef MLX_DEEPSEEK41_EXP
+#include "deepseek41_exp.h"
+#endif
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+// The CPU oracle forms the complex phases once per position, not per head.
+kernel void deepseek41_attention_rotate_bf16(
+        device const float *input [[buffer(0)]],
+        device const float *phases [[buffer(1)]],
+        device bfloat *output [[buffer(2)]],
+        constant uint4 &p [[buffer(3)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint heads = p.x, dim = p.y, tail = p.z;
+    const uint col = 2 * tid;
+    if (col >= dim) return;
+    const ulong index = (ulong(group.y) * heads + group.x) * dim + col;
+    const float x = input[index], y = input[index + 1];
+    if (col < dim - tail) {
+        output[index] = bfloat(x);
+        output[index + 1] = bfloat(y);
+        return;
+    }
+    const ulong offset = ulong(group.y) * tail + col - (dim - tail);
+    const float c = phases[offset];
+    const float s = p.w ? -phases[offset + 1] : phases[offset + 1];
+    output[index] = bfloat(fma(x, c, -y * s));
+    output[index + 1] = bfloat(fma(x, s, y * c));
+}
 
 struct DeepSeek41AttentionParams {
     uint start_pos, window_offset, compressed_offset, ratio;
@@ -47,19 +78,17 @@ inline device const ushort *ds41_kv(DS41Slot slot, device const ushort *slab,
     return (slot.source == DS41_INCOMING ? window : slab) + ulong(slot.row) * 512;
 }
 
-// One SIMD group scores one selected KV row. NaN marks a malformed slot,
-// distinct from -inf padding. Neither of those slots may be read during PV.
+// Match the ordered K reduction of the diagnostic QK matrix product.
+// A malformed slot is NaN, distinct from -inf padding.
 inline float ds41_score(DS41Slot slot, device const ushort *q,
-                         device const ushort *slab, device const ushort *window,
-                         uint lane) {
+                         device const ushort *slab, device const ushort *window) {
     if (slot.source == DS41_PAD) return -INFINITY;
     if (slot.source == DS41_BAD) return NAN;
     device const ushort *key = ds41_kv(slot, slab, window);
     float dot = 0.0f;
-    for (uint d = lane; d < 512; d += 32) {
+    for (uint d = 0; d < 512; ++d) {
         dot = fma(ds41_widen(q[d]), ds41_widen(key[d]), dot);
     }
-    dot = simd_sum(dot);
     return isfinite(dot) ? dot * 0.04419417382415922f : NAN; // 512^(-1/2)
 }
 
@@ -71,15 +100,11 @@ kernel void deepseek41_attention_score_bf16(
         device const ushort *q                [[buffer(4)]],
         device float *scores                  [[buffer(5)]],
         uint3 group                           [[threadgroup_position_in_grid]],
-        uint sg                               [[simdgroup_index_in_threadgroup]],
-        uint lane                             [[thread_index_in_simdgroup]]) {
+        uint tid                              [[thread_index_in_threadgroup]]) {
     const ulong head = ulong(group.y) * 64 + group.x;
-    for (uint i = sg; i < 64; i += 8) {
-        const uint col = group.z * 64 + i;
-        const DS41Slot slot = ds41_slot(p, top, group.y, col);
-        const float score = ds41_score(slot, q + head * 512, slab, window, lane);
-        if (lane == 0) scores[head * 640 + col] = score;
-    }
+    const uint col = group.z * 64 + tid;
+    const DS41Slot slot = ds41_slot(p, top, group.y, col);
+    scores[head * 640 + col] = ds41_score(slot, q + head * 512, slab, window);
 }
 
 struct DS41Tile {
@@ -108,18 +133,11 @@ inline void ds41_attend(
     float2 acc = 0.0f;
     bool bad = false;
     for (uint base = 0; base < count; base += 64) {
-        if (FUSED) {
-            for (uint i = sg; i < 64; i += 8) {
-                const DS41Slot slot = ds41_slot(p, top, group.y, base + i);
-                const float score = ds41_score(slot, q + head * 512, slab, window, lane);
-                if (lane == 0) {
-                    tile.slots[i] = slot;
-                    tile.logit[i] = score;
-                }
-            }
-        } else if (tid < 64) {
-            tile.slots[tid] = ds41_slot(p, top, group.y, base + tid);
-            tile.logit[tid] = scores[head * 640 + base + tid];
+        if (tid < 64) {
+            const DS41Slot slot = ds41_slot(p, top, group.y, base + tid);
+            tile.slots[tid] = slot;
+            tile.logit[tid] = FUSED ? ds41_score(slot, q + head * 512, slab, window)
+                                    : scores[head * 640 + base + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
@@ -129,10 +147,17 @@ inline void ds41_attend(
             if (isnan(b)) b = -INFINITY;
             const float previous = maximum;
             maximum = max(previous, simd_max(max(a, b)));
-            const float scale = precise::exp(previous - maximum);
-            const float wa = precise::exp(a - maximum);
-            const float wb = precise::exp(b - maximum);
-            const float tile_sum = simd_sum(wa + wb);
+            const float scale = ds41_exp(previous - maximum);
+            const float wa = ds41_exp(a - maximum);
+            const float wb = ds41_exp(b - maximum);
+            // CPU sum over 64 probabilities: eight strided partials,
+            // then fold lanes in ascending order before adding the sink.
+            float partial = wa;
+            for (ushort j = 8; j < 32; j += 8) partial += simd_shuffle(wa, (lane + j) & 31);
+            partial += wb;
+            for (ushort j = 8; j < 32; j += 8) partial += simd_shuffle(wb, (lane + j) & 31);
+            float tile_sum = simd_shuffle(partial, 0);
+            for (ushort j = 1; j < 8; ++j) tile_sum += simd_shuffle(partial, j);
             sum = sum * scale + tile_sum;
             tile.weight[lane] = ds41_widen(ds41_round(wa));
             tile.weight[lane + 32] = ds41_widen(ds41_round(wb));
@@ -142,16 +167,17 @@ inline void ds41_attend(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        acc *= tile.scale;
+        float2 product = 0.0f;
         if (tile.active) {
             for (uint i = 0; i < 64; ++i) {
                 const float w = tile.weight[i];
                 if (w == 0.0f) continue;
                 device const ushort *value = ds41_kv(tile.slots[i], slab, window);
-                acc.x = fma(w, ds41_widen(value[tid]), acc.x);
-                acc.y = fma(w, ds41_widen(value[tid + 256]), acc.y);
+                product.x = fma(w, ds41_widen(value[tid]), product.x);
+                product.y = fma(w, ds41_widen(value[tid + 256]), product.y);
             }
         }
+        acc = acc * tile.scale + product;
         // No SIMD group may overwrite slot descriptors still consumed by PV.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -159,10 +185,11 @@ inline void ds41_attend(
         const float sink = sinks[group.x];
         bad |= !isfinite(sink);
         // The sink never changes any tile maximum or any rounded PV weight.
-        tile.denominator = sum + precise::exp(sink - maximum);
+        if (!bad) tile.denominator = sum + ds41_exp(sink - maximum);
+        else tile.denominator = 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float2 result = acc / tile.denominator;
+    const float2 result = precise::divide(acc, float2(tile.denominator));
     const ushort x = ds41_round(result.x), y = ds41_round(result.y);
     bad |= !all(isfinite(result)) || (x & 0x7f80u) == 0x7f80u || (y & 0x7f80u) == 0x7f80u;
     const bool failed = simd_any(bad);

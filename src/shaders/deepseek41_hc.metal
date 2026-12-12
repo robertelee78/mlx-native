@@ -2,6 +2,9 @@
 // residual expressions. Explicit FMAs below are internal to exp only.
 #include <metal_stdlib>
 using namespace metal;
+#ifndef MLX_DEEPSEEK41_EXP
+#include "deepseek41_exp.h"
+#endif
 
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
@@ -63,23 +66,6 @@ inline float hc41_sigmoid(float value) {
     return precise::divide(1.0f, 1.0f + exponential);
 }
 
-// The vector exp rounds expm1(r) before adding one. A scalar exp, even a
-// correctly rounded one, changes some rows before the Sinkhorn iterations.
-// Exponential coefficients: SLEEF src/libm/sleefsimdsp.c,
-// Copyright Naoki Shibata and contributors 2010 - 2025.
-// Boost Software License 1.0 (see LICENSE-BOOST-sleef).
-inline float hc41_softmax_exp(float x) {
-    if (x < -88.0f) return 0.0f; // Too small to survive the epsilon addition.
-    const float n = rint(x * 1.4426950408889634f);
-    const float r = fma(n, -1.4286068202862268e-6f, fma(-n, 0.693145751953125f, x));
-    float poly = fma(0.00019852761761285365f, r, 0.0013930435525253415f);
-    poly = fma(poly, r, 0.008333360776305199f);
-    poly = fma(poly, r, 0.041666485369205475f);
-    poly = fma(poly, r, 0.1666666716337204f);
-    poly = fma(poly, r, 0.5f);
-    return ldexp(1.0f + fma(poly, r * r, r), int(n));
-}
-
 inline float hc41_normalize(float x, ushort first, ushort stride) {
     float sum = simd_shuffle(x, first);
     sum += simd_shuffle(x, first + stride);
@@ -127,7 +113,7 @@ kernel void deepseek41_hc_split_sinkhorn_f32(
     const ushort col = lane & 3;
     float maximum = max(value, simd_shuffle_xor(value, 1));
     maximum = max(maximum, simd_shuffle_xor(maximum, 2));
-    value = hc41_softmax_exp(value - maximum);
+    value = ds41_exp(value - maximum);
     const float pair = value + simd_shuffle_xor(value, 2);
     const float sum = pair + simd_shuffle_xor(pair, 1);
     value = value * precise::divide(1.0f, sum) + HC41_EPS;

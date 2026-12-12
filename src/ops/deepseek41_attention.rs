@@ -19,12 +19,19 @@ const THREADS: u64 = 256;
 const SCORE: &str = "deepseek41_attention_score_bf16";
 const REDUCE: &str = "deepseek41_attention_reduce_bf16";
 const FLASH: &str = "deepseek41_attention_flash_bf16";
+const ROTATE: &str = "deepseek41_attention_rotate_bf16";
 
 pub const DEEPSEEK41_ATTENTION_KERNELS: [&str; 3] = [SCORE, REDUCE, FLASH];
-pub static DEEPSEEK41_ATTENTION_SHADER_SOURCE: &str =
-    include_str!("../shaders/deepseek41_attention.metal");
+pub static DEEPSEEK41_ATTENTION_SHADER_SOURCE: &str = concat!(
+    "/*\n",
+    include_str!("../../LICENSE-BOOST-sleef"),
+    "*/\n",
+    include_str!("../shaders/deepseek41_exp.h"),
+    include_str!("../shaders/deepseek41_attention.metal")
+);
 
 pub fn register(registry: &mut KernelRegistry) {
+    registry.register_source(ROTATE, DEEPSEEK41_ATTENTION_SHADER_SOURCE);
     for name in DEEPSEEK41_ATTENTION_KERNELS {
         registry.register_source(name, DEEPSEEK41_ATTENTION_SHADER_SOURCE);
     }
@@ -59,6 +66,55 @@ fn pipeline<'a>(
         return Err(error("unsupported threadgroup geometry"));
     }
     Ok(pipeline)
+}
+
+/// Rotate the tail of `[1, rows, heads, dim]` F32 with `[rows, tail]`
+/// interleaved cosine/sine pairs. Round the completed result to BF16.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_rotate(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    phases: &MlxBuffer,
+    output: &MlxBuffer,
+    inverse: bool,
+) -> Result<()> {
+    let [1, rows, heads, dim] = *input.shape() else {
+        return Err(error("expected [1, rows, heads, dim]"));
+    };
+    let [_, tail] = *phases.shape() else {
+        return Err(error("expected [rows, tail] phases"));
+    };
+    if rows == 0 || rows > u32::MAX as usize || heads == 0 || heads > HEADS
+        || dim > DIM || dim % 2 != 0 || tail == 0 || tail > dim || tail % 2 != 0
+    {
+        return Err(error("invalid rotary geometry"));
+    }
+    let src = validate(input, DType::F32, input.shape(), false)?;
+    let table = validate(phases, DType::F32, &[rows, tail], false)?;
+    let dst = validate(output, DType::BF16, input.shape(), true)?;
+    if [src, table].iter().any(|&(a, b)| a < dst.1 && dst.0 < b) {
+        return Err(error("rotary output aliases an input"));
+    }
+    let pass = pipeline(registry, device, ROTATE)?;
+    let p = [heads as u32, dim as u32, tail as u32, u32::from(inverse)];
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![src, table], vec![dst]);
+    }
+    encoder.encode_threadgroups_with_args(
+        pass,
+        &[
+            (0, KernelArg::Buffer(input)),
+            (1, KernelArg::Buffer(phases)),
+            (2, KernelArg::Buffer(output)),
+            (3, KernelArg::Bytes(as_bytes(&p))),
+        ],
+        MTLSize::new(heads as u64, rows as u64, 1),
+        MTLSize::new((dim / 2) as u64, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
 }
 
 /// Encode a contiguous append without writing the ring. Q and output are BF16
@@ -176,7 +232,7 @@ pub fn dispatch_deepseek41_attention(
                 (5, KernelArg::Buffer(buf)),
             ],
             MTLSize::new(HEADS as u64, rows as u64, (SLOTS / 64) as u64),
-            threads,
+            MTLSize::new(64, 1, 1),
         );
         encoder.memory_barrier();
     }

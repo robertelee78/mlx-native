@@ -226,6 +226,42 @@ fn serial_ring_wrap_partial_tiles_and_full_selection_on_both_origins() {
 }
 
 #[test]
+fn diagnostic_qk_retains_k_order_and_rotary_uses_supplied_phases() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut case = Case::new(&device, 0, 1, 0);
+    case.q.as_mut_slice::<bf16>().unwrap().fill(bf16::ONE);
+    let row = case.window.as_mut_slice::<bf16>().unwrap();
+    row.fill(bf16::ZERO);
+    // The small addend is lost before cancellation, not after it.
+    row[0] = bf16::from_f32(67108864.);
+    row[1] = bf16::ONE;
+    row[32] = -row[0];
+    let (_, scores) = case.run(&device, &mut registry, false);
+    assert_eq!(scores.as_slice::<f32>().unwrap()[0], 0.);
+
+    let mut x = buffer(&device, DType::F32, &[1, 1, 1, D]);
+    let data = x.as_mut_slice::<f32>().unwrap();
+    data.fill(1.);
+    data[D - 2..].copy_from_slice(&[-0.78125, -0.482421875]);
+    let mut phases = buffer(&device, DType::F32, &[1, 64]);
+    let table = phases.as_mut_slice::<f32>().unwrap();
+    table.fill(0.);
+    let (s, c) = 2.592118978500366_f32.sin_cos();
+    table[62..].copy_from_slice(&[c, s]);
+    let y = buffer(&device, DType::BF16, x.shape());
+    for inverse in [false, true] {
+        let mut encoder = device.command_encoder().unwrap();
+        dispatch_deepseek41_rotate(&mut encoder, &mut registry, &device, &x, &phases, &y, inverse).unwrap();
+        encoder.commit_and_wait().unwrap();
+        let out = y.as_slice::<bf16>().unwrap();
+        assert_eq!(out[0], bf16::ONE);
+        let sine = if inverse { -s } else { s };
+        assert_eq!(out[D - 1], bf16::from_f32((-0.78125_f32).mul_add(sine, -0.482421875 * c)));
+    }
+}
+
+#[test]
 fn first_token_rounds_only_unnormalized_pv_weights_and_adds_sink_last() {
     let device = MlxDevice::new().unwrap();
     let mut case = Case::new(&device, 0, 1, 1);

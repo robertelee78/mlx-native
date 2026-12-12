@@ -21,6 +21,7 @@ pub static DEEPSEEK41_HC_SHADER_SOURCE: &str = concat!(
     "/*\n",
     include_str!("../../LICENSE-BOOST-sleef"),
     "*/\n",
+    include_str!("../shaders/deepseek41_exp.h"),
     include_str!("../shaders/deepseek41_hc.metal")
 );
 
