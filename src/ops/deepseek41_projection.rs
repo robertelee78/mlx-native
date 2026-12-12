@@ -28,7 +28,7 @@ fn error(message: &str) -> MlxError {
 
 /// Encode `output = x * weightᵀ` with one ordered dot product per output.
 /// `x` is F32 `[rows, K]`, `weight` is F32 or BF16 `[N, K]`, and `output`
-/// is F32 `[rows, N]`. All dimensions must be positive and K a multiple of 64.
+/// is F32 `[rows, N]`. All dimensions must be positive and K a multiple of 32.
 /// The 64 strided FMA accumulators fold in halves down to four values, then
 /// sum left to right. Neither activations nor outputs are rounded to BF16.
 ///
@@ -71,8 +71,7 @@ fn dispatch(
     let (&[rows, k], &[n, _]) = (x.shape(), weight.shape()) else {
         return Err(error("expected rank-two input and weight"));
     };
-    let step = if block32 { 32 } else { 64 };
-    if rows == 0 || n == 0 || k == 0 || k % step != 0 {
+    if rows == 0 || n == 0 || k == 0 || k % 32 != 0 {
         return Err(error(
             "expected nonempty matrices and whole reduction blocks",
         ));
