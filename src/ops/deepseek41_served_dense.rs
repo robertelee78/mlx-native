@@ -52,14 +52,14 @@ pub fn dispatch_deepseek41_served_dense(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
-    dispatch::<1>(encoder, registry, device, input, weight, output)
+    dispatch(encoder, registry, device, input, weight, output, None)
 }
 
-/// Project one of two equal-width halves of a joined gate/up matrix.
+/// Project one output slice of a joined gate/up or query/KV matrix.
 /// Same buffer contract as [`dispatch_deepseek41_served_dense`], single
 /// group only. Use the original matrix width for the split-K schedule,
-/// even when the loader stores its halves in separate buffers.
-pub fn dispatch_deepseek41_served_dense_half(
+/// even when the loader stores the projections in separate buffers.
+pub fn dispatch_deepseek41_served_dense_slice<const JOINED: usize>(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
     device: &MlxDevice,
@@ -67,16 +67,25 @@ pub fn dispatch_deepseek41_served_dense_half(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
-    dispatch::<2>(encoder, registry, device, input, weight, output)
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Some(JOINED),
+    )
 }
 
-fn dispatch<const HALVES: usize>(
+fn dispatch(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
     device: &MlxDevice,
     input: &MlxBuffer,
     weight: &MlxBuffer,
     output: &MlxBuffer,
+    joined: Option<usize>,
 ) -> Result<()> {
     let err = |msg: &str| MlxError::InvalidArgument(format!("deepseek41_served_dense: {msg}"));
     let &[m, width] = input.shape() else {
@@ -87,9 +96,6 @@ fn dispatch<const HALVES: usize>(
         return Err(err("incomplete input groups or K tile"));
     }
     let groups = width / k;
-    if HALVES == 2 && groups != 1 {
-        return Err(err("expected an ungrouped projection half"));
-    }
     let n = match *weight.shape() {
         [cols, _] if cols % groups == 0 => cols / groups,
         [g, n, _] if g == groups => n,
@@ -97,6 +103,11 @@ fn dispatch<const HALVES: usize>(
     };
     if n == 0 || n % 32 != 0 || groups > 64 || [width, m, n].into_iter().any(|s| s > 1 << 20) {
         return Err(err("invalid tile extent"));
+    }
+    if let Some(cols) = joined {
+        if groups != 1 || cols <= n || cols > 1 << 20 || cols % 32 != 0 {
+            return Err(err("invalid joined projection width"));
+        }
     }
     let name = match weight.dtype() {
         DType::F32 => DEEPSEEK41_SERVED_DENSE_KERNELS[0],
@@ -121,7 +132,7 @@ fn dispatch<const HALVES: usize>(
         return Err(err("unsupported SIMD width"));
     }
     let parts = if groups == 1 {
-        partitions(m, HALVES * n, k)
+        partitions(m, joined.unwrap_or(n), k)
     } else {
         1
     };
