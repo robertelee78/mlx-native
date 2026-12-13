@@ -175,8 +175,9 @@ kernel void served_tiled_experts(
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                      remove_addrspace_t<decltype(b)>, float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-    auto pair = acc;
+    // Keep both halves in scalar registers across K. Only the current
+    // 16x32 fragment (16 values per lane) lives in a cooperative tensor.
+    float sums[2][16] = {};
     const device uchar *bank = Gate && tid >= 128 ? up : weight;
     const uint channel = col + (tid / 4) % cols;
     const ulong offset = ulong(expert * p.n + channel) * (p.k / 32 * 17) + (tid & 3) * 17;
@@ -190,24 +191,39 @@ kernel void served_tiled_experts(
         // Inactive row stripes still load weights and reach every barrier.
         if (!live) continue;
 #pragma unroll
-        for (uint step = 0; step < 32; step += 4) {
+        for (uint step = 0; step < 32; step += 8) {
+            // Stage two K16 fragments, then consume each half in K order.
+            bfloat lhs[2][8], rhs[2][16];
 #pragma unroll
             for (uint j = 0; j < 2; ++j) {
-                const bfloat4 x = bfloat4(input[in_base[j] + pos + step]);
-                for (uint t = 0; t < 4; ++t) a[j * 4 + t] = x[t];
+#pragma unroll
+                for (uint k = 0; k < 2; ++k) {
+                    const bfloat4 x = bfloat4(input[in_base[j] + pos + step + k * 4]);
+                    for (uint t = 0; t < 4; ++t) lhs[k][j * 4 + t] = x[t];
+                }
             }
 #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                const bfloat4 y = stage[(r + j * 8) * served_pitch + step + pack];
-                for (uint t = 0; t < 4; ++t) b[j * 4 + t] = y[t];
-            }
-            op.run(a, b, acc);
+            for (uint h = 0; h < 2; ++h) {
 #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                const bfloat4 y = stage[(32 + r + j * 8) * served_pitch + step + pack];
-                for (uint t = 0; t < 4; ++t) b[j * 4 + t] = y[t];
+                for (uint j = 0; j < 4; ++j) {
+                    const uint row = h * 32 + r + j * 8;
+#pragma unroll
+                    for (uint k = 0; k < 2; ++k) {
+                        const bfloat4 y = stage[row * served_pitch + step + pack + k * 4];
+                        for (uint t = 0; t < 4; ++t) rhs[k][j * 4 + t] = y[t];
+                    }
+                }
+#pragma unroll
+                for (uint k = 0; k < 2; ++k) {
+                    for (uint i = 0; i < 8; ++i) a[i] = lhs[k][i];
+                    for (uint i = 0; i < 16; ++i) {
+                        b[i] = rhs[k][i];
+                        acc[i] = sums[h][i];
+                    }
+                    op.run(a, b, acc);
+                    for (uint i = 0; i < 16; ++i) sums[h][i] = acc[i];
+                }
             }
-            op.run(a, b, pair);
         }
     }
     if (!live) return;
@@ -218,10 +234,10 @@ kernel void served_tiled_experts(
         if (row >= rows) continue;
         const uint id = ids[base + row], dst = id * p.n + col + pos[0];
         if constexpr (Gate) {
-            output[dst] = Y(served_activation(acc[i], pair[i], scores[id]));
+            output[dst] = Y(served_activation(sums[0][i], sums[1][i], scores[id]));
         } else {
-            output[dst] = acc[i];
-            output[dst + 32] = pair[i];
+            output[dst] = sums[0][i];
+            output[dst + 32] = sums[1][i];
         }
     }
 }
