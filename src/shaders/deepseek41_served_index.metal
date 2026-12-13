@@ -213,3 +213,60 @@ kernel void deepseek41_served_index_prefill(
         }
     }
 }
+
+// Prefill reuse: one query per threadgroup, 16 heads per SIMD group.
+// Materialize just four retained blocks. Preserve the dense K64+K64
+// dot and add completed head products in the same ascending order.
+kernel void deepseek41_served_index_prefill_gather(
+        constant served_index::Params &p [[buffer(0)]],
+        device bfloat *queries [[buffer(1)]],
+        device const packed_bfloat4 *keys [[buffer(2)]],
+        device const float *weights [[buffer(3)]],
+        device float *scores [[buffer(4)]],
+        device const int *mask [[buffer(5)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group.x;
+    const uint limit = served_index::visible(p, row);
+    const auto blocks = mask + row * 2048 + group.y * 4;
+    threadgroup bfloat4 cache[32 * 32];
+    threadgroup float dots_by_head[32][32];
+    for (uint i = tid; i < 32 * 32; i += 64) {
+        const uint id = uint(blocks[i / 256]);
+        const uint key = id < (limit + 7) / 8 ? id * 8 + (i / 32) % 8 : limit;
+        cache[i] = key < limit ? bfloat4(keys[ulong(key) * 32 + i % 32]) : bfloat4(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto spec = matmul2d_descriptor(16, 32, 64, false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<spec, execution_simdgroup> mm;
+    using Shape = dextents<int, 2>;
+    tensor<threadgroup bfloat, Shape, tensor_inline> tile(
+        reinterpret_cast<threadgroup bfloat *>(cache), Shape(128, 32));
+    tensor<device bfloat, Shape, tensor_inline> head(
+        queries + (row * 32 + sg * 16) * 128, Shape(128, 16));
+    auto k0 = tile.slice<64, 32>(0, 0);
+    auto k1 = tile.slice<64, 32>(64, 0);
+    auto q0 = head.slice<64, 16>(0, 0);
+    auto q1 = head.slice<64, 16>(64, 0);
+    auto dots = mm.get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
+    mm.run(q0, k0, dots);
+    mm.run(q1, k1, dots);
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        const auto pos = dots.get_multidimensional_index(i);
+        dots_by_head[sg * 16 + pos[1]][pos[0]] = served_index::positive(dots[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float sum = 0.0f;
+        for (uint h = 0; h < 32; ++h) sum += weights[row * 32 + h] * dots_by_head[h][lane];
+        const uint id = uint(blocks[lane / 8]);
+        const bool valid = id < (limit + 7) / 8 && id * 8 + lane % 8 < limit && isfinite(sum);
+        scores[row * 16384 + group.y * 32 + lane] = valid ? sum : -INFINITY;
+    }
+}

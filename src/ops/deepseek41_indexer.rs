@@ -50,6 +50,10 @@ pub fn register(registry: &mut KernelRegistry) {
     );
     registry.register_source(gather::GATHER, DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE);
     registry.register_source(
+        gather::PREFILL_GATHER,
+        DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE,
+    );
+    registry.register_source(
         DEEPSEEK41_SERVED_INDEX_PREFILL,
         DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE,
     );

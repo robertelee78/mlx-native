@@ -222,7 +222,7 @@ fn f32_cutoff_survives_causal_mask_and_cross_block_selection() {
 }
 
 #[test]
-fn candidate_decode_keeps_exact_scores_original_positions_and_mask_failures() {
+fn candidate_tiles_keep_exact_scores_original_positions_and_mask_failures() {
     use mlx_native::ops::deepseek41_candidates::{
         dispatch_deepseek41_masked_topk_into, DeepSeek41CandidateLayout,
     };
@@ -237,7 +237,14 @@ fn candidate_decode_keeps_exact_scores_original_positions_and_mask_failures() {
         let size = shape.iter().product::<usize>() * dtype.size_of();
         device.alloc_buffer(size, dtype, shape).unwrap()
     };
-    for (rows, keys) in [(1, 16384), (3, 66000), (6, 32767)] {
+    for (rows, keys) in [
+        (1, 16384),
+        (3, 66000),
+        (6, 32767),
+        (7, 65537),
+        (33, 65536),
+        (256, 66000),
+    ] {
         let start = keys - rows;
         let p = DeepSeek41IndexerParams {
             batch: 1,
@@ -338,8 +345,8 @@ fn candidate_decode_keeps_exact_scores_original_positions_and_mask_failures() {
         enc.commit_and_wait().unwrap();
         let actual = actual.as_slice::<i32>().unwrap();
         assert_eq!(actual, expected.as_slice::<i32>().unwrap());
-        if rows == 6 {
-            assert!(actual[3 * K..].iter().all(|&id| id == -1));
+        if rows >= 6 {
+            assert!(actual[3 * K..6 * K].iter().all(|&id| id == -1));
         }
         let dense = dense.as_slice::<f32>().unwrap();
         let mask = blocks.as_slice::<i32>().unwrap();
