@@ -14,6 +14,29 @@ struct DeepSeek41EngramGateParams {
     float dot_scale;
 };
 
+// One scalar per diagnostic gate. Even precise::exp can be one ULP off;
+// cancellation in the residual add makes that visible after BF16 rounding.
+// Reduce to [-log(2)/2, log(2)/2] with split log(2) before the polynomial.
+inline float ds41_engram_gate_exp(float x) {
+    if (abs(x) >= 80.0f) return exp(x);
+    const float n = rint(x * 1.4426950408889634f);
+    const float r0 = fma(-n, 0.693145751953125f, x);
+    const float ln2_tail = 1.4286068203094172e-6f;
+    const float r = fma(-n, ln2_tail, r0);
+    const float dr = fma(-n, ln2_tail, r0 - r);
+    // Degree-eight Taylor series on the reduced interval.
+    float p = fma(r, 1.0f / 40320.0f, 1.0f / 5040.0f);
+    p = fma(r, p, 1.0f / 720.0f);
+    p = fma(r, p, 1.0f / 120.0f);
+    p = fma(r, p, 1.0f / 24.0f);
+    p = fma(r, p, 1.0f / 6.0f);
+    p = fma(r, p, 0.5f);
+    // Keep the low part of 1+r until adding the higher terms.
+    const float hi = 1.0f + r;
+    const float lo = r - (hi - 1.0f);
+    return ldexp(hi + fma(r, r * p, fma(hi, dr, lo)), int(n));
+}
+
 kernel void deepseek41_engram_gate_bf16(
         constant DeepSeek41EngramGateParams &p [[buffer(0)]],
         device const bfloat *stream            [[buffer(1)]],
@@ -71,7 +94,7 @@ kernel void deepseek41_engram_gate_bf16(
         const float k_rstd = 1.0f / sqrt(total.y / float(p.width) + p.norm_eps);
         const float dot = (total.z * (h_rstd * k_rstd)) * p.dot_scale;
         const float root = copysign(sqrt(max(abs(dot), 1.0e-6f)), dot);
-        gate = 1.0f / (1.0f + exp(-root));
+        gate = 1.0f / (1.0f + ds41_engram_gate_exp(-root));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
