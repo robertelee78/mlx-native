@@ -122,7 +122,7 @@ fn check_combined_decode(dtype: DType) {
     // 0 and 32. The two unit down products cancel. Rounding a down slot
     // before addition would lose the only remaining signal, 2^-9 * act.
     let mut bytes = vec![0u8; e * n * h / 32 * 17];
-    for col in [0, 32] {
+    for col in [0, 16, 32] {
         let start = (2 * n + col) * h / 32 * 17;
         bytes[start] = 127;
         bytes[start + 1] = 2;
@@ -134,6 +134,13 @@ fn check_combined_decode(dtype: DType) {
     bytes[first + 1] = 2;
     bytes[first + 17] = 118;
     bytes[first + 18] = 2;
+    // Both halves of each GGUF block: all codes, including the half-unit
+    // and negative zero, multiplied by the same nonzero activation.
+    for col in 0..32 {
+        let start = (2 * h + col) * n / 32 * 17;
+        bytes[start] = 127;
+        bytes[start + 1] = ((col % 16) << (4 * (col / 16))) as u8;
+    }
     let down = upload(&d, DType::U8, vec![bytes.len()], &bytes);
     let mut dense = vec![0f32; n * h];
     dense[0] = 1.;
@@ -192,7 +199,12 @@ fn check_combined_decode(dtype: DType) {
             let v = source[i * h];
             let act = bf16::from_f32(v / (1. + (-v).exp()) * v).to_f32();
             assert_eq!(row[h - 1], act / 512.);
-            assert!(row[..h - 1].iter().all(|&x| x == 0.));
+            for (col, &value) in row[..32].iter().enumerate() {
+                let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][col % 8];
+                let weight = if col & 8 == 0 { mag } else { -mag };
+                assert_eq!(value, bf16::from_f32(act * weight).to_f32(), "col {col}");
+            }
+            assert!(row[32..h - 1].iter().all(|&x| x == 0.));
         }
         order[0] = e as u32;
         assert_eq!(run(&order), 1);

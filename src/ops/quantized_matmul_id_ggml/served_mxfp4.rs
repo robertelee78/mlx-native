@@ -66,13 +66,12 @@ impl WidePlan {
     };
 
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape) -> Self {
-        // At 32 rows per expert, moving weights through threadgroup memory
-        // costs more than direct loads. Reserve staging for wide prefill.
+        // Avoid staging a full K128 bank when most rows would be idle.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
         if average < 96 {
             return Self::DIRECT;
         }
-        let tile_rows = 96;
+        let tile_rows = 128;
         Self {
             gate: TILED_GATE,
             down: TILED_DOWN,
@@ -229,6 +228,13 @@ fn dispatch<const GATE_ONLY: bool>(
     // Sum ceil(count[e] / tile_rows), at most one partial per expert.
     // The validated geometry bounds rows by 8192 * 6, experts by 384.
     let tiles = rows.min(rows.div_ceil(plan.tile_rows) + e - 1);
+    // Finish nearby column groups for a bounded set of routes before
+    // moving to the next slab. The direct kernel uses only x and y.
+    let slab = if plan.tile_rows == 128 {
+        tiles.min(16)
+    } else {
+        tiles
+    };
     let desc_bytes = (1 + 3 * tiles) * 4;
     let list_bytes = (rows + e) * 4;
     let desc = device.alloc_buffer(desc_bytes, DType::U32, vec![desc_bytes / 4])?;
@@ -274,7 +280,7 @@ fn dispatch<const GATE_ONLY: bool>(
                 (6, KernelArg::Buffer(up)),
                 (7, KernelArg::Buffer(scores)),
             ],
-            MTLSize::new(tiles as u64, (n / cols) as u64, 1),
+            MTLSize::new(slab as u64, (n / cols) as u64, tiles.div_ceil(slab) as u64),
             MTLSize::new(plan.threads, 1, 1),
         );
         encoder.memory_barrier();
