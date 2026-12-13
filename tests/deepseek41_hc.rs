@@ -267,6 +267,48 @@ fn check_overflow(device: &MlxDevice, registry: &mut KernelRegistry) {
     exact(&expanded, &[f32::INFINITY.to_bits(); 4]);
 }
 
+fn check_draft_block(device: &MlxDevice, registry: &mut KernelRegistry) {
+    // Trained pre-gate input where the CPU vector and scalar sigmoid
+    // differ by one ULP. Exercise both gates and the exact tail boundary.
+    let base = input(device, &[24], &[f32::from_bits(0xc091ed75); 24]);
+    let scale = input(device, &[3], &[1.; 3]);
+    for (rows, draft) in [(5, true), (5, false), (2, true), (4, true)] {
+        let mixes = input(device, &[rows, 24], &vec![0.; rows * 24]);
+        let pre = buffer(device, &[rows, 4]);
+        let post = buffer(device, &[rows, 4]);
+        let comb = buffer(device, &[rows, 4, 4]);
+        let mut encoder = device.command_encoder().unwrap();
+        let split = if draft {
+            dispatch_hc_dspark_split_sinkhorn
+        } else {
+            dispatch_hc_split_sinkhorn
+        };
+        let result = split(
+            &mut encoder,
+            registry,
+            device,
+            &mixes,
+            &scale,
+            &base,
+            &pre,
+            &post,
+            &comb,
+            rows as u32,
+        );
+        if rows == 4 {
+            assert!(result.is_err());
+            continue;
+        }
+        result.unwrap();
+        encoder.commit_and_wait().unwrap();
+        for i in 0..rows * 4 {
+            let vector = u32::from(draft && rows == 5 && i < 16);
+            assert_eq!(pre.as_slice::<u32>().unwrap()[i], 0x3c299cc1 + vector);
+            assert_eq!(post.as_slice::<u32>().unwrap()[i], 0x3ca9988f + vector);
+        }
+    }
+}
+
 #[test]
 fn same_input_split_and_ordered_cancellation_on_both_origins() {
     let device = MlxDevice::new().unwrap();
@@ -277,6 +319,7 @@ fn same_input_split_and_ordered_cancellation_on_both_origins() {
         }
         check_cancellation(&device, &mut registry);
         check_overflow(&device, &mut registry);
+        check_draft_block(&device, &mut registry);
         for width in [131, 1024, 5120] {
             check_split_and_mix(&device, &mut registry, width);
         }
@@ -285,7 +328,10 @@ fn same_input_split_and_ordered_cancellation_on_both_origins() {
                 std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
                 Ok("0" | "false" | "off")
             );
-        for name in DEEPSEEK41_HC_KERNELS {
+        for name in DEEPSEEK41_HC_KERNELS
+            .into_iter()
+            .chain(["deepseek41_hc_dspark_split_sinkhorn_f32"])
+        {
             let id = registry.pipeline_identity(name).unwrap();
             assert!(id.precise_fp32_math);
             assert_eq!(

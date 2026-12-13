@@ -74,7 +74,8 @@ inline float hc41_normalize(float x, ushort first, ushort stride) {
     return precise::divide(x, sum + HC41_EPS);
 }
 
-kernel void deepseek41_hc_split_sinkhorn_f32(
+template<bool Draft>
+kernel void hc41_split(
         device const float *mixes [[buffer(0)]],
         device const float *scale [[buffer(1)]],
         device const float *base  [[buffer(2)]],
@@ -94,7 +95,11 @@ kernel void deepseek41_hc_split_sinkhorn_f32(
     const bool invalid = simd_any(!isfinite(value));
     if (lane >= 16) {
         if (lane < 24) {
-            const float weight = invalid ? NAN : hc41_sigmoid(value);
+            // CPU DSpark applies sigmoid to contiguous [1,5,4] gates:
+            // one vector group of 16 values, then four scalar expf calls.
+            const float weight = invalid ? NAN : Draft && token < 4
+                ? precise::divide(1.0f, 1.0f + ds41_exp(-value))
+                : hc41_sigmoid(value);
             const ulong offset = ulong(token) * 4 + (lane & 3);
             if (lane < 20) pre[offset] = weight + HC41_EPS;
             else post[offset] = 2.0f * weight;
@@ -124,6 +129,11 @@ kernel void deepseek41_hc_split_sinkhorn_f32(
     }
     comb[offset] = value;
 }
+
+template [[host_name("deepseek41_hc_split_sinkhorn_f32")]]
+kernel decltype(hc41_split<false>) hc41_split<false>;
+template [[host_name("deepseek41_hc_dspark_split_sinkhorn_f32")]]
+kernel decltype(hc41_split<true>) hc41_split<true>;
 
 kernel void deepseek41_hc_pre_f32(
         constant uint &width        [[buffer(0)]],
