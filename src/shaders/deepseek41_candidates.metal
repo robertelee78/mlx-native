@@ -53,6 +53,7 @@ kernel void deepseek41_candidate_maxima_f32(
 
 // A row is either the block maxima or the ordered sparse positions expanded
 // from the compact mask. Return (ordered score, original position).
+template <bool compact>
 inline uint2 candidate_at(device const uint *scores, device const int *mask,
                           uint size, uint valid, uint i) {
     uint pos = i;
@@ -61,12 +62,15 @@ inline uint2 candidate_at(device const uint *scores, device const int *mask,
         if (block < 0 || uint(block) > valid / size) return uint2(0);
         pos = uint(block) * size + i % size;
     }
-    return uint2(pos < valid ? candidate_key(scores[pos]) : 0u, pos);
+    // The compact stream is in candidate order, but ties and returned IDs
+    // always refer to the original key positions, including masked gaps.
+    return uint2(pos < valid ? candidate_key(scores[compact ? i : pos]) : 0u, pos);
 }
 
 // Select the kth key in four MSB-first histogram passes, not k scans. Eight
 // SIMD groups each own one contiguous stripe range and a private histogram.
 // The returned second component is the quota at the exact cutoff score.
+template <bool compact>
 inline uint2 candidate_cutoff(
         device const uint *scores, device const int *mask,
         uint size, uint valid, uint n, uint k,
@@ -81,7 +85,7 @@ inline uint2 candidate_cutoff(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint base = begin; base < end; base += 32) {
             const uint i = base + lane;
-            const uint key = i < end ? candidate_at(scores, mask, size, valid, i).x : 0u;
+            const uint key = i < end ? candidate_at<compact>(scores, mask, size, valid, i).x : 0u;
             const uint digit = (key >> shift) & 255u;
             const uint vote = uint(i < end && (key & known) == prefix);
             // Exact ties and wholly masked stripes need only a single add.
@@ -115,6 +119,7 @@ inline uint2 candidate_cutoff(
 
 // Rank by original position within the winners. Count strictly-better and
 // tied keys separately so the first quota ties win, including across stripes.
+template <bool compact = false>
 inline void candidate_select(
         device const uint *scores, device const int *mask, device int *out,
         uint size, uint valid, uint n, uint k, int offset,
@@ -131,11 +136,11 @@ inline void candidate_select(
     const uint span = ((n + 255u) / 256u) * 32u;
     const uint begin = sg * span;
     const uint end = min(n, begin + span);
-    const uint2 cut = candidate_cutoff(scores, mask, size, valid, n, k, begin, end,
-                                       tid, sg, lane, bins, shared);
+    const uint2 cut = candidate_cutoff<compact>(scores, mask, size, valid, n, k, begin, end,
+                                               tid, sg, lane, bins, shared);
     uint better = 0, equal = 0;
     for (uint i = begin + lane; i < end; i += 32) {
-        const uint key = candidate_at(scores, mask, size, valid, i).x;
+        const uint key = candidate_at<compact>(scores, mask, size, valid, i).x;
         better += uint(key > cut.x);
         equal += uint(key == cut.x);
     }
@@ -155,7 +160,7 @@ inline void candidate_select(
     const uint missing = k - total_better - cut.y;
     for (uint base = begin; base < end; base += 32) {
         const uint i = base + lane;
-        const uint2 item = i < end ? candidate_at(scores, mask, size, valid, i) : uint2(0);
+        const uint2 item = i < end ? candidate_at<compact>(scores, mask, size, valid, i) : uint2(0);
         const uint gt = uint(item.x > cut.x);
         const uint eq = uint(item.x == cut.x);
         const uint earlier = prior.x + simd_prefix_exclusive_sum(gt);
@@ -204,19 +209,12 @@ kernel void deepseek41_served_index_topk_i32(
                      tid, sg, lane, bins, shared);
 }
 
-kernel void deepseek41_candidate_masked_topk_i32(
-        constant CandidateParams &p  [[buffer(0)]],
-        device const uint *scores    [[buffer(1)]],
-        device const int *candidates [[buffer(2)]],
-        device int *output           [[buffer(3)]],
-        constant uint &stride        [[buffer(4)]],
-        constant uint &column        [[buffer(5)]],
-        uint row                     [[threadgroup_position_in_grid]],
-        uint tid                     [[thread_index_in_threadgroup]],
-        uint sg                      [[simdgroup_index_in_threadgroup]],
-        uint lane                    [[thread_index_in_simdgroup]]) {
-    threadgroup atomic_uint bins[8 * 256];
-    threadgroup uint2 shared[9];
+template <bool compact>
+inline void masked_topk(
+        constant CandidateParams &p, device const uint *scores,
+        device const int *candidates, device int *output, uint stride, uint column,
+        uint row, uint tid, uint sg, uint lane,
+        threadgroup atomic_uint *bins, threadgroup uint2 *shared) {
     const uint valid = candidate_reachable(p, row);
     const uint reachable_blocks = (valid + p.block_size - 1) / p.block_size;
     device const int *mask = candidates + ulong(row) * p.capacity;
@@ -240,7 +238,40 @@ kernel void deepseek41_candidate_masked_topk_i32(
         for (uint i = tid; i < 512; i += 256) out[i] = -1;
         return;
     }
-    candidate_select(scores + ulong(row) * p.width, mask, out, p.block_size,
-                     valid, p.capacity * p.block_size, 512, p.offset,
-                     tid, sg, lane, bins, shared);
+    const uint width = compact ? p.capacity * p.block_size : p.width;
+    candidate_select<compact>(scores + ulong(row) * width, mask, out, p.block_size,
+                              valid, p.capacity * p.block_size, 512, p.offset,
+                              tid, sg, lane, bins, shared);
+}
+
+kernel void deepseek41_candidate_masked_topk_i32(
+        constant CandidateParams &p  [[buffer(0)]],
+        device const uint *scores    [[buffer(1)]],
+        device const int *candidates [[buffer(2)]],
+        device int *output           [[buffer(3)]],
+        constant uint &stride        [[buffer(4)]],
+        constant uint &column        [[buffer(5)]],
+        uint row                     [[threadgroup_position_in_grid]],
+        uint tid                     [[thread_index_in_threadgroup]],
+        uint sg                      [[simdgroup_index_in_threadgroup]],
+        uint lane                    [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[8 * 256];
+    threadgroup uint2 shared[9];
+    masked_topk<false>(p, scores, candidates, output, stride, column, row, tid, sg, lane, bins, shared);
+}
+
+kernel void deepseek41_candidate_gathered_topk_i32(
+        constant CandidateParams &p  [[buffer(0)]],
+        device const uint *scores    [[buffer(1)]],
+        device const int *candidates [[buffer(2)]],
+        device int *output           [[buffer(3)]],
+        constant uint &stride        [[buffer(4)]],
+        constant uint &column        [[buffer(5)]],
+        uint row                     [[threadgroup_position_in_grid]],
+        uint tid                     [[thread_index_in_threadgroup]],
+        uint sg                      [[simdgroup_index_in_threadgroup]],
+        uint lane                    [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[8 * 256];
+    threadgroup uint2 shared[9];
+    masked_topk<true>(p, scores, candidates, output, stride, column, row, tid, sg, lane, bins, shared);
 }

@@ -48,6 +48,7 @@ pub fn register(registry: &mut KernelRegistry) {
         DEEPSEEK41_SERVED_INDEX_DECODE,
         DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE,
     );
+    registry.register_source(gather::GATHER, DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE);
     registry.register_source(
         DEEPSEEK41_SERVED_INDEX_PREFILL,
         DEEPSEEK41_SERVED_INDEX_SHADER_SOURCE,
@@ -698,6 +699,9 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     );
     Ok(())
 }
+
+mod gather;
+pub use gather::dispatch_deepseek41_served_index_gather;
 
 mod query_tiles;
 pub use query_tiles::{

@@ -18,12 +18,14 @@ pub static DEEPSEEK41_CANDIDATES_SHADER_SOURCE: &str =
 const MAXIMA: &str = "deepseek41_candidate_maxima_f32";
 const SELECT: &str = "deepseek41_candidate_blocks_i32";
 const MASKED: &str = "deepseek41_candidate_masked_topk_i32";
+const GATHERED: &str = "deepseek41_candidate_gathered_topk_i32";
 const CAUSAL: &str = "deepseek41_served_index_topk_i32";
 const THREADS: u64 = 256;
 pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(CAUSAL, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     for name in DEEPSEEK41_CANDIDATE_KERNELS {
         registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     }
@@ -298,11 +300,32 @@ pub fn dispatch_deepseek41_masked_topk_into(
     let dst = validate(output, DType::I32, layout.shape(row_stride as u32), true)?;
     disjoint(src, dst)?;
     disjoint(mask, dst)?;
-    let masked = pipeline(registry, device, MASKED)?;
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![src, mask], vec![dst]);
     }
+    encode_masked(
+        encoder, registry, device, scores, candidates, output, row_stride, column_offset, layout, false,
+    )
+}
+
+/// Both callers validate the logical and physical ranges (including the
+/// different score strides) and supply the capture ranges before encoding.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_masked(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    scores: &MlxBuffer,
+    candidates: &MlxBuffer,
+    output: &MlxBuffer,
+    row_stride: usize,
+    column_offset: usize,
+    layout: DeepSeek41CandidateLayout,
+    compact: bool,
+) -> Result<()> {
+    let p = &layout.params;
+    let masked = pipeline(registry, device, if compact { GATHERED } else { MASKED })?;
     encoder.encode_threadgroups_with_args(
         masked,
         &[
