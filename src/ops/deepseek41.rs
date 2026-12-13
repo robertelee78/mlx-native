@@ -57,6 +57,19 @@ pub(super) fn validate_storage(
     Ok((start, end))
 }
 
+/// MXFP4 expert banks are either packed bytes or have a logical GGUF shape.
+pub(super) fn mxfp4_bank(w: &MlxBuffer, e: usize, n: usize, width: usize) -> Result<MemRange> {
+    let bytes = e * n * (width / 32) * 17;
+    let logical = [e, n, width];
+    let packed = [bytes];
+    let shape: &[usize] = if w.shape().len() == 1 {
+        &packed
+    } else {
+        &logical
+    };
+    validate_storage(w, DType::U8, shape, bytes, false)
+}
+
 /// Checkpoint and oracle geometries admitted by the V4.1 native primitives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeepSeek41Shape {

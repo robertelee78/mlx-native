@@ -62,6 +62,51 @@ kernel void deepseek41_projection_bf16(
     ds41_project(p, x, weight, output, group, lane);
 }
 
+struct ExpertProjectionDims { uint per_input, experts, n, k; };
+constant float expert_e2m1[16] = {
+    0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6
+};
+
+kernel void deepseek41_projection_expert_block32(
+        constant ExpertProjectionDims &p [[buffer(0)]],
+        device const float *x            [[buffer(1)]],
+        device const uchar *weight       [[buffer(2)]],
+        device const uint *ids           [[buffer(3)]],
+        device float *output             [[buffer(4)]],
+        uint2 group                      [[threadgroup_position_in_grid]],
+        uint lane                        [[thread_index_in_simdgroup]]) {
+    const uint expert = ids[group.y];
+    const ulong dst = ulong(group.y) * p.n + group.x;
+    if (expert >= p.experts) {
+        if (!lane) output[dst] = NAN;
+        return;
+    }
+    x += ulong(group.y / p.per_input) * p.k;
+    const uint blocks = p.k / 32;
+    weight += (ulong(expert) * p.n + group.x) * blocks * 17;
+    float sum = 0;
+    for (uint first = 0; first < blocks; first += 32) {
+        const uint block = first + lane;
+        float dot = 0;
+        if (block < blocks) {
+            device const uchar *b = weight + 17 * block;
+            // One E8M0 scale, then low nibbles 0..15 and high 16..31.
+            const uint e = b[0];
+            const float scale = as_type<float>(e == 0 ? 0x00400000u : e << 23);
+            for (uint i = 0; i < 32; ++i) {
+                const uint code = (b[1 + (i & 15)] >> ((i / 16) * 4)) & 15;
+                dot = fma(x[32 * block + i], expert_e2m1[code], dot);
+            }
+            dot *= scale;
+        }
+        // Different blocks have different scales. The generic expert MV's
+        // striped partial sums do not preserve the diagnostic K order.
+        for (uint j = 0; j < min(32u, blocks - first); ++j)
+            sum += simd_shuffle(dot, ushort(j));
+    }
+    if (!lane) output[dst] = sum;
+}
+
 // Each lane owns one complete 32-wide block. Never fold lanes across
 // blocks with simd_sum: cancellation at a block boundary changes BF16.
 template<typename Weight>

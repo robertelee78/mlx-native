@@ -207,6 +207,78 @@ fn check_grouped(device: &MlxDevice, registry: &mut KernelRegistry) {
     }
 }
 
+fn check_experts(device: &MlxDevice, registry: &mut KernelRegistry) {
+    use mlx_native::ops::deepseek41::DeepSeek41Shape;
+    let shape = DeepSeek41Shape::SyntheticDspark;
+    let mut ids = matrix(device, DType::U32, 2, 3);
+    ids.as_mut_slice::<u32>()
+        .unwrap()
+        .copy_from_slice(&[0, 1, 2, 2, 1, 8]);
+    for (rows, k, n) in [(2, 1024, 512), (6, 512, 1024)] {
+        let mut input = matrix(device, DType::F32, rows, k);
+        for (row, x) in input
+            .as_mut_slice::<f32>()
+            .unwrap()
+            .chunks_mut(k)
+            .enumerate()
+        {
+            x.fill(0.);
+            x[0] = 67108864.;
+            x[32] = -67108864.;
+            x[64] = (row + 1) as f32;
+            x[k - 1] = -4.;
+        }
+        let bytes = shape.experts() * n * (k / 32) * 17;
+        let mut bank = device.alloc_buffer(bytes, DType::U8, vec![bytes]).unwrap();
+        let stride = n * (k / 32);
+        for (i, block) in bank
+            .as_mut_slice::<u8>()
+            .unwrap()
+            .chunks_mut(17)
+            .enumerate()
+        {
+            block[0] = 127 + (i / stride) as u8;
+            block[1..].fill(0xb2); // 1, -1.5
+        }
+        let out = matrix(device, DType::F32, 6, n);
+        let mut encoder = device.command_encoder().unwrap();
+        dispatch_deepseek41_expert_block32(
+            &mut encoder,
+            registry,
+            device,
+            &input,
+            &bank,
+            &ids,
+            &out,
+            shape,
+        )
+        .unwrap();
+        encoder.commit_and_wait().unwrap();
+        for (slot, y) in out.as_slice::<f32>().unwrap().chunks(n).enumerate() {
+            if slot == 5 {
+                assert!(y.iter().all(|v| v.is_nan()));
+            } else {
+                let scale = [1., 2., 4., 4., 2.][slot];
+                let expected = (7 + slot / (6 / rows)) as f32 * scale;
+                assert!(y.iter().all(|v| v.to_bits() == expected.to_bits()));
+            }
+        }
+        let short = bank.slice_view(0, bytes - 17);
+        let mut encoder = device.command_encoder().unwrap();
+        assert!(dispatch_deepseek41_expert_block32(
+            &mut encoder,
+            registry,
+            device,
+            &input,
+            &short,
+            &ids,
+            &out,
+            shape,
+        )
+        .is_err());
+    }
+}
+
 #[test]
 fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
     let device = MlxDevice::new().unwrap();
@@ -224,6 +296,7 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
         }
         check_dspark(&device, &mut registry);
         check_grouped(&device, &mut registry);
+        check_experts(&device, &mut registry);
         let runtime = explicit
             || matches!(
                 std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
@@ -232,7 +305,10 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
         for name in DEEPSEEK41_PROJECTION_KERNELS
             .into_iter()
             .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
-            .chain(["deepseek41_projection_grouped_bf16"])
+            .chain([
+                "deepseek41_projection_grouped_bf16",
+                "deepseek41_projection_expert_block32",
+            ])
         {
             let id = registry.pipeline_identity(name).unwrap();
             assert!(id.precise_fp32_math);
