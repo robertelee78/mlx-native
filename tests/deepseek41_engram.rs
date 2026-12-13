@@ -185,6 +185,19 @@ fn exact_four_lane_add_with_image_mask_and_signed_floor() {
 }
 
 #[test]
+fn cancellation_exposes_one_ulp_in_the_gate_exponential() {
+    let d = 1024;
+    let mut case = Case::new(1, 1, d);
+    // Unit inputs make both norms exact. The signed dot is -5/128;
+    // one ULP in exp(sqrt(5/128)) changes the final BF16 at column 0.
+    case.stream[..d].fill(bf16::from_f32(-1.0));
+    case.kv[..d].fill(bf16::ONE);
+    case.weight[..d].fill(5.0 / 4096.0);
+    case.kv[4 * d] = bf16::from_f32(2.21875);
+    case.check(None);
+}
+
+#[test]
 fn text_decode_keeps_fused_weights_and_update_in_f32_until_final_rne() {
     let d = 1024;
     let mut case = Case::new(1, 1, d);
