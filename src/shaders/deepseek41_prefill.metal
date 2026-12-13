@@ -12,8 +12,15 @@ using namespace mpp::tensor_ops;
 
 struct Prefill41 {
     uint start, ring, compressed, ratio;
-    uint rows, prefix, k, grouped;
+    uint rows, prefix, k, flags; // bit 0: grouped rotation; bit 1: BF16 output
 };
+
+// Every route has already rounded and validated the rotated head. Store
+// it directly in the next projection's representation.
+inline void pf41_store(device uchar *dst, uint flags, ulong at, float value) {
+    if (flags & 2u) reinterpret_cast<device bfloat *>(dst)[at] = bfloat(value);
+    else reinterpret_cast<device float *>(dst)[at] = value;
+}
 
 struct Prefill41Tile {
     uint2 slot[128]; // (0 absent, 1 slab, 2 incoming), row
@@ -231,7 +238,7 @@ kernel void pf41_attention(
         const device float *sinks            [[buffer(5)]],
         const device float *phases           [[buffer(6)]],
         device atomic_uint *invalid          [[buffer(7)]],
-        device float *output                 [[buffer(8)]],
+        device uchar *output                 [[buffer(8)]],
         uint2 group                          [[threadgroup_position_in_grid]],
         uint tid                             [[thread_index_in_threadgroup]],
         uint sg                              [[simdgroup_index_in_threadgroup]],
@@ -364,7 +371,7 @@ kernel void pf41_attention(
                 const half2 win(local_product[block][i], local_product[block][i + 1]);
                 v = float2(win + half2(v));
             }
-            if (!p.grouped) v = float2(bfloat2(v));
+            if (!(p.flags & 1u)) v = float2(bfloat2(v));
             if (d >= 448) {
                 const ulong pos = ulong(row) * 64 + d - 448;
                 const float cs = phases[pos], sn = phases[pos + 1];
@@ -383,7 +390,7 @@ kernel void pf41_attention(
         for (ushort i = 0; i < 16; ++i) {
             const auto ix = pv.get_multidimensional_index(i);
             const ulong at = offset + ix[1] * 512 + sg * 128 + block * 32 + ix[0];
-            output[at] = (failed & (1u << ix[1])) ? 0.f : float(acc[block][i]);
+            pf41_store(output, p.flags, at, (failed & (1u << ix[1])) ? 0.f : float(acc[block][i]));
         }
     }
 }
@@ -459,7 +466,7 @@ kernel void pf41_fragment(
         const device float *sinks            [[buffer(5)]],
         const device float *phases           [[buffer(6)]],
         device atomic_uint *invalid          [[buffer(7)]],
-        device float *output                 [[buffer(8)]],
+        device uchar *output                 [[buffer(8)]],
         uint2 group                          [[threadgroup_position_in_grid]],
         uint tid                             [[thread_index_in_threadgroup]],
         uint sg                              [[simdgroup_index_in_threadgroup]],
@@ -553,7 +560,7 @@ kernel void pf41_fragment(
         for (ushort e = 0; e < 16; ++e) {
             const auto ix = pv.get_multidimensional_index(e);
             const ulong at = offset + ix[1] * 512 + quarter * 128 + block * 32 + ix[0];
-            output[at] = (failed & (1u << ix[1])) ? 0.f : acc[block][e];
+            pf41_store(output, p.flags, at, (failed & (1u << ix[1])) ? 0.f : acc[block][e]);
         }
     }
 }

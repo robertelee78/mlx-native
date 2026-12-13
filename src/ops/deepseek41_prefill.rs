@@ -59,8 +59,8 @@ fn error(msg: &str) -> MlxError {
 /// 64; wide takes other K with at most 1024 total span columns.
 ///
 /// `sinks` is F32 `[64]`. `phases` is F32 `[R,64]`, interleaved cosine and
-/// positive-direction sine; the kernel applies the inverse. Output is F32
-/// `[1,R,64,512]` containing widened BF16 heads. Bad indices or nonfinite
+/// positive-direction sine; the kernel applies the inverse. Output is
+/// `[1,R,64,512]` BF16 heads or their exact F32 widening. Bad indices or nonfinite
 /// operands zero affected heads and atomically OR bit zero of `invalid` U32
 /// `[1]`. Writable buffers must be disjoint from all other arguments, including
 /// across separate mappings. Caller orders input writes; includes output barrier.
@@ -137,7 +137,10 @@ pub fn dispatch_deepseek41_prefill(
         .transpose()?;
     let table = validate(phases, DType::F32, &[rows, 64], false)?;
     let flag = validate(invalid, DType::U32, &[1], true)?;
-    let dst = validate(output, DType::F32, q.shape(), true)?;
+    if !matches!(output.dtype(), DType::BF16 | DType::F32) {
+        return Err(error("expected BF16 or F32 heads"));
+    }
+    let dst = validate(output, output.dtype(), q.shape(), true)?;
     let reads = [query, cache, incoming, sink, table];
     let writes = [flag, dst];
     for (i, &(a, b)) in writes.iter().enumerate() {
@@ -183,7 +186,8 @@ pub fn dispatch_deepseek41_prefill(
         n,
         prefix,
         logical_k,
-        u32::from(matches!(route, FlashGrouped | GatherGrouped)),
+        u32::from(matches!(route, FlashGrouped | GatherGrouped))
+            | (u32::from(output.dtype() == DType::BF16) << 1),
     ];
     encoder.set_op_kind(CapturedOpKind::Sdpa);
     if encoder.is_capturing() {
