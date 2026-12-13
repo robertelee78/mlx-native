@@ -140,6 +140,45 @@ impl Case {
         [(end - begin) * 1e3, start.elapsed().as_secs_f64() * 1e3]
     }
 
+    fn check_compact(
+        &self,
+        device: &MlxDevice,
+        registry: &mut KernelRegistry,
+        banks: &[MlxBuffer; 3],
+        reference: &[MlxBuffer; 2],
+        poison: bool,
+    ) {
+        let (m, k, h) = (self.tokens, self.shape.top_k(), self.shape.hidden_dim());
+        let ty = served_expert_input_dtype(m);
+        assert_eq!(ty, DType::BF16);
+        let mut input = buffer(device, ty, &[m, h]);
+        for (dst, &x) in input.as_logical_mut_slice::<bf16>().unwrap().iter_mut()
+            .zip(self.input.as_logical_slice::<f32>().unwrap())
+        {
+            *dst = bf16::from_f32(x);
+        }
+        let mut activated = buffer(device, ty, &[m * k, self.shape.intermediate_dim()]);
+        let mut down = buffer(device, DType::F32, &[m * k, h]);
+        if !poison {
+            activated.as_logical_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
+            down.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        }
+        let mut enc = device.command_encoder().unwrap();
+        let mut encode = |a: &MlxBuffer| dispatch_deepseek41_served_experts(
+            &mut enc, registry, device, &input, &self.ids, &self.scores, banks.each_ref(),
+            a, &down, self.shape,
+        );
+        assert!(encode(&reference[0]).is_err());
+        encode(&activated).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (&x, &y) in activated.as_logical_slice::<bf16>().unwrap().iter()
+            .zip(reference[0].as_logical_slice::<f32>().unwrap())
+        {
+            assert_eq!(x.to_f32().to_bits(), y.to_bits());
+        }
+        check_bits("compact raw down", &reference[1], &down, poison);
+    }
+
     fn compare(
         &self,
         device: &MlxDevice,
@@ -173,34 +212,7 @@ impl Case {
         check_bits("activation", &outputs[0][0], &outputs[1][0], poison);
         check_bits("raw down", &outputs[0][1], &outputs[1][1], poison);
         check_bits("update", &updates[0], &updates[1], false);
-        let ty = served_expert_input_dtype(m, self.shape);
-        assert_eq!(ty, DType::BF16);
-        let mut input = buffer(device, ty, &[m, h]);
-        for (dst, &x) in input.as_logical_mut_slice::<bf16>().unwrap().iter_mut()
-            .zip(self.input.as_logical_slice::<f32>().unwrap())
-        {
-            *dst = bf16::from_f32(x);
-        }
-        let mut activated = buffer(device, ty, &[m * k, self.shape.intermediate_dim()]);
-        let mut down = buffer(device, DType::F32, &[m * k, h]);
-        if !poison {
-            activated.as_logical_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
-            down.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
-        }
-        let mut enc = device.command_encoder().unwrap();
-        let mut encode = |a: &MlxBuffer| dispatch_deepseek41_served_experts(
-            &mut enc, registry, device, &input, &self.ids, &self.scores, banks.each_ref(),
-            a, &down, self.shape,
-        );
-        assert!(encode(&outputs[1][0]).is_err());
-        encode(&activated).unwrap();
-        enc.commit_and_wait().unwrap();
-        for (&x, &y) in activated.as_logical_slice::<bf16>().unwrap().iter()
-            .zip(outputs[0][0].as_logical_slice::<f32>().unwrap())
-        {
-            assert_eq!(x.to_f32().to_bits(), y.to_bits());
-        }
-        check_bits("compact raw down", &outputs[0][1], &down, poison);
+        self.check_compact(device, registry, banks, &outputs[0], poison);
         if poison {
             assert!(updates[1].as_logical_slice::<f32>().unwrap().iter().all(|x| *x == 0.));
         }
@@ -267,6 +279,18 @@ fn served_mxfp4_tiled_tails_and_faults() {
     let mut registry = KernelRegistry::new();
     let shape = DeepSeek41Shape::SyntheticMain;
     let weights = banks(&device, shape);
+    // One replay window: direct tiles still benefit from compact storage.
+    let mut direct = Case::new(&device, shape, &[8 * shape.top_k(); 16]);
+    assert_eq!(direct.tokens, 128);
+    assert_eq!(WidePlan::for_tokens(direct.tokens, shape).gate, GATE);
+    for poison in [false, true] {
+        if poison {
+            direct.ids.as_logical_mut_slice::<u32>().unwrap()[0] = shape.experts() as u32;
+        }
+        let reference = direct.outputs(&device, poison);
+        direct.run::<false>(&device, &mut registry, &weights, WidePlan::DIRECT, &reference);
+        direct.check_compact(&device, &mut registry, &weights, &reference, poison);
+    }
     for counts in [
         [0, 1, 15, 16, 17, 31, 32, 33, 95, 96, 97, 191, 192, 230, 240, 250],
         [0, 1, 15, 16, 17, 63, 64, 65, 95, 96, 97, 191, 192, 260, 270, 286],

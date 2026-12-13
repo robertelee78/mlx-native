@@ -7,6 +7,8 @@ use metal::MTLSize;
 
 const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
+const DIRECT_COMPACT_GATE: &str = "deepseek41_served_dense_direct_compact_gate_up";
+const DIRECT_COMPACT_DOWN: &str = "deepseek41_served_dense_direct_compact_down";
 const TILED_GATE: &str = "deepseek41_served_dense_tiled_gate_up";
 const TILED_DOWN: &str = "deepseek41_served_dense_tiled_down";
 const COMPACT_GATE: &str = "deepseek41_served_dense_compact_gate_up";
@@ -24,6 +26,8 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
     for name in [
         GATE,
         DOWN,
+        DIRECT_COMPACT_GATE,
+        DIRECT_COMPACT_DOWN,
         TILED_GATE,
         TILED_DOWN,
         COMPACT_GATE,
@@ -69,14 +73,6 @@ impl WidePlan {
         down_cols: 32,
     };
 
-    fn input_dtype(self) -> DType {
-        if self.tile_rows == 128 {
-            DType::BF16
-        } else {
-            DType::F32
-        }
-    }
-
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape) -> Self {
         // Avoid staging a full K128 bank when most rows would be idle.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
@@ -96,8 +92,13 @@ impl WidePlan {
 
 /// Preferred storage for both the expert input and its weighted intermediate.
 /// The F32 representation remains valid at every token count.
-pub fn served_expert_input_dtype(tokens: usize, shape: DeepSeek41Shape) -> DType {
-    WidePlan::for_tokens(tokens, shape).input_dtype()
+pub fn served_expert_input_dtype(tokens: usize) -> DType {
+    // The CED replay window and larger prefill calls amortize input packing.
+    if tokens >= 128 {
+        DType::BF16
+    } else {
+        DType::F32
+    }
 }
 
 /// Input `[tokens, hidden]` is BF16-rounded F32, or BF16 when selected by
@@ -168,9 +169,12 @@ fn dispatch<const GATE_ONLY: bool>(
     }
     let rows = tokens * k;
     let storage = match input.dtype() {
-        DType::BF16 if plan.input_dtype() == DType::BF16 => {
-            plan.gate = COMPACT_GATE;
-            plan.down = COMPACT_DOWN;
+        DType::BF16 if served_expert_input_dtype(tokens) == DType::BF16 => {
+            (plan.gate, plan.down) = if plan.tile_rows == 128 {
+                (COMPACT_GATE, COMPACT_DOWN)
+            } else {
+                (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN)
+            };
             DType::BF16
         }
         _ => DType::F32,

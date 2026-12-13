@@ -12,12 +12,25 @@ struct ServedExpert {
 // MXFP4: one power of two per 32 values. Channels 0..15 are the low
 // nibbles; 16..31 are the high nibbles of those same bytes.
 constant float e2m1[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6};
+// E2M1 magnitude bits occupy the low half exponent and the high mantissa
+// bit. Widen before undoing the exponent shift, including magnitude one.
+// Both zero nibbles must produce +0.
+inline float4 expert_codes(ushort4 bits) {
+    const half4 encoded = as_type<half4>((bits & ushort4(7)) << 9);
+    const float4 magnitude = float4(encoded) * 16384.0f;
+    return select(magnitude, -magnitude, bits > ushort4(8));
+}
+
+inline bfloat4 scaled_codes(ushort4 codes, uint e) {
+    const float scale = as_type<float>(e == 0 ? 0x00400000u : e << 23);
+    return bfloat4(scale * expert_codes(codes));
+}
+
 inline bfloat4 unpack4(device const uchar *block, uint pack, uint shift) {
     uint e = block[0];
-    float scale = as_type<float>(e == 0 ? 0x00400000u : e << 23);
     uint4 q =
         (uint4(*reinterpret_cast<device const packed_uchar4 *>(block + 1 + pack * 4)) >> shift) & 15u;
-    return bfloat4(scale * float4(e2m1[q.x], e2m1[q.y], e2m1[q.z], e2m1[q.w]));
+    return scaled_codes(ushort4(q), e);
 }
 
 inline float served_activation(float gate, float up, float score) {
@@ -30,17 +43,17 @@ inline float served_activation(float gate, float up, float score) {
                : NAN;
 }
 
-template <bool Gate>
+template <bool Gate, typename X = packed_float4, typename Y = float>
 kernel void
-served_experts(constant ServedExpert &p [[buffer(0)]], device const packed_float4 *input [[buffer(1)]],
+served_experts(constant ServedExpert &p [[buffer(0)]], device const X *input [[buffer(1)]],
                device const uchar *weight [[buffer(2)]], device const uint *tiles [[buffer(3)]],
-               device const uint *ids [[buffer(4)]], device float *output [[buffer(5)]],
+               device const uint *ids [[buffer(4)]], device Y *output [[buffer(5)]],
                device const uchar *up [[buffer(6)]], device const float *scores [[buffer(7)]],
                uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint count = tiles[0];
     if (count & 0x80000000u) {
         if (tile.x == 0)
-            for (uint pos = 0; pos < p.rows; pos++) output[pos * p.n + tile.y * 32 + lane] = NAN;
+            for (uint pos = 0; pos < p.rows; pos++) output[pos * p.n + tile.y * 32 + lane] = Y(NAN);
         return;
     }
     if (tile.x >= count) return;
@@ -69,7 +82,7 @@ served_experts(constant ServedExpert &p [[buffer(0)]], device const packed_float
     for (uint pos = 0; pos < stride; pos += 4) {
 #pragma unroll
         for (uint j = 0; j < 4; j++) {
-            const bfloat4 x = bfloat4(float4(input[in_base[j] + pos]));
+            const bfloat4 x = bfloat4(input[in_base[j] + pos]);
             const bfloat4 y = unpack4(w + (j * p.k / 4 + pos / 8) * 17, pack, pos & 4);
             for (uint t = 0; t < 4; t++) {
                 a[j * 4 + t] = x[t];
@@ -95,7 +108,7 @@ served_experts(constant ServedExpert &p [[buffer(0)]], device const packed_float
         if constexpr (Gate) {
             value = served_activation(value, pair[i], scores[id]);
         }
-        output[id * p.n + col + pos[0]] = value;
+        output[id * p.n + col + pos[0]] = Y(value);
     }
 }
 
@@ -103,20 +116,11 @@ template [[host_name(
     "deepseek41_served_dense_gate_up")]] kernel decltype(served_experts<true>) served_experts<true>;
 template [[host_name(
     "deepseek41_served_dense_down")]] kernel decltype(served_experts<false>) served_experts<false>;
-
-// E2M1 magnitude bits occupy the low half exponent and the high mantissa
-// bit. Widen before undoing the exponent shift, including magnitude one.
-// Both zero nibbles must produce +0.
-inline float4 expert_codes(ushort4 bits) {
-    const half4 encoded = as_type<half4>((bits & ushort4(7)) << 9);
-    const float4 magnitude = float4(encoded) * 16384.0f;
-    return select(magnitude, -magnitude, bits > ushort4(8));
-}
-
-inline bfloat4 scaled_codes(ushort4 codes, uint e) {
-    const float scale = as_type<float>(e == 0 ? 0x00400000u : e << 23);
-    return bfloat4(scale * expert_codes(codes));
-}
+template [[host_name("deepseek41_served_dense_direct_compact_gate_up")]]
+kernel decltype(served_experts<true, packed_bfloat4, bfloat>)
+    served_experts<true, packed_bfloat4, bfloat>;
+template [[host_name("deepseek41_served_dense_direct_compact_down")]]
+kernel decltype(served_experts<false, packed_bfloat4>) served_experts<false, packed_bfloat4>;
 
 // K128 by 64 columns: gate/up or the left/right halves of down. Each
 // of the eight SIMD groups loads eight columns (one GGUF block per lane).
