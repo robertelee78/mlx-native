@@ -12,11 +12,13 @@ pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
     "deepseek41_served_hc_expand",
 ];
 const DECODE_DOT: &str = "deepseek41_served_hc_decode_dot";
+const DECODE_INPUT: &str = "deepseek41_served_hc_decode_input";
 const DECODE_SPLIT: &str = "deepseek41_served_hc_decode_split";
 pub fn register(registry: &mut KernelRegistry) {
-    for kernel in DEEPSEEK41_SERVED_HC_KERNELS
-        .into_iter()
-        .chain([DECODE_DOT, DECODE_SPLIT])
+    for kernel in
+        DEEPSEEK41_SERVED_HC_KERNELS
+            .into_iter()
+            .chain([DECODE_DOT, DECODE_INPUT, DECODE_SPLIT])
     {
         registry.register_source(
             kernel,
@@ -107,6 +109,69 @@ pub fn dispatch_served_hc_split_sinkhorn(
     )
 }
 
+fn decode_geometry(x: &MlxBuffer, epsilon: f32) -> Result<(usize, usize)> {
+    let invalid = || MlxError::InvalidArgument("invalid served HC dot geometry or epsilon".into());
+    let &[rows, 4, width] = x.shape() else {
+        return Err(invalid());
+    };
+    if width != 5120 || !(1..=6).contains(&rows) || !epsilon.is_finite() || epsilon <= 0. {
+        return Err(invalid());
+    }
+    Ok((rows, width))
+}
+
+/// Short target HC: project the next coefficients and normalize the
+/// collapse using the *previous* pre-mix. All six bindings must be disjoint.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_decode_input(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weight: &MlxBuffer,
+    previous: &MlxBuffer,
+    norm: &MlxBuffer,
+    mixes: &MlxBuffer,
+    output: &MlxBuffer,
+    epsilon: f32,
+    ffn: bool,
+) -> Result<()> {
+    let (rows, width) = decode_geometry(x, epsilon)?;
+    let kernel = prepare(
+        encoder,
+        registry,
+        device,
+        DECODE_INPUT,
+        640,
+        4,
+        [
+            (x, &[rows, 4, width]),
+            (weight, &[24, 4 * width]),
+            (previous, &[rows, 4]),
+            (norm, &[width]),
+            (mixes, &[rows, 24]),
+            (output, &[rows, width]),
+        ],
+    )?;
+    let params = [rows as u32, if ffn { 4 } else { 8 }, epsilon.to_bits()];
+    encoder.encode_threadgroups_with_args(
+        kernel,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&params))),
+            (1, KernelArg::Buffer(x)),
+            (2, KernelArg::Buffer(weight)),
+            (3, KernelArg::Buffer(mixes)),
+            (4, KernelArg::Buffer(previous)),
+            (5, KernelArg::Buffer(norm)),
+            (6, KernelArg::Buffer(output)),
+        ],
+        MTLSize::new(25, rows as u64, 1),
+        MTLSize::new(640, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
+}
+
 /// Short target control projection for 1..=6 rows of four 5120-wide streams.
 /// FFN and attention partition each stream into 128 and 256 element chunks respectively.
 #[allow(clippy::too_many_arguments)]
@@ -120,13 +185,7 @@ pub fn dispatch_served_hc_decode_dot(
     epsilon: f32,
     ffn: bool,
 ) -> Result<()> {
-    let invalid = || MlxError::InvalidArgument("invalid served HC dot geometry or epsilon".into());
-    let &[rows, 4, width] = x.shape() else {
-        return Err(invalid());
-    };
-    if width != 5120 || !(1..=6).contains(&rows) || !epsilon.is_finite() || epsilon <= 0. {
-        return Err(invalid());
-    }
+    let (rows, width) = decode_geometry(x, epsilon)?;
     let kernel = prepare(
         encoder,
         registry,

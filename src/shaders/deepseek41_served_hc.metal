@@ -119,16 +119,10 @@ kernel void deepseek41_served_hc_expand(
 // Short target rows: a SIMD partial covers all four streams across 256
 // attention channels or 128 FFN channels. Reduce the 20 or 40 partials
 // with a second SIMD fold, not the prefill path's serial reduction.
-kernel void deepseek41_served_hc_decode_dot(
-        constant ServedHcTile &p [[buffer(0)]],
-        device const float *x [[buffer(1)]],
-        device const float *w [[buffer(2)]],
-        device float *mix [[buffer(3)]],
-        uint2 tile [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float2 sums[40];
+inline void served_decode_dot(constant ServedHcTile &p, device const float *x,
+                              device const float *w, device float *mix,
+                              uint2 tile, uint tid, uint sg, uint lane,
+                              threadgroup float2 *sums) {
     const uint width = p.width; // adjacent channels per stream and thread
     const uint groups = 5120 / (32 * width);
     for (uint t = tid; t < groups * 32; t += 640) {
@@ -150,6 +144,73 @@ kernel void deepseek41_served_hc_decode_dot(
         if (lane + 32 < groups) pair += sums[lane + 32];
         pair = simd_sum(pair);
         if (lane == 0) mix[tile.y * 24 + tile.x] = pair.x * precise::rsqrt(pair.y / 20480.f + p.epsilon);
+    }
+}
+
+kernel void deepseek41_served_hc_decode_dot(
+        constant ServedHcTile &p [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const float *w [[buffer(2)]],
+        device float *mix [[buffer(3)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 sums[40];
+    served_decode_dot(p, x, w, mix, tile, tid, sg, lane, sums);
+}
+
+// The last group needs only the previous pre-mix, not any projection
+// from this launch. Preserve both BF16 boundaries and the RMS fold.
+kernel void deepseek41_served_hc_decode_input(
+        constant ServedHcTile &p [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const float *w [[buffer(2)]],
+        device float *mix [[buffer(3)]],
+        device const float *previous [[buffer(4)]],
+        device const float *weight [[buffer(5)]],
+        device float *out [[buffer(6)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 sums[40];
+    if (tile.x < 24) {
+        served_decode_dot(p, x, w, mix, tile, tid, sg, lane, sums);
+        return;
+    }
+    // Attention uses 640 lanes of eight values. FFN strides 256 lanes
+    // over the same chunks, so some lanes accumulate three chunks.
+    const uint threads = p.width == 8 ? 640 : 256;
+    const uint first = tile.y * 4;
+    float values[24];
+    float ss = 0;
+    if (tid < threads) {
+        for (uint chunk = tid; chunk < 640; chunk += threads) {
+            for (uint j = 0; j < 8; ++j) {
+                const uint col = chunk * 8 + j;
+                float v = 0;
+                for (uint r = 0; r < 4; ++r)
+                    v = fma(x[(first + r) * 5120 + col], previous[first + r], v);
+                v = float(bfloat(v));
+                values[(chunk / threads) * 8 + j] = v;
+                ss = fma(v, v, ss);
+            }
+        }
+    }
+    const float partial = simd_sum(ss);
+    if (lane == 0) sums[sg].x = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= threads) return;
+    float total = 0;
+    for (uint i = 0; i < threads / 32; ++i) total += sums[i].x;
+    const float inv = precise::rsqrt(total / 5120.f + p.epsilon);
+    for (uint chunk = tid; chunk < 640; chunk += threads) {
+        for (uint j = 0; j < 8; ++j) {
+            const uint col = chunk * 8 + j;
+            const bfloat unit = bfloat(values[(chunk / threads) * 8 + j] * inv);
+            out[tile.y * 5120 + col] = float(bfloat(float(unit) * float(bfloat(weight[col]))));
+        }
     }
 }
 
