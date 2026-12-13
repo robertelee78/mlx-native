@@ -1907,15 +1907,15 @@ kernel void hf2q_mul_mm_id_map0_impl<8>(
 //                            an out-of-range or duplicate expert id, or the
 //                            tile list would exceed `max_tiles`.
 //   htpe[1 + 3*t + 0..3]  — descriptor of tile t: (expert, first list entry,
-//                            valid rows <= 32). Tiles are emitted per expert
+//                            valid rows <= tile_rows). Tiles are emitted per expert
 //                            in ascending expert order, each expert's tiles
 //                            in ascending entry order.
 //   hids                  — compact routed-row list. Expert e's entries
 //                            start at the exclusive prefix sum of
 //                            (count + 1) over experts < e, and hold
 //                            `token * ne20 + slot` in ascending token order,
-//                            so each expert's 32-row tiles have exactly the
-//                            membership of the uniform-grid schedule. The
+//                            so the default 32-row tiles have the same
+//                            membership as the uniform-grid schedule. The
 //                            one padding entry per slice is never written.
 //
 // With `skip_masked`, an id equal to `n_experts` marks a masked route (the
@@ -1933,7 +1933,7 @@ kernel void hf2q_mul_mm_id_map0_impl<8>(
 //           adds its valid ids to per-expert counts (threadgroup atomics;
 //           the sum is order-free).
 //   Scan    exclusive prefix sums over experts of (count + 1) and
-//           ceil(count / 32); poison on an invalid token or more than
+//           ceil(count / tile_rows); poison on an invalid token or more than
 //           `max_tiles` tiles; each expert then writes its own descriptors.
 //   Pass 2  per round, each simdgroup ORs bit `lane` into its per-expert
 //           mask for every id of its tokens. The entry index of (token,
@@ -1954,7 +1954,7 @@ struct GgmlMatmulIdMm_Map0cParams {
     uint32_t max_tiles;   // descriptor capacity bound
     uint32_t n_experts;   // ne02
     uint32_t skip_masked; // 1: id == n_experts is a masked route, not an error
-    uint32_t _pad;
+    uint32_t tile_rows;   // capacity of each output descriptor
 };
 
 template<short ne20>
@@ -2026,7 +2026,7 @@ kernel void hf2q_mul_mm_id_map0c_impl(
         const uint count = e < n_experts
             ? atomic_load_explicit(&next[e], memory_order_relaxed) : 0u;
         const uint v_entry = e < n_experts ? count + 1u : 0u;
-        const uint v_tile  = (count + 31u) / 32u;
+        const uint v_tile  = (count + args.tile_rows - 1u) / args.tile_rows;
         const uint p_entry = simd_prefix_exclusive_sum(v_entry);
         const uint p_tile  = simd_prefix_exclusive_sum(v_tile);
         if (tiisg == 31) {
@@ -2066,10 +2066,10 @@ kernel void hf2q_mul_mm_id_map0c_impl(
         const uint first_entry = atomic_load_explicit(&next[e], memory_order_relaxed);
         device uint32_t * desc = (device uint32_t *) htpe + 1
             + 3 * atomic_load_explicit(&masks[n_experts + e], memory_order_relaxed);
-        for (uint r = 0; r < count; r += 32) {
+        for (uint r = 0; r < count; r += args.tile_rows) {
             desc[0] = e;
             desc[1] = first_entry + r;
-            desc[2] = (count - r < 32u) ? (count - r) : 32u;
+            desc[2] = min(count - r, args.tile_rows);
             desc += 3;
         }
     }

@@ -3593,7 +3593,7 @@ struct GgmlIdMmMap0cGpuParams {
     max_tiles: u32, // descriptor capacity; more tiles poison the schedule
     n_experts: u32,
     skip_masked: u32, // 1: id == n_experts is a masked route, not an error
-    _pad: u32,
+    tile_rows: u32,
 }
 
 /// Encode the compact `kernel_mul_mm_id_map0c_ne20_<top_k>` stage (ADR-063
@@ -3609,6 +3609,26 @@ fn encode_compact_map0(
     params: &GgmlIdMmDispatchParams,
     max_tiles: u64,
     skip_masked: bool,
+) -> Result<()> {
+    encode_compact_map0_tiled(
+        encoder, registry, device, ids, htpe, hids, params, max_tiles, skip_masked, 32,
+    )
+}
+
+// The row list, validation, and poison word are independent of the consumer's
+// tile height. Only served wide MXFP4 uses descriptors larger than 32 rows.
+#[allow(clippy::too_many_arguments)]
+fn encode_compact_map0_tiled(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    ids: &MlxBuffer,
+    htpe: &MlxBuffer,
+    hids: &MlxBuffer,
+    params: &GgmlIdMmDispatchParams,
+    max_tiles: u64,
+    skip_masked: bool,
+    tile_rows: u32,
 ) -> Result<()> {
     let kernel_name = match params.top_k {
         1 => "kernel_mul_mm_id_map0c_ne20_1",
@@ -3656,7 +3676,7 @@ fn encode_compact_map0(
             .map_err(|_| MlxError::InvalidArgument("compact tile bound exceeds u32".into()))?,
         n_experts: params.n_experts,
         skip_masked: u32::from(skip_masked),
-        _pad: 0,
+        tile_rows,
     };
     let shmem = shmem_bytes(simdgroups);
 
