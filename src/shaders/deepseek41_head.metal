@@ -55,8 +55,8 @@ inline void head41_write(device float *dst, device atomic_uint *invalid, float v
     *dst = isfinite(logit) ? logit : 0.0f;
 }
 
-// Four vocabulary columns share each eight-element input load. The affine
-// correction belongs to this lane's eight products, before the SIMD sum.
+// Factor each column's affine correction into the lane's eight products
+// before the SIMD sum. Reuse the packed weights across verification rows.
 kernel void deepseek41_head_fast(
         constant Head41Dims &p         [[buffer(0)]],
         device const float *x          [[buffer(1)]],
@@ -70,83 +70,39 @@ kernel void deepseek41_head_fast(
         uint lane                      [[thread_index_in_simdgroup]]) {
     const uint first = block * 8 + sg * 4;
     if (first >= p.n) return;
-    float sums[4] = {};
+    float sums[6][4] = {};
     for (ulong k = lane * 8; k < p.k; k += 256) {
-        float a[8];
-        float total = 0;
-        #pragma unroll
-        for (uint j = 0; j < 8; ++j) {
-            a[j] = float(bfloat(x[k + j]));
-            total += a[j];
-        }
         #pragma unroll
         for (uint c = 0; c < 4; ++c) {
             const ulong base = ulong(min(first + c, p.n - 1)) * p.k + k;
-            float dot = 0;
+            const float s = float(scales[base / 64]);
+            const float b = float(biases[base / 64]);
+            const auto q = reinterpret_cast<device const packed_uchar4 *>(codes + base);
+            const float4 lo = float4(q[0]), hi = float4(q[1]);
             #pragma unroll
-            for (uint j = 0; j < 8; ++j) dot = fma(a[j], float(codes[base + j]), dot);
-            sums[c] += fma(float(scales[base / 64]), dot, total * float(biases[base / 64]));
-        }
-    }
-    #pragma unroll
-    for (uint c = 0; c < 4; ++c) {
-        const float value = simd_sum(sums[c]);
-        if (lane == 0 && first + c < p.n) head41_write(output + first + c, invalid, value);
-    }
-}
-
-// A lane visits every eighth group. Reuse the eight F32 weights across
-// rows, finishing each eight-product sum before adding it to the lane.
-template <ushort Rows>
-kernel void head41_wide(
-        constant Head41Dims &p         [[buffer(0)]],
-        device const float *x          [[buffer(1)]],
-        device const uchar *codes      [[buffer(2)]],
-        device const bfloat *scales    [[buffer(3)]],
-        device const bfloat *biases    [[buffer(4)]],
-        device atomic_uint *invalid    [[buffer(5)]],
-        device float *output           [[buffer(6)]],
-        uint block                     [[threadgroup_position_in_grid]],
-        uint tid                       [[thread_index_in_threadgroup]]) {
-    const uint col = block * 8 + tid / 8;
-    const uint lane = tid % 8;
-    const ulong base = ulong(min(col, p.n - 1)) * p.k;
-    float sums[Rows] = {};
-    for (ulong k = lane * 64; k < p.k; k += 512) {
-        const float s = float(scales[(base + k) / 64]);
-        const float b = float(biases[(base + k) / 64]);
-        #pragma unroll
-        for (uint t = 0; t < 64; t += 8) {
-            float w[8];
-            #pragma unroll
-            for (uint j = 0; j < 8; ++j) w[j] = fma(s, float(codes[base + k + t + j]), b);
-            #pragma unroll
-            for (uint r = 0; r < Rows; ++r) {
-                float dot = 0;
+            for (uint r = 0; r < 6; ++r) if (r < p.m) {
+                const auto src = x + ulong(r) * p.k + k;
+                float dot = 0, total = 0;
                 #pragma unroll
                 for (uint j = 0; j < 8; ++j) {
-                    const float a = float(bfloat(x[ulong(r) * p.k + k + t + j]));
-                    dot = fma(a, w[j], dot);
+                    const float a = float(bfloat(src[j]));
+                    total += a;
+                    dot = fma(a, j < 4 ? lo[j] : hi[j - 4], dot);
                 }
-                sums[r] += dot;
+                sums[r][c] += fma(s, dot, total * b);
             }
         }
     }
     #pragma unroll
-    for (uint r = 0; r < Rows; ++r) {
-        float v = sums[r];
-        v += simd_shuffle_xor(v, 4);
-        v += simd_shuffle_xor(v, 2);
-        v += simd_shuffle_xor(v, 1);
-        if (lane == 0 && col < p.n) head41_write(output + ulong(r) * p.n + col, invalid, v);
+    for (uint r = 0; r < 6; ++r) if (r < p.m) {
+        #pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+            const float value = simd_sum(sums[r][c]);
+            if (lane == 0 && first + c < p.n)
+                head41_write(output + ulong(r) * p.n + first + c, invalid, value);
+        }
     }
 }
-
-typedef decltype(head41_wide<2>) Head41Wide;
-template [[host_name("deepseek41_head_wide2")]] kernel Head41Wide head41_wide<2>;
-template [[host_name("deepseek41_head_wide3")]] kernel Head41Wide head41_wide<3>;
-template [[host_name("deepseek41_head_wide4")]] kernel Head41Wide head41_wide<4>;
-template [[host_name("deepseek41_head_wide5")]] kernel Head41Wide head41_wide<5>;
 
 // Striped dots visit every eighth 128-input block. Within a block the
 // four quarters each supply four consecutive inputs to one 16-wide MMA.

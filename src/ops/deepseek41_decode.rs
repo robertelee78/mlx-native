@@ -29,7 +29,7 @@ pub fn register(registry: &mut KernelRegistry) {
 pub enum DeepSeek41DecodePolicy {
     /// BF16 both before and after inverse rotation.
     Unfused,
-    /// Rotate in F32; retain F32 at widths 1..=3, round to BF16 at 4..=6.
+    /// Keep F32 through inverse rotation at every target verification width.
     Fused,
 }
 

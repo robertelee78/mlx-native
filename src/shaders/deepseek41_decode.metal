@@ -211,9 +211,7 @@ kernel void deepseek41_decode_merge(
         total = fma(row[513], w, total);
         v = fma(float2(row[col], row[col + 1]), float2(w), v);
     }
-    bool wide = p.fused && p.rows >= 4;
-    v = wide ? v * (1.0f / total) : v / total;
-    v = finish(v, phases + group.y * 64, col, !p.fused, wide || !p.fused);
+    v = finish(v / total, phases + group.y * 64, col, !p.fused, !p.fused);
     threadgroup uint bad[8];
     bool fault = simd_any(!isfinite(sink) || !isfinite(total) || !all(isfinite(v)));
     if (!id) bad[sg] = fault;

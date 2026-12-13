@@ -7,8 +7,8 @@ struct DS41ServedQmvDims {
 
 // Each weight already includes its 32-element group's power-of-two
 // scale. Both reduction shapes keep their inner sums within one scale.
-// Single row: reuse eight activations for four columns. Start a new
-// eight-term dot on every 256-element step, then add it to the lane.
+// Full SIMD per column: start a new eight-term dot on each 256-element
+// step, then add it to the lane independently of verification width.
 template<typename W>
 kernel void ds41_qmv_single(
         constant DS41ServedQmvDims &p [[buffer(0)]],
@@ -21,27 +21,35 @@ kernel void ds41_qmv_single(
     const uint first = group * 8 + simd * 4;
     if (first >= p.columns) return;
     if (p.stride != p.packs) x += (first / 1024) * p.packs;
-    float sums[4] = {};
+    // Stream four columns once for all verification or capture rows.
+    float sums[6][4] = {};
     for (uint i = 2 * lane; i < p.packs; i += 64) {
-        const float4 lo = float4(x[i]);
-        const float4 hi = float4(x[i + 1]);
         #pragma unroll
         for (uint c = 0; c < 4; ++c) {
             const uint pos = (first + c) * p.packs + i;
             const float4 a = float4(w[pos]);
             const float4 b = float4(w[pos + 1]);
-            float partial = 0.0f;
             #pragma unroll
-            for (uint j = 0; j < 4; ++j) partial = fma(lo[j], a[j], partial);
-            #pragma unroll
-            for (uint j = 0; j < 4; ++j) partial = fma(hi[j], b[j], partial);
-            sums[c] += partial;
+            for (uint r = 0; r < 6; ++r) if (r < p.rows) {
+                const uint start = r * p.stride + i;
+                const float4 lo = float4(x[start]);
+                const float4 hi = float4(x[start + 1]);
+                float partial = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) partial = fma(lo[j], a[j], partial);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) partial = fma(hi[j], b[j], partial);
+                sums[r][c] += partial;
+            }
         }
     }
     #pragma unroll
-    for (uint c = 0; c < 4; ++c) {
-        const float result = simd_sum(sums[c]);
-        if (lane == 0) out[first + c] = float(bfloat(result));
+    for (uint r = 0; r < 6; ++r) if (r < p.rows) {
+        #pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+            const float result = simd_sum(sums[r][c]);
+            if (lane == 0) out[r * p.columns + first + c] = float(bfloat(result));
+        }
     }
 }
 

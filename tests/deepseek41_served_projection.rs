@@ -52,10 +52,7 @@ fn check(
             let scalar = (((col * 29 + i * 13) % 31) as f32 - 15.0) / 8.0;
             weight[i] = bf16::from_f32(scalar);
             for r in 0..rows {
-                let mut v = values[r * INPUT + offset + i];
-                if rows >= 4 {
-                    v = bf16::from_f32(v).to_f32();
-                }
+                let v = values[r * INPUT + offset + i];
                 expected[r * width + col] += v * scalar;
             }
         };
@@ -101,11 +98,11 @@ fn check(
         row[..7].copy_from_slice(&[
             1.0,
             0.0,
-            if rows <= 3 { 1.0 / 1024.0 } else { 0.0 },
+            1.0 / 1024.0,
             1.0 / 1024.0,
             1.0,
             1.0 + 2.0 / 128.0,
-            if rows <= 3 { 1.0 } else { 0.0 },
+            1.0,
         ]);
     }
     let weight = if rows % 2 == 0 {
@@ -144,9 +141,7 @@ fn ordered_grouped_output_at_decode_and_verify_widths() {
             (5, 4, 128),
             (6, 16, 128),
         ] {
-            if rows <= 3 || device.name().starts_with("Apple M5") {
-                check(&device, &mut registry, rows, groups, rank);
-            }
+            check(&device, &mut registry, rows, groups, rank);
         }
     }
 }
@@ -165,7 +160,7 @@ fn invalid_views_and_geometries_fail_before_pipeline_lookup() {
                 .is_err()
         );
     };
-    // Rank 64 is legal only on the vector path.
+    // The served rank-64 contract stops at three rows.
     reject(
         &buffer(&device, DType::F32, &[4, INPUT]),
         &w,

@@ -161,7 +161,7 @@ fn exact_integer_oracle_across_row_and_column_tails() {
     }
     // Every product and partial sum is exactly representable in F32. The
     // tensor routes alone round each reconstructed weight before multiplying.
-    for m in [1, 2, 3, 4, 5, 6, 16, 17, 24] {
+    for m in [1, 2, 3, 4, 5, 6, 7, 16, 17, 24] {
         let input = x.slice_view(0, m * k).with_shape(vec![m, k]).unwrap();
         let y = h.project(&d, &mut reg, &input);
         for (i, &actual) in y.as_logical_slice::<f32>().unwrap().iter().enumerate() {
@@ -171,7 +171,11 @@ fn exact_integer_oracle_across_row_and_column_tails() {
                 let offset = (i % n) * k + j;
                 let g = offset / 64;
                 let w = scale(g) * f32::from(code(offset)) + bias(g);
-                let w = if m < 6 { w } else { bf16::from_f32(w).to_f32() };
+                let w = if m <= 6 {
+                    w
+                } else {
+                    bf16::from_f32(w).to_f32()
+                };
                 sum += w * a;
             }
             assert_eq!(actual, bf16::from_f32(sum).to_f32(), "M={m} output {i}");
@@ -181,7 +185,7 @@ fn exact_integer_oracle_across_row_and_column_tails() {
 }
 
 #[test]
-fn cancellation_witnesses_distinguish_all_four_widths() {
+fn verify_rows_match_single_logits_and_preserve_tensor_cancellation_witnesses() {
     // Independent M5 control: start states of rows 92, 248 and 439 of a
     // 1024 x 5120 head, followed by the state at the first activation row.
     fn sample(seed: &mut u32) -> bf16 {
@@ -206,19 +210,33 @@ fn cancellation_witnesses_distinguish_all_four_widths() {
         .unwrap()
         .fill_with(|| sample(&mut seed).to_f32());
     h.quantize(&d, &mut reg, &w);
+    for m in 1..=6 {
+        let input = x.slice_view(0, m * k).with_shape(vec![m, k]).unwrap();
+        let y = h.project(&d, &mut reg, &input);
+        let logits = y.as_logical_slice::<f32>().unwrap();
+        assert_eq!(&logits[..3], &[-15.125, -0.00836181640625, -0.0771484375]);
+        for (r, row) in logits.chunks_exact(n).enumerate() {
+            let one = x
+                .slice_view((r * k * 4) as u64, k)
+                .with_shape(vec![1, k])
+                .unwrap();
+            let expected = h.project(&d, &mut reg, &one);
+            assert_eq!(
+                row,
+                expected.as_logical_slice::<f32>().unwrap(),
+                "M={m} r={r}"
+            );
+        }
+    }
     for (m, expected) in [
-        (1, [-15.125, -0.00836181640625, -0.0771484375]),
-        (2, [-15.125, -0.0084228515625, -0.0771484375]),
-        (6, [-15.1875, 0.037841796875, -0.00167083740234375]),
+        (7, [-15.1875, 0.037841796875, -0.00167083740234375]),
         (18, [-15.1875, 0.037841796875, -0.001678466796875]),
     ] {
         let input = x.slice_view(0, m * k).with_shape(vec![m, k]).unwrap();
         let y = h.project(&d, &mut reg, &input);
         let logits = y.as_logical_slice::<f32>().unwrap();
         assert_eq!(&logits[..3], &expected, "M={m}");
-        if m > 1 {
-            assert_eq!(logits[n], if m == 18 { -4.96875 } else { -4.9375 });
-        }
+        assert_eq!(logits[n], if m == 18 { -4.96875 } else { -4.9375 });
     }
     assert_eq!(h.status(), 8);
 }

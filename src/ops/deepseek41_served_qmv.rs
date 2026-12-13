@@ -27,8 +27,9 @@ pub fn register(registry: &mut KernelRegistry) {
 /// `weight [N,K]` in BF16 or F32 storage. Round the F32 dot once to BF16
 /// and widen into F32 `output [M,N]`. No activation quantization or bias.
 ///
-/// Accepts 1..=5 rows for the draft FC, KV, Q-A/B, O-B and separate shared
-/// projections, Engram KV and span-local index queries (1280 → 4096).
+/// Q-A/B, O-B, separate shared projections and span-local index queries
+/// (1280 → 4096) accept 1..=5 rows. Draft FC and Engram KV accept 1..=6;
+/// these and draft KV use identical arithmetic at every verification width.
 /// Unfused grouped heads use input [M,32768],
 /// weight [8192,4096] or [8,1024,4096] and output [M,8192]; each group
 /// of 1024 output columns reads its own 4096-channel input slice.
@@ -68,13 +69,20 @@ pub fn dispatch_deepseek41_served_qmv(
     ) {
         return Err(error("unsupported projection geometry"));
     }
-    let max_rows = if n == 512 { 11 } else { 5 };
+    let max_rows = match n {
+        512 => 11,
+        25600 => 6,
+        5120 if k == 15360 => 6,
+        _ => 5,
+    };
     if width == k && !(1..=max_rows).contains(&m) {
-        return Err(error("expected one to five rows, or up to eleven for KV"));
+        return Err(error("row count outside short projection range"));
     }
-    let name = match (m, weight.dtype()) {
-        (1, DType::BF16) => SINGLE_BF16,
-        (1, DType::F32) => SINGLE_F32,
+    let single =
+        m == 1 || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
+    let name = match (single, weight.dtype()) {
+        (true, DType::BF16) => SINGLE_BF16,
+        (true, DType::F32) => SINGLE_F32,
         (_, DType::BF16) => WIDE_BF16,
         (_, DType::F32) => WIDE_F32,
         _ => return Err(error("expected decoded BF16 or F32 weight")),
@@ -93,8 +101,8 @@ pub fn dispatch_deepseek41_served_qmv(
     {
         return Err(error("unsupported SIMD or threadgroup size"));
     }
-    let columns = if m == 1 { 8 } else { 4 };
-    let tiles = m.div_ceil(5);
+    let columns = if single { 8 } else { 4 };
+    let tiles = if single { 1 } else { m.div_ceil(5) };
     let dims = [
         m.div_ceil(tiles) as u32,
         n as u32,

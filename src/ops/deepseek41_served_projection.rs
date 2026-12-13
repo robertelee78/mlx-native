@@ -8,8 +8,7 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const VECTOR: &str = "deepseek41_served_projection_vector";
-const MATRIX: &str = "deepseek41_served_projection_matrix";
-pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 2] = [VECTOR, MATRIX];
+pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 1] = [VECTOR];
 pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_projection.metal");
 
@@ -24,7 +23,7 @@ fn error(message: &str) -> MlxError {
 }
 
 /// Project already inverse-rotated F32 `[R,64*512]` heads from fused decode.
-/// For 1..=3 rows keep F32 operands; for 4..=6 use the M5 BF16 tensor path.
+/// Keep F32 operands and the same dot reduction at every verify width.
 /// `weight` is the resident decoded BF16 `[G*rank,K]` or `[G,rank,K]`, where
 /// `K = (64/G)*512`. Each head gets its own F32 dot; sum in head order and
 /// round once to BF16, widened into F32 `output` `[R,G*rank]`.
@@ -57,11 +56,8 @@ pub fn dispatch_deepseek41_served_projection(
     };
     // Keep the served wo_a plan's tile and extent limits, even though the
     // local ordered reduction needs neither device counters nor scratch.
-    let (name, tile, columns) = if rows <= 3 {
-        (VECTOR, 64, 8)
-    } else {
-        (MATRIX, 128, 32)
-    };
+    let tile = if rows <= 3 { 64 } else { 128 };
+    let columns = 8;
     if rank == 0 || rank % tile != 0 || rank / tile > 1024 / groups {
         return Err(error("rank does not fit served projection tiles"));
     }
@@ -76,10 +72,7 @@ pub fn dispatch_deepseek41_served_projection(
     }
 
     let metal = device.metal_device();
-    if name == MATRIX && !metal.name().starts_with("Apple M5") {
-        return Err(error("requires M5 tensor register layout"));
-    }
-    let pipeline = registry.get_pipeline(name, metal)?;
+    let pipeline = registry.get_pipeline(VECTOR, metal)?;
     let threads = (k / DIM).min(8) as u64 * 32;
     if pipeline.thread_execution_width() != 32
         || pipeline.max_total_threads_per_threadgroup() < threads
