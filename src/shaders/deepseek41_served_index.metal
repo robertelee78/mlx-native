@@ -31,22 +31,20 @@ inline uint decode_pack(uint step, uint pair) {
 
 // Short batches: place the 32 heads on the column axis so every matrix
 // element does useful work even when only one query is present.
-kernel void deepseek41_served_index_decode(
-        constant served_index::Params &p [[buffer(0)]],
-        device const packed_bfloat4 *queries [[buffer(1)]],
-        device const packed_bfloat4 *keys [[buffer(2)]],
-        device const float *weights [[buffer(3)]],
-        device float *scores [[buffer(4)]],
-        uint2 group [[threadgroup_position_in_grid]],
-        uint2 grid [[threadgroups_per_grid]],
-        uint sg [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
+template <bool gather>
+inline void served_index_decode(
+        constant served_index::Params &p,
+        device const packed_bfloat4 *queries, device const packed_bfloat4 *keys,
+        device const float *weights, device float *scores, device const int *mask,
+        uint2 group, uint2 grid, uint sg, uint lane) {
     const uint row = group.x;
     const uint limit = served_index::visible(p, row);
     const uint stride = grid.y * 64;
     uint base = group.y * 64 + sg * 16;
-    device float *out = scores + ulong(row) * p.keys;
-    if (base < limit) {
+    const uint width = gather ? 2048 * 8 : p.keys;
+    const uint end = gather ? width : limit;
+    device float *out = scores + ulong(row) * width;
+    if (base < end) {
         constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
             matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<spec, execution_simdgroup> mm;
@@ -66,14 +64,24 @@ kernel void deepseek41_served_index_decode(
                 q[i][j] = queries[(row * 32 + r + 8 * j) * 32 + pack];
         }
 
-        for (; base < limit; base += stride) {
+        for (; base < end; base += stride) {
+            // Each half-tile follows one eight-key candidate. Check the ID
+            // before multiplication, even for masks rejected by selection.
+            uint block[2] = {base, base + 8};
+            if (gather) {
+                for (uint j = 0; j < 2; ++j) {
+                    const uint id = uint(mask[row * 2048 + base / 8 + j]);
+                    block[j] = id < (limit + 7) / 8 ? id * 8 : limit;
+                }
+            }
             #pragma unroll
             for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
             #pragma unroll
             for (uint step = 0; step < 8; ++step) {
                 const uint pack = served_index::decode_pack(step, pair);
                 for (uint j = 0; j < 2; ++j) {
-                    const uint key = min(base + r + j * 8, limit - 1);
+                    const uint pos = block[j] + r;
+                    const uint key = gather ? (pos < limit ? pos : 0) : min(pos, limit - 1);
                     const bfloat4 v = keys[ulong(key) * 32 + pack];
                     for (uint i = 0; i < 4; ++i) left[j * 4 + i] = v[i];
                 }
@@ -95,15 +103,42 @@ kernel void deepseek41_served_index_decode(
             if (pair == 0) {
                 for (uint i = 0; i < 2; ++i) {
                     const uint key = base + r + i * 8;
-                    if (key < p.keys)
-                        out[key] = key < limit && isfinite(sum[i]) ? sum[i] : -INFINITY;
+                    if (key < width)
+                        out[key] = block[i] + r < limit && isfinite(sum[i]) ? sum[i] : -INFINITY;
                 }
             }
         }
     }
     // No tensor or weight loads for the wholly future portion of a stream.
-    for (; base < p.keys; base += stride)
-        if (lane < 16 && base + lane < p.keys) out[base + lane] = -INFINITY;
+    for (; base < width; base += stride)
+        if (lane < 16 && base + lane < width) out[base + lane] = -INFINITY;
+}
+
+kernel void deepseek41_served_index_decode(
+        constant served_index::Params &p [[buffer(0)]],
+        device const packed_bfloat4 *queries [[buffer(1)]],
+        device const packed_bfloat4 *keys [[buffer(2)]],
+        device const float *weights [[buffer(3)]],
+        device float *scores [[buffer(4)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    served_index_decode<false>(p, queries, keys, weights, scores, nullptr, group, grid, sg, lane);
+}
+
+kernel void deepseek41_served_index_gather(
+        constant served_index::Params &p [[buffer(0)]],
+        device const packed_bfloat4 *queries [[buffer(1)]],
+        device const packed_bfloat4 *keys [[buffer(2)]],
+        device const float *weights [[buffer(3)]],
+        device float *scores [[buffer(4)]],
+        device const int *mask [[buffer(5)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    served_index_decode<true>(p, queries, keys, weights, scores, mask, group, grid, sg, lane);
 }
 
 // Prefill: share 32 keys across one or two 16-query SIMD groups. Keep the

@@ -220,3 +220,138 @@ fn f32_cutoff_survives_causal_mask_and_cross_block_selection() {
         });
     }
 }
+
+#[test]
+fn candidate_decode_keeps_exact_scores_original_positions_and_mask_failures() {
+    use mlx_native::ops::deepseek41_candidates::{
+        dispatch_deepseek41_masked_topk_into, DeepSeek41CandidateLayout,
+    };
+    use mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_served_index_gather;
+
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let alloc = |dtype: DType, shape: Vec<usize>| {
+        let size = shape.iter().product::<usize>() * dtype.size_of();
+        device.alloc_buffer(size, dtype, shape).unwrap()
+    };
+    for (rows, keys) in [(1, 16384), (3, 66000), (6, 32767)] {
+        let start = keys - rows;
+        let p = DeepSeek41IndexerParams {
+            batch: 1,
+            query_len: rows as u32,
+            kv_len: keys as u32,
+            start_pos: start as u32,
+            ratio: 1,
+            heads: HEADS as u32,
+            head_dim: DIM as u32,
+            top_k: K as u32,
+            offset: OFFSET,
+        };
+        let mut q = alloc(DType::BF16, vec![1, rows, HEADS, DIM]);
+        let mut kv = alloc(DType::BF16, vec![1, keys, DIM]);
+        for b in [&mut q, &mut kv] {
+            for (i, v) in b.as_mut_slice::<bf16>().unwrap().iter_mut().enumerate() {
+                *v = bf16::from_f32(((i * 17 % 113) as f32 - 53.) / 45.);
+            }
+        }
+        kv.as_mut_slice::<bf16>().unwrap()[8 * DIM] = bf16::NAN;
+        let mut weights = alloc(DType::F32, vec![1, rows, HEADS]);
+        for (i, w) in weights
+            .as_mut_slice::<f32>()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *w = (i % 5) as f32 / 13. - 0.1;
+        }
+        let mut blocks = alloc(DType::I32, vec![1, rows, 2048]);
+        for (r, ids) in blocks
+            .as_mut_slice::<i32>()
+            .unwrap()
+            .chunks_mut(2048)
+            .enumerate()
+        {
+            let newest = (start + r) / 8;
+            for (slot, id) in ids.iter_mut().enumerate() {
+                *id = (slot * newest / 2047) as i32;
+            }
+            match r {
+                1 => ids[3..].fill(-1), // reachable gaps must fill the remaining -inf ties
+                2 => ids.fill(-1),
+                3 => ids[4] = ids[3],
+                4 => ids[0] = i32::MAX,
+                5 => ids[1] = -1,
+                _ => (),
+            }
+        }
+        let dense = alloc(DType::F32, vec![1, rows, keys]);
+        let compact = alloc(DType::F32, vec![1, rows, 16384]);
+        let width = deepseek41_indexer_topk_scratch_elements(1, rows, keys).unwrap() / rows;
+        let banks = alloc(DType::I32, vec![1, rows, width]);
+        let expected = alloc(DType::I32, vec![1, rows, K]);
+        let actual = alloc(DType::I32, vec![1, rows, K]);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_indexer_into_served(
+            &mut enc,
+            &mut registry,
+            &device,
+            &q,
+            &kv,
+            &weights,
+            &dense,
+            &banks,
+            &expected,
+            K,
+            0,
+            &p,
+        )
+        .unwrap();
+        enc.memory_barrier();
+        dispatch_deepseek41_masked_topk_into(
+            &mut enc,
+            &mut registry,
+            &device,
+            &dense,
+            &blocks,
+            &expected,
+            K,
+            0,
+            DeepSeek41CandidateLayout::new(&p, 8, 2048).unwrap(),
+        )
+        .unwrap();
+        dispatch_deepseek41_served_index_gather(
+            &mut enc,
+            &mut registry,
+            &device,
+            &q,
+            &kv,
+            &weights,
+            &blocks,
+            &compact,
+            &actual,
+            &p,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        let actual = actual.as_slice::<i32>().unwrap();
+        assert_eq!(actual, expected.as_slice::<i32>().unwrap());
+        if rows == 6 {
+            assert!(actual[3 * K..].iter().all(|&id| id == -1));
+        }
+        let dense = dense.as_slice::<f32>().unwrap();
+        let mask = blocks.as_slice::<i32>().unwrap();
+        for (i, &score) in compact.as_slice::<f32>().unwrap().iter().enumerate() {
+            let row = i / 16384;
+            let key = i64::from(mask[i / 8]) * 8 + (i % 8) as i64;
+            let want = if (0..keys as i64).contains(&key) {
+                dense[row * keys + key as usize]
+            } else {
+                f32::NEG_INFINITY
+            };
+            assert_eq!(score.to_bits(), want.to_bits(), "row={row} key={key}");
+        }
+    }
+}
