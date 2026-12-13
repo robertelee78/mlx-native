@@ -104,6 +104,11 @@ fn sub_half_activations_survive_ragged_expert_tiles_and_bad_maps_poison() {
 
 #[test]
 fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
+    check_combined_decode(DType::F32);
+    check_combined_decode(DType::BF16);
+}
+
+fn check_combined_decode(dtype: DType) {
     use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_experts;
     let d = MlxDevice::new().unwrap();
     let mut reg = KernelRegistry::new();
@@ -133,10 +138,18 @@ fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
     let mut dense = vec![0f32; n * h];
     dense[0] = 1.;
     dense[32 * h] = 1.;
-    let common = upload(&d, DType::F32, vec![n, h], &dense);
+    let shared = |shape, values: &[f32]| match dtype {
+        DType::F32 => upload(&d, dtype, shape, values),
+        DType::BF16 => {
+            let packed: Vec<_> = values.iter().copied().map(bf16::from_f32).collect();
+            upload(&d, dtype, shape, &packed)
+        }
+        _ => unreachable!(),
+    };
+    let common = shared(vec![n, h], &dense);
     dense.fill(0.);
     dense[(h - 1) * n] = -1.;
-    let sd = upload(&d, DType::F32, vec![h, n], &dense);
+    let sd = shared(vec![h, n], &dense);
     for m in 1..=6 {
         let mut source = vec![0f32; m * h];
         for i in 0..m {

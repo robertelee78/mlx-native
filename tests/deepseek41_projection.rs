@@ -123,10 +123,21 @@ fn check_blocks(device: &MlxDevice, registry: &mut KernelRegistry, k: usize) {
     // Within a block the two pairs are evaluated before their sum.
     data[k..k + 4].copy_from_slice(&[big, 1.0, -big, 1.0]);
     data[2 * k - 1] = 1.0;
-    let mut enc = device.command_encoder().unwrap();
-    dispatch_deepseek41_block32(&mut enc, registry, device, &x, &w, &out).unwrap();
-    enc.commit_and_wait().unwrap();
-    assert_eq!(out.as_slice::<f32>().unwrap(), &[0., 1., 0., 2., 0., 3.]);
+    let mut packed = matrix(device, DType::BF16, 2, k);
+    for (p, &v) in packed
+        .as_mut_slice::<bf16>()
+        .unwrap()
+        .iter_mut()
+        .zip(data.iter())
+    {
+        *p = bf16::from_f32(v);
+    }
+    for weights in [&w, &packed] {
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_block32(&mut enc, registry, device, &x, weights, &out).unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(out.as_slice::<f32>().unwrap(), &[0., 1., 0., 2., 0., 3.]);
+    }
 }
 
 fn check_dspark(device: &MlxDevice, registry: &mut KernelRegistry) {
