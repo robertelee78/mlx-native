@@ -12,10 +12,12 @@ pub const DEEPSEEK41_SERVED_DENSE_KERNELS: [&str; 2] = [
 const ROWS_BF16: &str = "deepseek41_served_dense_rows_bf16";
 const ROWS_F32: &str = "deepseek41_served_dense_rows_f32";
 const THIN: &str = "deepseek41_served_dense_thin";
+const COMPACT: &str = "deepseek41_served_dense_compact";
 const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
+    registry.register_source(COMPACT, SOURCE);
     registry.register_source(ROWS_BF16, SOURCE);
     registry.register_source(ROWS_F32, SOURCE);
     for name in DEEPSEEK41_SERVED_DENSE_KERNELS {
@@ -39,7 +41,8 @@ fn partitions(m: usize, n: usize, k: usize) -> usize {
     count
 }
 
-/// `input [M,G*K]` and `output [M,G*N]` are F32. Weight `[G*N,K]`
+/// `input [M,G*K]` is F32, or BF16 for wide products (M >= 2048, N a
+/// multiple of 64, BF16 weights). `output [M,G*N]` is F32. Weight `[G*N,K]`
 /// or `[G,N,K]` is decoded FP8 in F32 or BF16 storage for a single
 /// group. Grouped output heads are dense BF16 without split K. Each
 /// group is independent. Round both inputs and the final result to BF16;
@@ -205,6 +208,13 @@ fn dispatch(
     let tile = if m >= 2048 && n % 64 == 0 { 64 } else { 32 };
     let threads = if striped { 256 } else { (tile * tile / 32) as u64 };
     let name = match weight.dtype() {
+        DType::BF16
+            if input.dtype() == DType::BF16
+                && tile == 64
+                && matches!(product, Product::Dense | Product::Slice(_)) =>
+        {
+            COMPACT
+        }
         DType::BF16 if striped => ROWS_BF16,
         DType::F32 if striped => ROWS_F32,
         DType::BF16 if thin => THIN,
@@ -212,7 +222,12 @@ fn dispatch(
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
         _ => return Err(err("invalid matrix type")),
     };
-    let x = validate(input, DType::F32, &[m, width], false)?;
+    let storage = if name == COMPACT {
+        DType::BF16
+    } else {
+        DType::F32
+    };
+    let x = validate(input, storage, &[m, width], false)?;
     let w = validate(weight, weight.dtype(), weight.shape(), false)?;
     let y = validate(output, DType::F32, &[m, groups * n], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, y), (w, y)] {

@@ -60,6 +60,25 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
         let mut enc = device.command_encoder().unwrap();
         dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
         enc.commit_and_wait().unwrap();
+        if rows >= 2048 && ty == DType::BF16 {
+            let mut compact = buffer(&device, DType::BF16, &[rows, width]);
+            for (dst, &src) in compact
+                .as_mut_slice::<bf16>()
+                .unwrap()
+                .iter_mut()
+                .zip(x.as_slice::<f32>().unwrap())
+            {
+                *dst = bf16::from_f32(src);
+            }
+            let result = buffer(&device, DType::F32, y.shape());
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_served_dense(
+                &mut enc, &mut registry, &device, &compact, &w, &result,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(result.as_slice::<f32>().unwrap(), y.as_slice::<f32>().unwrap());
+        }
         for (i, (got, want)) in y
             .as_logical_slice::<f32>()
             .unwrap()

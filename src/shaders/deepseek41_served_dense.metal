@@ -8,9 +8,9 @@ struct ServedDense { uint m, n, k, groups, span, narrow; };
 
 // One SIMD group owns a complete tile. Read four adjacent channels per
 // lane directly into the matrix fragments. No transposed head workspace.
-template<typename W, bool Interleaved = false>
+template<typename W, bool Interleaved = false, typename X = packed_float4>
 kernel void served_dense(constant ServedDense &p [[buffer(0)]],
-                         device const packed_float4 *input [[buffer(1)]],
+                         device const X *input [[buffer(1)]],
                          device const W *weight [[buffer(2)]],
                          device float *output [[buffer(3)]],
                          uint3 tile [[threadgroup_position_in_grid]],
@@ -51,8 +51,8 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
             for (uint j = 0; j < 4; ++j) {
                 // Tail lanes may read the final valid row; stores stay masked.
                 uint row = min(first + r + 8 * j, p.m - 1);
-                bfloat4 x = bfloat4(float4(input[(ulong(row) * p.groups + tile.z) * stride + k]));
-                bfloat4 w = bfloat4(float4(weight[(col + r + 8 * j) * stride + k]));
+                bfloat4 x = bfloat4(input[(ulong(row) * p.groups + tile.z) * stride + k]);
+                bfloat4 w = bfloat4(weight[(col + r + 8 * j) * stride + k]);
                 for (uint e = 0; e < 4; ++e) {
                     a[j * 4 + e] = x[e];
                     b[j * 4 + e] = w[e];
@@ -75,6 +75,9 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
 
 template [[host_name("deepseek41_served_dense_float")]] kernel decltype(served_dense<packed_float4>) served_dense<packed_float4>;
 template [[host_name("deepseek41_served_dense_bfloat")]] kernel decltype(served_dense<packed_bfloat4>) served_dense<packed_bfloat4>;
+template [[host_name("deepseek41_served_dense_compact")]]
+kernel decltype(served_dense<packed_bfloat4, false, packed_bfloat4>)
+    served_dense<packed_bfloat4, false, packed_bfloat4>;
 template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_dense<packed_bfloat4, true>) served_dense<packed_bfloat4, true>;
 
 // Short quantized products distribute successive 128-channel stripes to

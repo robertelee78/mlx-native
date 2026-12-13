@@ -167,32 +167,45 @@ impl Case {
         route: Route,
         bad: bool,
     ) -> Vec<f32> {
-        let mut flag = view(device, DType::U32, &[1]);
-        flag.as_mut_slice::<u32>().unwrap()[0] = STICKY;
-        let mut output = view(device, DType::F32, self.q.shape());
-        output.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
-        let mut enc = device.command_encoder().unwrap();
-        dispatch_deepseek41_prefill(
-            &mut enc,
-            reg,
-            device,
-            &self.q,
-            &self.slab,
-            &self.window,
-            &self.sinks,
-            self.picks.as_ref(),
-            &self.phases,
-            &flag,
-            &output,
-            &self.p,
-            self.floor,
-            self.k,
-            route,
-        )
-        .unwrap();
-        enc.commit_and_wait().unwrap();
-        assert_eq!(flag.as_slice::<u32>().unwrap()[0], STICKY | u32::from(bad));
-        output.as_slice::<f32>().unwrap().to_vec()
+        let mut run = |ty| {
+            let mut flag = view(device, DType::U32, &[1]);
+            flag.as_mut_slice::<u32>().unwrap()[0] = STICKY;
+            let mut output = view(device, ty, self.q.shape());
+            if ty == DType::BF16 {
+                output.as_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
+            } else {
+                output.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            }
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_prefill(
+                &mut enc,
+                reg,
+                device,
+                &self.q,
+                &self.slab,
+                &self.window,
+                &self.sinks,
+                self.picks.as_ref(),
+                &self.phases,
+                &flag,
+                &output,
+                &self.p,
+                self.floor,
+                self.k,
+                route,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(flag.as_slice::<u32>().unwrap()[0], STICKY | u32::from(bad));
+            output
+        };
+        let full = run(DType::F32);
+        let compact = run(DType::BF16);
+        let expected = full.as_slice::<f32>().unwrap();
+        for (&x, &y) in compact.as_slice::<bf16>().unwrap().iter().zip(expected) {
+            assert_eq!(x.to_f32().to_bits(), y.to_bits());
+        }
+        expected.to_vec()
     }
 
     fn check(&self, device: &MlxDevice, reg: &mut KernelRegistry, route: Route) -> Vec<f32> {
