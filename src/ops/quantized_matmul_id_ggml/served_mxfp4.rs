@@ -2,7 +2,7 @@
 //! route map. No FP16 staging: small weighted activations are normal BF16
 //! numbers even when they would round to zero in FP16.
 use super::*;
-use crate::ops::deepseek41::{validate, DeepSeek41Shape};
+use crate::ops::deepseek41::{mxfp4_bank, validate, DeepSeek41Shape};
 use metal::MTLSize;
 
 const GATE: &str = "deepseek41_served_dense_gate_up";
@@ -41,18 +41,6 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
     ] {
         registry.register_source(name, source);
     }
-}
-
-fn bank_range(w: &MlxBuffer, e: usize, n: usize, width: usize) -> Result<crate::encoder::MemRange> {
-    let bytes = e * n * width / 32 * 17;
-    let logical = [e, n, width];
-    let packed = [bytes];
-    let shape: &[usize] = if w.shape().len() == 1 {
-        &packed
-    } else {
-        &logical
-    };
-    crate::ops::deepseek41::validate_storage(w, DType::U8, shape, bytes, false)
 }
 
 #[derive(Clone, Copy)]
@@ -185,9 +173,9 @@ fn dispatch<const GATE_ONLY: bool>(
     let a = validate(activated, storage, &[rows, d], true)?;
     let y = validate(output, DType::F32, &[rows, h], true)?;
     let stride = h * d / 32 * 17;
-    let g = bank_range(gate, e, d, h)?;
-    let u = bank_range(up, e, d, h)?;
-    let w = bank_range(down, e, h, d)?;
+    let g = mxfp4_bank(gate, e, d, h)?;
+    let u = mxfp4_bank(up, e, d, h)?;
+    let w = mxfp4_bank(down, e, h, d)?;
     let overlaps = |(l, r), (b, end)| l < end && b < r;
     if overlaps(a, y)
         || [x, id, score, g, u, w]
@@ -367,9 +355,9 @@ pub fn dispatch_deepseek41_served_decode_experts(
     let x = validate(input, DType::F32, &[m, h], false)?;
     let id = validate(ids, DType::U32, &[m, 6], false)?;
     let score = validate(scores, DType::F32, &[m * 6], false)?;
-    let g = bank_range(gate, e, d, h)?;
-    let u = bank_range(up, e, d, h)?;
-    let w = bank_range(down, e, h, d)?;
+    let g = mxfp4_bank(gate, e, d, h)?;
+    let u = mxfp4_bank(up, e, d, h)?;
+    let w = mxfp4_bank(down, e, h, d)?;
     let dtype = sg.dtype();
     let (gate_kernel, down_kernel) = match dtype {
         DType::F32 => (DECODE_GATE, DECODE_DOWN),

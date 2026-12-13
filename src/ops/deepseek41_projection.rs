@@ -2,7 +2,7 @@
 
 use metal::MTLSize;
 
-use super::deepseek41::validate;
+use super::deepseek41::{mxfp4_bank, validate, DeepSeek41Shape};
 use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -14,6 +14,7 @@ const BLOCK32_BF16: &str = "deepseek41_projection_block32_bf16";
 const CONTROL: &str = "deepseek41_projection_control";
 const DECODED: &str = "deepseek41_projection_decoded_bf16";
 const GROUPED: &str = "deepseek41_projection_grouped_bf16";
+const EXPERT: &str = "deepseek41_projection_expert_block32";
 const SIMD_WIDTH: u64 = 32;
 
 pub const DEEPSEEK41_PROJECTION_KERNELS: [&str; 3] = [F32, BF16, BLOCK32];
@@ -25,7 +26,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_PROJECTION_KERNELS
         .into_iter()
         .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
-        .chain([BLOCK32_BF16, GROUPED])
+        .chain([BLOCK32_BF16, GROUPED, EXPERT])
     {
         registry.register_source(name, DEEPSEEK41_PROJECTION_SHADER_SOURCE);
     }
@@ -176,6 +177,77 @@ fn dispatch(
             rows as u64,
             1,
         ),
+        MTLSize::new(SIMD_WIDTH, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
+}
+
+/// Diagnostic MXFP4 projection. Finish one complete 32-value dot before
+/// adding it to the accumulator. Inputs are decoded FP8 activations in F32;
+/// the caller performs the BF16 rounding after this projection. Gate and up
+/// share an input per token, down consumes a separate row for each slot.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_expert_block32(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weight: &MlxBuffer,
+    ids: &MlxBuffer,
+    output: &MlxBuffer,
+    shape: DeepSeek41Shape,
+) -> Result<()> {
+    let (&[tokens, slots], &[_, k]) = (ids.shape(), x.shape()) else {
+        return Err(error("expected token-slot IDs and matrix input"));
+    };
+    if tokens == 0 || slots != shape.top_k() || tokens > u32::MAX as usize / slots {
+        return Err(error("invalid expert route geometry"));
+    }
+    let (n, per_input) = if k == shape.hidden_dim() {
+        (shape.intermediate_dim(), slots)
+    } else if k == shape.intermediate_dim() {
+        (shape.hidden_dim(), 1)
+    } else {
+        return Err(error("invalid expert input width"));
+    };
+    let rows = tokens * slots;
+    let inputs = [
+        validate(x, DType::F32, &[rows / per_input, k], false)?,
+        mxfp4_bank(weight, shape.experts(), n, k)?,
+        validate(ids, DType::U32, &[tokens, slots], false)?,
+    ];
+    let dst = validate(output, DType::F32, &[rows, n], true)?;
+    for (i, &(start, end)) in inputs.iter().enumerate() {
+        if inputs[..i]
+            .iter()
+            .chain([&dst])
+            .any(|&(a, b)| a < end && start < b)
+        {
+            return Err(error("expert projection ranges overlap"));
+        }
+    }
+    let pipeline = registry.get_pipeline(EXPERT, device.metal_device())?;
+    if pipeline.thread_execution_width() != SIMD_WIDTH
+        || pipeline.max_total_threads_per_threadgroup() < SIMD_WIDTH
+    {
+        return Err(error("requires a 32-thread SIMD group"));
+    }
+    let dims = [per_input as u32, shape.experts() as u32, n as u32, k as u32];
+    encoder.set_op_kind(CapturedOpKind::Other);
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(inputs.to_vec(), vec![dst]);
+    }
+    encoder.encode_threadgroups_with_args(
+        pipeline,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&dims))),
+            (1, KernelArg::Buffer(x)),
+            (2, KernelArg::Buffer(weight)),
+            (3, KernelArg::Buffer(ids)),
+            (4, KernelArg::Buffer(output)),
+        ],
+        MTLSize::new(n as u64, rows as u64, 1),
         MTLSize::new(SIMD_WIDTH, 1, 1),
     );
     encoder.memory_barrier();
