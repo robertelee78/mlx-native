@@ -25,6 +25,7 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
         (33, 2, 64, 80, DType::BF16),
         (2048, 1, 128, 64, DType::F32),
         (2051, 2, 128, 64, DType::BF16),
+        (2051, 1, 128, 64, DType::BF16),
         (2051, 1, 96, 64, DType::F32),
     ] {
         let width = groups * k;
@@ -58,7 +59,12 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
             w.with_shape(vec![groups, n, k]).unwrap()
         };
         let mut enc = device.command_encoder().unwrap();
-        dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        let project = if groups == 1 && rows >= 2048 && ty == DType::BF16 {
+            dispatch_deepseek41_served_dense_slice::<256>
+        } else {
+            dispatch_deepseek41_served_dense
+        };
+        project(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
         enc.commit_and_wait().unwrap();
         if rows >= 2048 && ty == DType::BF16 {
             let mut compact = buffer(&device, DType::BF16, &[rows, width]);
@@ -72,10 +78,7 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
             }
             let result = buffer(&device, DType::F32, y.shape());
             let mut enc = device.command_encoder().unwrap();
-            dispatch_deepseek41_served_dense(
-                &mut enc, &mut registry, &device, &compact, &w, &result,
-            )
-            .unwrap();
+            project(&mut enc, &mut registry, &device, &compact, &w, &result).unwrap();
             enc.commit_and_wait().unwrap();
             assert_eq!(result.as_slice::<f32>().unwrap(), y.as_slice::<f32>().unwrap());
         }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ops::deepseek41_served_route::dispatch_deepseek41_served_reduce;
+use half::bf16;
 use std::time::Instant;
 
 fn buffer(device: &MlxDevice, dtype: DType, shape: &[usize]) -> MlxBuffer {
@@ -172,6 +173,34 @@ impl Case {
         check_bits("activation", &outputs[0][0], &outputs[1][0], poison);
         check_bits("raw down", &outputs[0][1], &outputs[1][1], poison);
         check_bits("update", &updates[0], &updates[1], false);
+        let ty = served_expert_input_dtype(m, self.shape);
+        assert_eq!(ty, DType::BF16);
+        let mut input = buffer(device, ty, &[m, h]);
+        for (dst, &x) in input.as_logical_mut_slice::<bf16>().unwrap().iter_mut()
+            .zip(self.input.as_logical_slice::<f32>().unwrap())
+        {
+            *dst = bf16::from_f32(x);
+        }
+        let mut activated = buffer(device, ty, &[m * k, self.shape.intermediate_dim()]);
+        let mut down = buffer(device, DType::F32, &[m * k, h]);
+        if !poison {
+            activated.as_logical_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
+            down.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        }
+        let mut enc = device.command_encoder().unwrap();
+        let mut encode = |a: &MlxBuffer| dispatch_deepseek41_served_experts(
+            &mut enc, registry, device, &input, &self.ids, &self.scores, banks.each_ref(),
+            a, &down, self.shape,
+        );
+        assert!(encode(&outputs[1][0]).is_err());
+        encode(&activated).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (&x, &y) in activated.as_logical_slice::<bf16>().unwrap().iter()
+            .zip(outputs[0][0].as_logical_slice::<f32>().unwrap())
+        {
+            assert_eq!(x.to_f32().to_bits(), y.to_bits());
+        }
+        check_bits("compact raw down", &outputs[0][1], &down, poison);
         if poison {
             assert!(updates[1].as_logical_slice::<f32>().unwrap().iter().all(|x| *x == 0.));
         }

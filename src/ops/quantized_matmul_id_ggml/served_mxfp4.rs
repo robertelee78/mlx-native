@@ -9,6 +9,8 @@ const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
 const TILED_GATE: &str = "deepseek41_served_dense_tiled_gate_up";
 const TILED_DOWN: &str = "deepseek41_served_dense_tiled_down";
+const COMPACT_GATE: &str = "deepseek41_served_dense_compact_gate_up";
+const COMPACT_DOWN: &str = "deepseek41_served_dense_compact_down";
 
 const GATHER_GATE: &str = "deepseek41_served_dense_gather_gate_up";
 const GATHER_DOWN: &str = "deepseek41_served_dense_gather_down";
@@ -24,6 +26,8 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DOWN,
         TILED_GATE,
         TILED_DOWN,
+        COMPACT_GATE,
+        COMPACT_DOWN,
         GATHER_GATE,
         GATHER_DOWN,
         DECODE_GATE,
@@ -65,6 +69,14 @@ impl WidePlan {
         down_cols: 32,
     };
 
+    fn input_dtype(self) -> DType {
+        if self.tile_rows == 128 {
+            DType::BF16
+        } else {
+            DType::F32
+        }
+    }
+
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape) -> Self {
         // Avoid staging a full K128 bank when most rows would be idle.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
@@ -82,11 +94,19 @@ impl WidePlan {
     }
 }
 
-/// Input `[tokens, hidden]` is BF16-rounded F32. `ids` is U32 `[tokens, k]`;
+/// Preferred storage for both the expert input and its weighted intermediate.
+/// The F32 representation remains valid at every token count.
+pub fn served_expert_input_dtype(tokens: usize, shape: DeepSeek41Shape) -> DType {
+    WidePlan::for_tokens(tokens, shape).input_dtype()
+}
+
+/// Input `[tokens, hidden]` is BF16-rounded F32, or BF16 when selected by
+/// [`served_expert_input_dtype`]. `ids` is U32 `[tokens, k]`;
 /// `scores` is F32 `[tokens*k]` in that same order. Banks are contiguous
 /// GGUF MXFP4 gate, up, down, each `[experts, out, in]` with no row padding
 /// (or a flat U8 view of those same bytes).
-/// `activated` holds the weighted BF16 SwiGLU in F32 `[tokens*k, intermediate]`.
+/// `activated` holds the weighted BF16 SwiGLU in the input storage type
+/// `[tokens*k, intermediate]`, in original token/slot order.
 /// `output` holds raw F32 down products `[tokens*k, hidden]` for the served
 /// reduction. Invalid routing poisons the products. Check the reduction's
 /// sticky flag before consuming its output. Order preceding writes first.
@@ -132,7 +152,7 @@ fn dispatch<const GATE_ONLY: bool>(
     activated: &MlxBuffer,
     output: &MlxBuffer,
     shape: DeepSeek41Shape,
-    plan: WidePlan,
+    mut plan: WidePlan,
 ) -> Result<()> {
     let error = |s: &str| MlxError::InvalidArgument(format!("served MXFP4: {s}"));
     let [gate, up, down] = banks;
@@ -147,10 +167,18 @@ fn dispatch<const GATE_ONLY: bool>(
         return Err(error("invalid token count"));
     }
     let rows = tokens * k;
-    let x = validate(input, DType::F32, &[tokens, h], false)?;
+    let storage = match input.dtype() {
+        DType::BF16 if plan.input_dtype() == DType::BF16 => {
+            plan.gate = COMPACT_GATE;
+            plan.down = COMPACT_DOWN;
+            DType::BF16
+        }
+        _ => DType::F32,
+    };
+    let x = validate(input, storage, &[tokens, h], false)?;
     let id = validate(ids, DType::U32, &[tokens, k], false)?;
     let score = validate(scores, DType::F32, &[rows], false)?;
-    let a = validate(activated, DType::F32, &[rows, d], true)?;
+    let a = validate(activated, storage, &[rows, d], true)?;
     let y = validate(output, DType::F32, &[rows, h], true)?;
     let stride = h * d / 32 * 17;
     let g = bank_range(gate, e, d, h)?;
