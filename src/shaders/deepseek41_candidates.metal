@@ -185,6 +185,25 @@ kernel void deepseek41_candidate_blocks_i32(
                      tid, sg, lane, bins, shared);
 }
 
+// Served index scores contain only finite values or -inf (including
+// nonfinite dots). Unlike block maxima, no newest position is pinned.
+kernel void deepseek41_served_index_topk_i32(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *scores   [[buffer(1)]],
+        device int *output          [[buffer(2)]],
+        constant uint2 &layout      [[buffer(3)]],
+        uint row                    [[threadgroup_position_in_grid]],
+        uint tid                    [[thread_index_in_threadgroup]],
+        uint sg                     [[simdgroup_index_in_threadgroup]],
+        uint lane                   [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[8 * 256];
+    threadgroup uint2 shared[9];
+    const uint n = candidate_reachable(p, row);
+    candidate_select(scores + ulong(row) * p.width, nullptr,
+                     output + ulong(row) * layout.x + layout.y, 1, n, n, p.capacity, p.offset,
+                     tid, sg, lane, bins, shared);
+}
+
 kernel void deepseek41_candidate_masked_topk_i32(
         constant CandidateParams &p  [[buffer(0)]],
         device const uint *scores    [[buffer(1)]],
