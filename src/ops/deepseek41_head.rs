@@ -10,18 +10,10 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const QUANTIZE: &str = "deepseek41_head_quantize";
 const FAST: &str = "deepseek41_head_fast";
-const WIDE: [&str; 4] = [
-    "deepseek41_head_wide2",
-    "deepseek41_head_wide3",
-    "deepseek41_head_wide4",
-    "deepseek41_head_wide5",
-];
 const STRIPED: &str = "deepseek41_head_striped";
 const GROUPED: &str = "deepseek41_head_grouped";
 
-pub const DEEPSEEK41_HEAD_KERNELS: [&str; 8] = [
-    QUANTIZE, FAST, WIDE[0], WIDE[1], WIDE[2], WIDE[3], STRIPED, GROUPED,
-];
+pub const DEEPSEEK41_HEAD_KERNELS: [&str; 4] = [QUANTIZE, FAST, STRIPED, GROUPED];
 pub static DEEPSEEK41_HEAD_SHADER_SOURCE: &str = include_str!("../shaders/deepseek41_head.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
@@ -153,8 +145,8 @@ fn grouped_partitions(n: usize, k: usize) -> u32 {
 /// Project F32 `[M,K]` through the packed head produced by
 /// [`dispatch_deepseek41_head_quantize`]. Input and completed logits are
 /// rounded to BF16; output is widened F32 `[M,N]`. No activation quantizer.
-/// One row uses a factored affine dot; 2–5 reuse F32 reconstructed weights;
-/// 6–16 use striped tensor reductions; 17–24 use contiguous tensor reductions.
+/// One through six rows share the same factored affine dot. Larger batches
+/// use striped (7–16) and contiguous (17–24) tensor reductions.
 /// Nonfinite logits are zeroed and set bit zero in the sticky `invalid` flag.
 /// Layout, disjointness and synchronization requirements match preparation.
 #[allow(clippy::too_many_arguments)]
@@ -180,9 +172,8 @@ pub fn dispatch_deepseek41_head(
     let dst = validate(output, DType::F32, &[m, n], true)?;
     disjoint(&[x, q, s, b], &[dst, flag])?;
     let (name, columns, groups) = match m {
-        1 => (FAST, 8, 2),
-        2..=5 => (WIDE[m - 2], 8, 2),
-        6..=16 => (STRIPED, 32, 8),
+        1..=6 => (FAST, 8, 2),
+        7..=16 => (STRIPED, 32, 8),
         _ => (GROUPED, 32, grouped_partitions(n, k)),
     };
     let threads = u64::from(groups) * 32;

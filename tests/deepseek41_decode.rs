@@ -283,14 +283,14 @@ fn logical_splits_empty_padding_and_residual_product() {
 }
 
 #[test]
-fn sink_and_inverse_precision_change_at_four_rows() {
+fn sink_and_inverse_precision_are_independent_of_verify_width() {
     let dev = MlxDevice::new().unwrap();
     if !dev.name().starts_with("Apple M5") {
         return;
     }
     let mut reg = KernelRegistry::new();
     register(&mut reg);
-    for rows in [3, 4, 5, 6] {
+    for rows in 1..=6 {
         let mut case = Inputs::new(&dev, 0, rows, 0, false);
         case.q.as_mut_slice::<bf16>().unwrap().fill(bf16::ZERO);
         case.sinks.as_mut_slice::<f32>().unwrap().fill(0.);
@@ -300,21 +300,16 @@ fn sink_and_inverse_precision_change_at_four_rows() {
         ] {
             case.run(&dev, &mut reg, Some(policy), false);
             let before = policy == DeepSeek41DecodePolicy::Unfused;
-            let after = before || rows >= 4;
             let output = case.out.as_slice::<f32>().unwrap();
             for (i, head) in output.chunks_exact(D).enumerate() {
                 let r = i / H;
                 let mean = |d| {
                     let sum: f32 = (0..=r).map(|j| value(j, false, d)).sum();
-                    if !before && rows >= 4 {
-                        sum * (1. / (r + 2) as f32)
-                    } else {
-                        sum / (r + 2) as f32
-                    }
+                    sum / (r + 2) as f32
                 };
                 let raw = mean(21);
-                let pair = rotate(mean(510), mean(511), r, before, after);
-                if after {
+                let pair = rotate(mean(510), mean(511), r, before, before);
+                if before {
                     assert_eq!(head[21], round(raw));
                     assert_eq!(head[510..], pair);
                 } else {
