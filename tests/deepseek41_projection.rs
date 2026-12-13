@@ -101,6 +101,34 @@ fn check_shape<T: bytemuck::Pod + Into<f32>>(
     }
 }
 
+fn check_fp8_cancellation(device: &MlxDevice, registry: &mut KernelRegistry) {
+    let mut x = matrix(device, DType::F32, 1, 32);
+    x.as_mut_slice::<f32>().unwrap().fill(1.);
+    let big = 67108864.;
+    for (n, expected) in [(96, 0.), (128, 1.), (5120, 1.)] {
+        let mut w = matrix(device, DType::F32, n, 32);
+        let mut packed = matrix(device, DType::BF16, n, 32);
+        let data = w.as_mut_slice::<f32>().unwrap();
+        data.fill(0.);
+        // The wide fold cancels 0 and 16 before adding 4. The second
+        // column distinguishes its serial finish from two pairwise sums.
+        data[0] = big;
+        data[4] = 1.;
+        data[16] = -big;
+        data[32..36].copy_from_slice(&[big, 0., -big, 1.]);
+        for (dst, &src) in packed.as_mut_slice::<bf16>().unwrap().iter_mut().zip(data.iter()) {
+            *dst = bf16::from_f32(src);
+        }
+        let out = matrix(device, DType::F32, 1, n);
+        for weights in [&w, &packed] {
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_block32(&mut enc, registry, device, &x, weights, &out).unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(&out.as_slice::<f32>().unwrap()[..2], &[expected; 2]);
+        }
+    }
+}
+
 fn check_blocks(device: &MlxDevice, registry: &mut KernelRegistry, k: usize) {
     let mut x = matrix(device, DType::F32, 3, k);
     let mut w = matrix(device, DType::F32, 2, k);
@@ -294,6 +322,7 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
         for k in [128, 1024, 1280, 5120] {
             check_blocks(&device, &mut registry, k);
         }
+        check_fp8_cancellation(&device, &mut registry);
         check_dspark(&device, &mut registry);
         check_grouped(&device, &mut registry);
         check_experts(&device, &mut registry);
