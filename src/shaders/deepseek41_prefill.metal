@@ -1,5 +1,5 @@
-// One threadgroup per query and 16 heads. Four SIMD groups contract disjoint
-// key columns in QK, then disjoint feature columns in PV. No device scratch.
+// Four SIMD groups per 16 heads contract disjoint key columns in QK, then
+// disjoint feature columns in PV. No device scratch.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -23,12 +23,14 @@ struct Prefill41Tile {
     atomic_uint failed;
 };
 
-inline void pf41_fail(threadgroup Prefill41Tile &t, uint mask) {
+template<typename Tile>
+inline void pf41_fail(threadgroup Tile &t, uint mask) {
     atomic_fetch_or_explicit(&t.failed, mask, memory_order_relaxed);
 }
 
+template<typename Tile>
 inline uint2 pf41_select(constant Prefill41 &p, const device int *top,
-                         uint row, uint c, threadgroup Prefill41Tile &t) {
+                         uint row, uint c, threadgroup Tile &t) {
     if (c < 128) {
         const uint age = 127 - c;
         if (age > p.prefix + row) return 0;
@@ -101,10 +103,11 @@ inline void pf41_vector_qk(const device bfloat *q, const device bfloat *slab,
 inline uint pf41_row(uint lane) { return ((lane >> 2) & 4) | ((lane >> 1) & 3); }
 inline uint pf41_col(uint lane) { return (lane & 8) | ((lane & 1) << 2); }
 
-template<typename T, bool Wide, bool Flash>
+template<typename T, bool Wide, bool Flash, bool Fragment, typename Tile>
 inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
                     const device bfloat *slab, const device bfloat *window,
-                    threadgroup Prefill41Tile &t, uint tile, uint sg, uint lane) {
+                    threadgroup Tile &t, const threadgroup uint2 *slot,
+                    uint tile, uint sg, uint lane, thread float *local_scores) {
     constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<spec, execution_simdgroup> mm;
@@ -116,7 +119,7 @@ inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
     const uint base = 32 * sg;
     const device bfloat *keys[4];
     for (ushort j = 0; j < 4; ++j)
-        keys[j] = pf41_key(t.slot[base + r + j * 8], slab, window);
+        keys[j] = pf41_key(slot[base + r + j * 8], slab, window);
 
     // Wide's narrow single-matrix scores sum 64-channel stripes in two
     // or four partitions. Small split-K matrices instead sum two halves.
@@ -132,7 +135,7 @@ inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
         }
     }
     float sums[16] = {};
-    if (simd_any(t.slot[base + lane].x != 0)) {
+    if (simd_any(slot[base + lane].x != 0)) {
         for (uint part = 0; part < parts; ++part) {
             for (ushort i = 0; i < 16; ++i) dot[i] = 0.f;
             for (uint start = part * stripe; start < 512; start += parts * stripe) {
@@ -158,14 +161,15 @@ inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
         const auto ix = dot.get_multidimensional_index(i);
         const uint k = base + ix[0], h = ix[1];
         float value = -INFINITY;
-        if (t.slot[k].x) {
+        if (slot[k].x) {
             value = Wide ? float(half(sums[i])) * (32.f * scale) : (Flash ? sums[i] : sums[i] * scale);
             if (!isfinite(value)) {
                 pf41_fail(t, 1u << h);
                 value = -INFINITY;
             }
         }
-        t.score[h][k] = value;
+        if constexpr (Fragment) local_scores[i] = value;
+        else t.score[h][k] = value;
     }
 }
 
@@ -254,7 +258,8 @@ kernel void pf41_attention(
             if (Wide && (b ? p.k : p.prefix + p.rows) == 1)
                 pf41_vector_qk(q + offset, slab, window, t, b ? 0 : 127, sg, lane);
             else
-                pf41_qk<T, Wide, Flash>(p, q + offset, slab, window, t, b, sg, lane);
+                pf41_qk<T, Wide, Flash, false>(p, q + offset, slab, window, t, t.slot,
+                                               b, sg, lane, nullptr);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     };
@@ -387,3 +392,171 @@ typedef decltype(pf41_attention<bfloat, true, false>) Prefill41Fn;
 template [[host_name("deepseek41_prefill_flash")]] kernel Prefill41Fn pf41_attention<bfloat, true, false>;
 template [[host_name("deepseek41_prefill_gather")]] kernel Prefill41Fn pf41_attention<bfloat, false, false>;
 template [[host_name("deepseek41_prefill_wide")]] kernel Prefill41Fn pf41_attention<half, false, true>;
+
+// Full-K flash. Resolve all five key tiles once per query group so the next
+// QK can start while another SIMD group still consumes the previous PV.
+struct Prefill41Selection {
+    uint2 slot[5 * 128];
+    atomic_uint failed;
+};
+
+struct Prefill41Pack {
+    float2 maximum[4][8], sum[4][8];
+    half4 prob[8][2][32]; // 16-key step, 8-head half, tensor lane
+    atomic_uint failed;
+};
+
+// Each lane owns heads r and r+8. For each head its first four scores
+// precede its four scores 16 columns away. Lane bits 0 and 3 partition
+// the 32 columns in the same order as bits 0 and 1 in pf41_online.
+inline float2 pf41_fragment_online(threadgroup Prefill41Pack &s, thread const float *score,
+                                  uint quarter, uint lane, thread float2 &peak,
+                                  thread float2 &mass) {
+    constexpr float scale = 0.04419417382415922f;
+    const uint r = pf41_row(lane);
+    float2 local = peak;
+    for (ushort e = 0; e < 16; ++e) {
+        const ushort i = (e >> 2) & 1;
+        local[i] = max(local[i], score[e] * scale);
+    }
+    local = max(local, simd_shuffle_xor(local, 1));
+    local = max(local, simd_shuffle_xor(local, 8));
+    if (!pf41_col(lane)) s.maximum[quarter][r] = local;
+    // All reads of the previous tile's probabilities and sums precede
+    // this barrier. Only maxima can be written before it.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float2 next = max(max(s.maximum[0][r], s.maximum[1][r]),
+                            max(s.maximum[2][r], s.maximum[3][r]));
+    const float2 alpha = metal::fast::exp(peak - next);
+    peak = next;
+    float2 sum = 0.f;
+    for (ushort j = 0; j < 4; ++j) {
+        const ushort i = j & 1;
+        half4 prob;
+        for (ushort x = 0; x < 4; ++x) {
+            const float w = metal::fast::exp(fma(scale, score[j * 4 + x], -next[i]));
+            prob[x] = half(w);
+            sum[i] += w;
+        }
+        s.prob[quarter * 2 + (j >> 1)][i][lane] = prob;
+    }
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 8);
+    if (!pf41_col(lane)) s.sum[quarter][r] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float2 tile_mass = ((s.sum[0][r] + s.sum[1][r]) + s.sum[2][r]) + s.sum[3][r];
+    mass = fma(mass, alpha, tile_mass);
+    return alpha;
+}
+
+template<uint Packs>
+kernel void pf41_fragment(
+        constant Prefill41 &p                [[buffer(0)]],
+        const device bfloat *slab            [[buffer(1)]],
+        const device bfloat *window          [[buffer(2)]],
+        const device int *top                [[buffer(3)]],
+        const device bfloat *q               [[buffer(4)]],
+        const device float *sinks            [[buffer(5)]],
+        const device float *phases           [[buffer(6)]],
+        device atomic_uint *invalid          [[buffer(7)]],
+        device float *output                 [[buffer(8)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint tid                             [[thread_index_in_threadgroup]],
+        uint sg                              [[simdgroup_index_in_threadgroup]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    threadgroup Prefill41Selection keys;
+    threadgroup Prefill41Pack packs[Packs];
+    threadgroup Prefill41Pack &s = packs[sg / 4];
+    const uint quarter = sg & 3, row = group.y;
+    const uint head = (group.x * Packs + sg / 4) * 16;
+    const ulong offset = (ulong(row) * 64 + head) * 512;
+    const uint r = pf41_row(lane), c = pf41_col(lane);
+    if (!tid) atomic_store_explicit(&keys.failed, 0, memory_order_relaxed);
+    if (!quarter && !lane) atomic_store_explicit(&s.failed, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = tid; k < 5 * 128; k += 128 * Packs)
+        keys.slot[k] = pf41_select(p, top, row, k, keys);
+    float2 peak, mass = 1.f;
+    for (ushort i = 0; i < 2; ++i) {
+        const uint h = r + 8 * i;
+        const float sink = sinks[head + h];
+        if (!quarter && !c && !isfinite(sink)) pf41_fail(s, 1u << h);
+        peak[i] = isfinite(sink) ? sink : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<spec, execution_simdgroup> mm;
+    auto a = mm.template get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto b = mm.template get_right_input_cooperative_tensor<half, bfloat, float>();
+    auto pv = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    float acc[4][16] = {};
+    #pragma clang loop unroll(disable)
+    for (uint tile = 0; tile < 5; ++tile) {
+        const threadgroup uint2 *slot = keys.slot + 128 * tile;
+        float score[16];
+        pf41_qk<bfloat, false, true, true>(p, q + offset, slab, window, s, slot,
+                                           tile, quarter, lane, score);
+        const float2 alpha = pf41_fragment_online(s, score, quarter, lane, peak, mass);
+        for (ushort block = 0; block < 4; ++block)
+            for (ushort e = 0; e < 16; ++e)
+                acc[block][e] *= alpha[(e >> 2) & 1];
+
+        #pragma clang loop unroll(disable)
+        for (uint k = 0; k < 128; k += 16) {
+            if (!simd_any(slot[k + (lane & 15)].x != 0)) continue;
+            const device bfloat *values[2];
+            for (ushort i = 0; i < 2; ++i) {
+                const half4 w = s.prob[k >> 4][i][lane];
+                for (ushort x = 0; x < 4; ++x) a[4 * i + x] = w[x];
+                values[i] = pf41_key(slot[k + r + i * 8], slab, window);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort block = 0; block < 4; ++block) {
+                for (ushort j = 0; j < 4; ++j) {
+                    const uint d = quarter * 128 + block * 32 + (j >> 1) * 16 + c;
+                    const bfloat4 v = pf41_read(values[j & 1], d);
+                    for (ushort x = 0; x < 4; ++x) b[j * 4 + x] = bfloat(float(v[x]));
+                }
+                for (ushort e = 0; e < 16; ++e) pv[e] = acc[block][e];
+                mm.run(a, b, pv);
+                for (ushort e = 0; e < 16; ++e) acc[block][e] = pv[e];
+            }
+        }
+    }
+
+    const float2 inverse = 1.f / mass;
+    for (ushort block = 0; block < 4; ++block) {
+        for (ushort e = 0; e < 16; e += 2) {
+            const auto ix = pv.get_multidimensional_index(e);
+            const uint d = quarter * 128 + block * 32 + ix[0];
+            float2 v(acc[block][e], acc[block][e + 1]);
+            v *= inverse[(e >> 2) & 1];
+            if (d >= 448) {
+                const ulong pos = ulong(row) * 64 + d - 448;
+                const float cs = phases[pos], sn = phases[pos + 1];
+                v = float2(fma(v.x, cs, v.y * sn), fma(v.x, -sn, v.y * cs));
+            }
+            v = float2(bfloat2(v));
+            if (!all(isfinite(v))) pf41_fail(s, 1u << ix[1]);
+            acc[block][e] = v.x;
+            acc[block][e + 1] = v.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint failed = atomic_load_explicit(&keys.failed, memory_order_relaxed)
+                      | atomic_load_explicit(&s.failed, memory_order_relaxed);
+    if (!quarter && !lane && failed) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    for (ushort block = 0; block < 4; ++block) {
+        for (ushort e = 0; e < 16; ++e) {
+            const auto ix = pv.get_multidimensional_index(e);
+            const ulong at = offset + ix[1] * 512 + quarter * 128 + block * 32 + ix[0];
+            output[at] = (failed & (1u << ix[1])) ? 0.f : acc[block][e];
+        }
+    }
+}
+
+template [[host_name("deepseek41_prefill_flash16")]] kernel Prefill41Fn pf41_fragment<1>;
+template [[host_name("deepseek41_prefill_flash64")]] kernel Prefill41Fn pf41_fragment<4>;

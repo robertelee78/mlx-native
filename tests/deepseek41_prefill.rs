@@ -8,6 +8,9 @@ use mlx_native::ops::deepseek41_prefill::{
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
+#[path = "deepseek41_prefill/flash_ab.rs"]
+mod flash_ab;
+
 const H: usize = 64;
 const D: usize = 512;
 const W: usize = 128;

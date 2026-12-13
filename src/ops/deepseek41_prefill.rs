@@ -15,6 +15,8 @@ const WINDOW: u32 = 128;
 const TOP_K: u32 = 512;
 const THREADS: u64 = 128;
 const FLASH: &str = "deepseek41_prefill_flash";
+const FLASH16: &str = "deepseek41_prefill_flash16";
+const FLASH64: &str = "deepseek41_prefill_flash64";
 const GATHER: &str = "deepseek41_prefill_gather";
 const WIDE: &str = "deepseek41_prefill_wide";
 
@@ -23,7 +25,7 @@ pub static DEEPSEEK41_PREFILL_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_prefill.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_PREFILL_KERNELS {
+    for name in DEEPSEEK41_PREFILL_KERNELS.into_iter().chain([FLASH16, FLASH64]) {
         registry.register_source(name, DEEPSEEK41_PREFILL_SHADER_SOURCE);
     }
 }
@@ -149,14 +151,26 @@ pub fn dispatch_deepseek41_prefill(
         }
     }
     let name = match route {
+        FlashGrouped if rows == 256 && logical_k == TOP_K => FLASH64,
         FlashGrouped => FLASH,
         GatherGrouped | Gather => GATHER,
         Wide => WIDE,
     };
     let metal = device.metal_device();
     let pipeline = registry.get_pipeline(name, metal)?;
+    let (pipeline, threads) = if name == FLASH64 {
+        if pipeline.max_total_threads_per_threadgroup() >= 4 * THREADS
+            && pipeline.static_threadgroup_memory_length() <= metal.max_threadgroup_memory_length()
+        {
+            (pipeline, 4 * THREADS)
+        } else {
+            (registry.get_pipeline(FLASH16, metal)?, THREADS)
+        }
+    } else {
+        (pipeline, THREADS)
+    };
     if pipeline.thread_execution_width() != 32
-        || pipeline.max_total_threads_per_threadgroup() < THREADS
+        || pipeline.max_total_threads_per_threadgroup() < threads
         || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
     {
         return Err(error("unsupported threadgroup geometry"));
@@ -191,8 +205,8 @@ pub fn dispatch_deepseek41_prefill(
             (7, KernelArg::Buffer(invalid)),
             (8, KernelArg::Buffer(output)),
         ],
-        MTLSize::new((HEADS / 16) as u64, rows as u64, 1),
-        MTLSize::new(THREADS, 1, 1),
+        MTLSize::new((HEADS / 16) as u64 * THREADS / threads, rows as u64, 1),
+        MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
     Ok(())
