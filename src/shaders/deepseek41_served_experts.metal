@@ -285,6 +285,37 @@ inline float shared_dot(device const W *w, device const float *x, float sum) {
     }
     return sum + group;
 }
+
+// Pack uses exact signed E4M3 bytes, then one E8M0 per 32 values. Turn
+// the code into a half with a biased exponent, widen and undo that bias
+// before each FMA. Applying the scale after summation can overflow.
+inline float4 shared_unpack(uint bits, float factor) {
+    const ushort4 raw = ushort4(as_type<uchar4>(bits));
+    const half4 v = as_type<half4>(((raw & ushort4(127)) << 7) | ((raw & ushort4(128)) << 8));
+    return float4(v) * factor;
+}
+inline float shared_scale(uchar e) {
+    return as_type<float>((uint(e) + 8u) << 23);
+}
+inline float shared_dot(device const uchar *w, device const float *x, float sum, uchar scale) {
+    const float factor = shared_scale(scale);
+    const uint4 c0 = *reinterpret_cast<device const uint4 *>(w);
+    const uint4 c1 = *reinterpret_cast<device const uint4 *>(w + 16);
+    float group = 0;
+#pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uint4 c = i >= 2 ? c1 : c0;
+        const float4 lo = shared_unpack(c[2 * (i % 2)], factor);
+        const float4 hi = shared_unpack(c[2 * (i % 2) + 1], factor);
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            group = fma(x[i * 8 + j], lo[j], group);
+            group = fma(x[i * 8 + j + 4], hi[j], group);
+        }
+    }
+    return sum + group;
+}
+
 inline float activate(float gate, float up, float score) {
     const float a = float(bfloat(gate)), b = float(bfloat(up));
     if (!isfinite(a) || !isfinite(b)) return NAN;
@@ -314,9 +345,21 @@ kernel void ds41_decode_gate_up(
 #pragma unroll
             for (uint j = 0; j < 32; j += 8) {
                 uint k = i * 32 + j;
-                auto wg = reinterpret_cast<device const Pack *>(sg + col * h + k);
-                auto wu = reinterpret_cast<device const Pack *>(su + col * h + k);
-                float4 g0 = float4(wg[0]), g1 = float4(wg[1]), u0 = float4(wu[0]), u1 = float4(wu[1]);
+                float4 g0, g1, u0, u1;
+                if constexpr (sizeof(W) == 1) {
+                    const uint z = h * d + col * (h / 32) + i;
+                    const uint2 wg = *reinterpret_cast<device const uint2 *>(sg + col * h + k);
+                    const uint2 wu = *reinterpret_cast<device const uint2 *>(su + col * h + k);
+                    g0 = shared_unpack(wg.x, shared_scale(sg[z]));
+                    g1 = shared_unpack(wg.y, shared_scale(sg[z]));
+                    u0 = shared_unpack(wu.x, shared_scale(su[z]));
+                    u1 = shared_unpack(wu.y, shared_scale(su[z]));
+                } else {
+                    auto wg = reinterpret_cast<device const Pack *>(sg + col * h + k);
+                    auto wu = reinterpret_cast<device const Pack *>(su + col * h + k);
+                    g0 = float4(wg[0]); g1 = float4(wg[1]);
+                    u0 = float4(wu[0]); u1 = float4(wu[1]);
+                }
 #pragma unroll
                 for (uint r = 0; r < 6; ++r) if (r < dims.w) {
                     auto v = reinterpret_cast<device const packed_float4 *>(x + r * h + k);
@@ -357,6 +400,8 @@ template [[host_name("deepseek41_served_dense_decode_gate_up")]]
 kernel decltype(ds41_decode_gate_up<float, packed_float4>) ds41_decode_gate_up<float, packed_float4>;
 template [[host_name("deepseek41_served_dense_decode_gate_up_bf16")]]
 kernel decltype(ds41_decode_gate_up<bfloat, packed_bfloat4>) ds41_decode_gate_up<bfloat, packed_bfloat4>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2>) ds41_decode_gate_up<uchar, uint2>;
 
 // Eight lanes per feature, four features per group. Each SIMD owns one
 // slot; combine the seven raw products in order before the BF16 cast.
@@ -378,8 +423,15 @@ kernel void ds41_decode_down(
             partial = packed_dot(down + (row + i) * 17, x + 32 * i, partial);
         if (id >= experts) partial = NAN;
     } else {
-        for (uint i = lane / 4; i < (d / 32); i += 8)
-            partial = shared_dot(shared + col * d + 32 * i, x + 32 * i, partial);
+        for (uint i = lane / 4; i < (d / 32); i += 8) {
+            const uint start = col * d + 32 * i;
+            if constexpr (sizeof(W) == 1) {
+                const uint scale = h * d + start / 32;
+                partial = shared_dot(shared + start, x + 32 * i, partial, shared[scale]);
+            } else {
+                partial = shared_dot(shared + start, x + 32 * i, partial);
+            }
+        }
     }
     for (ushort stride = 16; stride >= 4; stride >>= 1) partial += simd_shuffle_xor(partial, stride);
     threadgroup float sums[7][4];
@@ -398,6 +450,8 @@ template [[host_name("deepseek41_served_dense_decode_down")]]
 kernel decltype(ds41_decode_down<float>) ds41_decode_down<float>;
 template [[host_name("deepseek41_served_dense_decode_down_bf16")]]
 kernel decltype(ds41_decode_down<bfloat>) ds41_decode_down<bfloat>;
+template [[host_name("deepseek41_served_dense_decode_down_mx")]]
+kernel decltype(ds41_decode_down<uchar>) ds41_decode_down<uchar>;
 
 // Unsorted Flash verification and DSpark gather. Each lane accumulates a
 // quartet at a time, applies the block exponent once per lane fragment,

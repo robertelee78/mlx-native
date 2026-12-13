@@ -3,6 +3,7 @@
 //! numbers even when they would round to zero in FP16.
 use super::*;
 use crate::ops::deepseek41::{mxfp4_bank, validate, DeepSeek41Shape};
+use crate::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use metal::MTLSize;
 
 const GATE: &str = "deepseek41_served_dense_gate_up";
@@ -20,6 +21,8 @@ const DECODE_GATE: &str = "deepseek41_served_dense_decode_gate_up";
 const DECODE_DOWN: &str = "deepseek41_served_dense_decode_down";
 const DECODE_GATE_BF16: &str = "deepseek41_served_dense_decode_gate_up_bf16";
 const DECODE_DOWN_BF16: &str = "deepseek41_served_dense_decode_down_bf16";
+const DECODE_GATE_MX: &str = "deepseek41_served_dense_decode_gate_up_mx";
+const DECODE_DOWN_MX: &str = "deepseek41_served_dense_decode_down_mx";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
     let source = include_str!("../../shaders/deepseek41_served_experts.metal");
@@ -38,6 +41,8 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_DOWN,
         DECODE_GATE_BF16,
         DECODE_DOWN_BF16,
+        DECODE_GATE_MX,
+        DECODE_DOWN_MX,
     ] {
         registry.register_source(name, source);
     }
@@ -317,17 +322,31 @@ fn dispatch<const GATE_ONLY: bool>(
     Ok(())
 }
 
+/// The gate, up and down matrices must use one representation. Only a
+/// successful lossless pack can supply encoded bytes to the short kernels.
+#[derive(Clone, Copy)]
+pub enum SharedWeights<'a> {
+    Dense([&'a MlxBuffer; 3]),
+    Packed([&'a DeepSeek41DecodeWeights; 3]),
+}
+
+impl<'a> From<[&'a MlxBuffer; 3]> for SharedWeights<'a> {
+    fn from(dense: [&'a MlxBuffer; 3]) -> Self {
+        Self::Dense(dense)
+    }
+}
+
 /// Fused text decode for 1..=6 target rows. Input, IDs, scores and packed
 /// gate/up/down banks follow [`dispatch_deepseek41_served_experts`]. Shared
-/// gate/up/down weights are losslessly expanded MXFP8 `[out, in]`, all
-/// in the same storage type (F32 or exact BF16).
+/// gate/up/down weights are either dense `[out, in]` (all F32 or all
+/// BF16) or three verified MXFP8 companions, in the same order.
 /// `activated` is F32 `[tokens, 7, intermediate]`, the shared expert last.
 /// Unlike wide prefill, combine all seven raw down products *before* BF16
 /// rounding. Returns that update in F32 `[tokens, hidden]` for HC expansion.
 /// Order input writes first. Check the sticky U32 `[1]` invalid flag before
 /// consuming the output. Never clear a pre-existing fault.
 #[allow(clippy::too_many_arguments)]
-pub fn dispatch_deepseek41_served_decode_experts(
+pub fn dispatch_deepseek41_served_decode_experts<'a>(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
     device: &MlxDevice,
@@ -335,7 +354,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
     ids: &MlxBuffer,
     scores: &MlxBuffer,
     banks: [&MlxBuffer; 3],
-    shared: [&MlxBuffer; 3],
+    shared: impl Into<SharedWeights<'a>>,
     activated: &MlxBuffer,
     output: &MlxBuffer,
     invalid: &MlxBuffer,
@@ -357,6 +376,19 @@ pub fn dispatch_deepseek41_served_decode_experts(
         shape.experts(),
     );
     let [gate, up, down] = banks;
+    let (shared, dtype, gate_kernel, down_kernel) = match shared.into() {
+        SharedWeights::Dense(weights) => match weights[0].dtype() {
+            DType::F32 => (weights, DType::F32, DECODE_GATE, DECODE_DOWN),
+            DType::BF16 => (weights, DType::BF16, DECODE_GATE_BF16, DECODE_DOWN_BF16),
+            _ => return Err(error("expected F32 or BF16 shared weights")),
+        },
+        SharedWeights::Packed(weights) => (
+            weights.map(DeepSeek41DecodeWeights::packed),
+            DType::U8,
+            DECODE_GATE_MX,
+            DECODE_DOWN_MX,
+        ),
+    };
     let [sg, su, sd] = shared;
     let x = validate(input, DType::F32, &[m, h], false)?;
     let id = validate(ids, DType::U32, &[m, 6], false)?;
@@ -364,15 +396,10 @@ pub fn dispatch_deepseek41_served_decode_experts(
     let g = mxfp4_bank(gate, e, d, h)?;
     let u = mxfp4_bank(up, e, d, h)?;
     let w = mxfp4_bank(down, e, h, d)?;
-    let dtype = sg.dtype();
-    let (gate_kernel, down_kernel) = match dtype {
-        DType::F32 => (DECODE_GATE, DECODE_DOWN),
-        DType::BF16 => (DECODE_GATE_BF16, DECODE_DOWN_BF16),
-        _ => return Err(error("expected F32 or BF16 shared weights")),
-    };
-    let gs = validate(sg, dtype, &[d, h], false)?;
-    let us = validate(su, dtype, &[d, h], false)?;
-    let ws = validate(sd, dtype, &[h, d], false)?;
+    let width = |k| if dtype == DType::U8 { k / 32 * 33 } else { k };
+    let gs = validate(sg, dtype, &[d, width(h)], false)?;
+    let us = validate(su, dtype, &[d, width(h)], false)?;
+    let ws = validate(sd, dtype, &[h, width(d)], false)?;
     let a = validate(activated, DType::F32, &[m, 7, d], true)?;
     let y = validate(output, DType::F32, &[m, h], true)?;
     let flag = validate(invalid, DType::U32, &[1], true)?;

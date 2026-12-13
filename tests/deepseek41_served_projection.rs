@@ -147,6 +147,57 @@ fn ordered_grouped_output_at_decode_and_verify_widths() {
 }
 
 #[test]
+fn exact_grouped_pack_preserves_head_order_at_all_verify_widths() {
+    use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let mut w = buffer(&d, DType::BF16, &[8, 1024, 4096]);
+    for (i, v) in w
+        .as_logical_mut_slice::<bf16>()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let scale = f32::from_bits((120 + (i / 32 % 13) as u32) << 23);
+        *v = bf16::from_f32(((i * 13 % 31) as f32 - 15.0) * scale);
+    }
+    let packed = DeepSeek41DecodeWeights::try_pack_grouped(&mut reg, &d, &w)
+        .unwrap()
+        .unwrap();
+    for rows in 1..=6 {
+        let mut x = buffer(&d, DType::F32, &[rows, INPUT]);
+        for (i, v) in x
+            .as_logical_mut_slice::<f32>()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *v = (i % 1031) as f32 / 1023.0 - 0.5;
+        }
+        let a = buffer(&d, DType::F32, &[rows, 8192]);
+        let b = buffer(&d, DType::F32, &[rows, 8192]);
+        let mut enc = d.command_encoder().unwrap();
+        dispatch_deepseek41_served_projection(&mut enc, &mut reg, &d, &x, &w, &a).unwrap();
+        packed.dispatch(&mut enc, &mut reg, &d, &x, &b).unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(
+            a.as_logical_slice::<u32>().unwrap(),
+            b.as_logical_slice::<u32>().unwrap()
+        );
+    }
+    for name in [
+        "deepseek41_served_linear_pack_grouped",
+        "deepseek41_served_projection_mx_vector",
+    ] {
+        assert!(reg.pipeline_identity(name).unwrap().precise_fp32_math);
+    }
+    w.as_logical_mut_slice::<bf16>().unwrap()[8192 * 4096 - 1] = bf16::from_f32(1.0625);
+    assert!(DeepSeek41DecodeWeights::try_pack_grouped(&mut reg, &d, &w)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn invalid_views_and_geometries_fail_before_pipeline_lookup() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();

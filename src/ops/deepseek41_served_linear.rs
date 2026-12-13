@@ -18,6 +18,8 @@ const OUTPUT_BF16: &str = "deepseek41_served_linear_output_bf16";
 const PACK: &str = "deepseek41_served_linear_pack";
 const QUERY_MX: &str = "deepseek41_served_linear_query_mx";
 const OUTPUT_MX: &str = "deepseek41_served_linear_output_mx";
+const PACK_GROUPED: &str = "deepseek41_served_linear_pack_grouped";
+const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 
 pub const DEEPSEEK41_SERVED_LINEAR_KERNELS: [&str; 3] = [INPUT, QUERY, OUTPUT];
 pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str =
@@ -31,6 +33,8 @@ pub fn register(registry: &mut KernelRegistry) {
         QUERY_BF16,
         OUTPUT_BF16,
         PACK,
+        PACK_GROUPED,
+        INPUT_MX,
         QUERY_MX,
         OUTPUT_MX,
     ]) {
@@ -45,7 +49,7 @@ pub struct DeepSeek41DecodeWeights {
 }
 
 impl DeepSeek41DecodeWeights {
-    /// Pack a main Q-B or O-B matrix, also emitting its wide-path BF16
+    /// Pack main attention or shared expert weights, also emitting wide-path BF16
     /// storage. The F32 source must be ready for reading. `None` means
     /// at least one value could not be represented exactly in both forms.
     pub fn try_pack(
@@ -56,35 +60,73 @@ impl DeepSeek41DecodeWeights {
         let &[n, k] = source.shape() else {
             return Err(error("expected rank-two decode matrix"));
         };
-        if !matches!((n, k), (32768, 1280) | (5120, 8192)) {
-            return Err(error("expected main Q-B or O-B"));
+        use crate::ops::deepseek41::DeepSeek41Shape::{Main, SyntheticMain};
+        let shared = [Main, SyntheticMain].into_iter().any(|shape| {
+            let (h, d) = (shape.hidden_dim(), shape.intermediate_dim());
+            (n, k) == (h, d) || (n, k) == (d, h)
+        });
+        if !shared && !matches!((n, k), (32768, 1280) | (5120, 8192) | (1280 | 512, 5120)) {
+            return Err(error("expected main attention or shared expert weights"));
         }
         validate(source, DType::F32, &[n, k], false)?;
-        let pipeline = registry.get_pipeline(PACK, device.metal_device())?;
+        let dense = device.alloc_buffer(n * k * 2, DType::BF16, vec![n, k])?;
+        let decode = Self::pack(registry, device, source, n, k, Some(&dense))?;
+        Ok(decode.map(|codes| (dense, codes)))
+    }
+
+    /// Pack already-rounded BF16 output-A. A group has eight heads; never
+    /// accept a different partition with the same number of elements.
+    pub fn try_pack_grouped(
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        source: &MlxBuffer,
+    ) -> Result<Option<Self>> {
+        if !matches!(source.shape(), [8192, 4096] | [8, 1024, 4096]) {
+            return Err(error("expected main grouped O-A"));
+        }
+        validate(source, DType::BF16, source.shape(), false)?;
+        Self::pack(registry, device, source, 8192, 4096, None)
+    }
+
+    fn pack(
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        source: &MlxBuffer,
+        n: usize,
+        k: usize,
+        dense: Option<&MlxBuffer>,
+    ) -> Result<Option<Self>> {
+        let kernel = if dense.is_some() { PACK } else { PACK_GROUPED };
+        let pipeline = registry.get_pipeline(kernel, device.metal_device())?;
         if pipeline.thread_execution_width() != 32
             || pipeline.max_total_threads_per_threadgroup() < 256
         {
             return Err(error("unsupported pack geometry"));
         }
-        let dense = device.alloc_buffer(n * k * 2, DType::BF16, vec![n, k])?;
         let bytes = n * k / 32 * 33;
         let data = device.alloc_buffer(bytes, DType::U8, vec![n, k / 32 * 33])?;
         let mut failed = device.alloc_buffer(4, DType::U32, vec![1])?;
         failed.as_mut_slice::<u32>()?[0] = 0;
         let mut encoder = device.command_encoder()?;
+        // Only the F32 pack writes a second, wide-path matrix at slot 1.
+        let args = [
+            (0, KernelArg::Buffer(source)),
+            (2, KernelArg::Buffer(&data)),
+            (3, KernelArg::Buffer(&failed)),
+            (1, KernelArg::Buffer(dense.unwrap_or(source))),
+        ];
         encoder.encode_threadgroups_with_args(
             pipeline,
-            &[
-                (0, KernelArg::Buffer(source)),
-                (1, KernelArg::Buffer(&dense)),
-                (2, KernelArg::Buffer(&data)),
-                (3, KernelArg::Buffer(&failed)),
-            ],
+            &args[..3 + usize::from(dense.is_some())],
             MTLSize::new((n * k / 256) as u64, 1, 1),
             MTLSize::new(256, 1, 1),
         );
         encoder.commit_and_wait()?;
-        Ok((failed.as_slice::<u32>()?[0] == 0).then_some((dense, Self { data })))
+        Ok((failed.as_slice::<u32>()?[0] == 0).then_some(Self { data }))
+    }
+
+    pub(super) fn packed(&self) -> &MlxBuffer {
+        &self.data
     }
 
     /// Additional resident bytes, excluding the wide-path BF16 matrix.
@@ -92,8 +134,8 @@ impl DeepSeek41DecodeWeights {
         self.data.data_byte_len()
     }
 
-    /// Same arithmetic, geometry and ordering as
-    /// [`dispatch_deepseek41_served_linear`] with exact BF16 weights.
+    /// Same arithmetic and ordering as the corresponding BF16 linear or
+    /// grouped projection. Grouped O-A consumes all 64 heads per row.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
@@ -102,6 +144,11 @@ impl DeepSeek41DecodeWeights {
         x: &MlxBuffer,
         out: &MlxBuffer,
     ) -> Result<()> {
+        if self.data.shape()[0] == 8192 {
+            return super::deepseek41_served_projection::project(
+                encoder, registry, device, x, &self.data, out, true,
+            );
+        }
         project(
             encoder,
             registry,
@@ -187,6 +234,7 @@ fn project(
     let (name, columns, threads) = match (mode, k, n) {
         (Decode, 1280, 32768) => (QUERY_MX, 8, 128),
         (Decode, 8192, 5120) => (OUTPUT_MX, 4, 128),
+        (Decode, 5120, 1280 | 512) => (INPUT_MX, 1, 640),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
         (Control(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),
         (Control(true), 5120, 32 | 512) => (CONTROL, 1, 640),

@@ -106,10 +106,14 @@ fn sub_half_activations_survive_ragged_expert_tiles_and_bad_maps_poison() {
 fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
     check_combined_decode(DType::F32);
     check_combined_decode(DType::BF16);
+    check_combined_decode(DType::U8);
 }
 
 fn check_combined_decode(dtype: DType) {
-    use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_experts;
+    use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
+    use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
+        dispatch_deepseek41_served_decode_experts, SharedWeights,
+    };
     let d = MlxDevice::new().unwrap();
     let mut reg = KernelRegistry::new();
     let shape = DeepSeek41Shape::SyntheticMain;
@@ -147,20 +151,43 @@ fn check_combined_decode(dtype: DType) {
     dense[32 * h] = 1.;
     let shared = |shape, values: &[f32]| match dtype {
         DType::F32 => upload(&d, dtype, shape, values),
+        DType::U8 => upload(&d, DType::F32, shape, values),
         DType::BF16 => {
             let packed: Vec<_> = values.iter().copied().map(bf16::from_f32).collect();
             upload(&d, dtype, shape, &packed)
         }
         _ => unreachable!(),
     };
-    let common = shared(vec![n, h], &dense);
+    // Give all three final blocks different exponents. A swapped gate/up
+    // or a scale read from block zero must change the penultimate output.
+    dense[n * h - 1] = 2.;
+    let sg = shared(vec![n, h], &dense);
+    dense[n * h - 1] = -4.;
+    let su = shared(vec![n, h], &dense);
     dense.fill(0.);
     dense[(h - 1) * n] = -1.;
+    dense[(h - 2) * n + n - 1] = 0.25;
     let sd = shared(vec![h, n], &dense);
+    let (gate, up, down_shared);
+    let weights = if dtype == DType::U8 {
+        let mut pack = |w| {
+            DeepSeek41DecodeWeights::try_pack(&mut reg, &d, w)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        gate = pack(&sg);
+        up = pack(&su);
+        down_shared = pack(&sd);
+        SharedWeights::Packed([&gate, &up, &down_shared])
+    } else {
+        SharedWeights::Dense([&sg, &su, &sd])
+    };
     for m in 1..=6 {
         let mut source = vec![0f32; m * h];
         for i in 0..m {
             source[i * h] = (i + 1) as f32;
+            source[i * h + h - 1] = 0.5;
         }
         let x = upload(&d, DType::F32, vec![m, h], &source);
         let mut order: Vec<u32> = (0..m * 6).map(|i| ((i + i / 6) % 6) as u32).collect();
@@ -179,7 +206,7 @@ fn check_combined_decode(dtype: DType) {
                 &ids,
                 &scores,
                 [&packed, &packed, &down],
-                [&common, &common, &sd],
+                weights,
                 &a,
                 &y,
                 &fault,
@@ -204,7 +231,9 @@ fn check_combined_decode(dtype: DType) {
                 let weight = if col & 8 == 0 { mag } else { -mag };
                 assert_eq!(value, bf16::from_f32(act * weight).to_f32(), "col {col}");
             }
-            assert!(row[32..h - 1].iter().all(|&x| x == 0.));
+            let last = bf16::from_f32(-2. / (1. + (-1f32).exp())).to_f32();
+            assert_eq!(row[h - 2], last * 0.25);
+            assert!(row[32..h - 2].iter().all(|&x| x == 0.));
         }
         order[0] = e as u32;
         assert_eq!(run(&order), 1);
