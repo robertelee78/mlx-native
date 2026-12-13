@@ -17,13 +17,47 @@ inline float ds41_linear_round(float value) {
 inline float4 ds41_linear_unpack(packed_float4 w) { return float4(w); }
 inline float4 ds41_linear_unpack(packed_ushort4 w) { return as_type<float4>(uint4(ushort4(w)) << 16); }
 
-template<uint Packs, uint Width, typename W>
-inline void ds41_linear_fragment(device const packed_float4 *x,
-                                 device const W *w,
-                                 uint rows, thread float (&acc)[6]) {
-    float4 weights[Packs];
-    #pragma unroll
-    for (uint p = 0; p < Packs; ++p) weights[p] = ds41_linear_unpack(w[p]);
+// Each 32-weight block has one scale; decode before FMA, never after
+// the dot (the latter can overflow even when all products are finite).
+inline float4 ds41_mx_unpack(uchar4 codes, uint scale) {
+    const ushort4 raw = ushort4(codes);
+    const half4 small = as_type<half4>(((raw & ushort4(127)) << 7) | ((raw & ushort4(128)) << 8));
+    return float4(small) * as_type<float>((scale + 8u) << 23);
+}
+
+// One SIMD per block. Use the decode path itself to reject any inexact
+// element, including an unrepresentable subnormal or a lost sign of zero.
+kernel void deepseek41_served_linear_pack(
+        device const uint *src [[buffer(0)]],
+        device ushort *dense [[buffer(1)]],
+        device uchar *packed [[buffer(2)]],
+        device atomic_uint *failed [[buffer(3)]],
+        uint i [[thread_position_in_grid]],
+        uint count [[threads_per_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint bits = src[i];
+    const uint v = bits & 0x7fffffffu;
+    const uint peak = simd_max(v);
+    const int s = peak == 0 ? 127 : int(peak >> 23) - 8 + int((peak & 0x7fffffu) > 0x600000u);
+    const int e = int(v >> 23) - s;
+    const uint frac = (v >> 20) & 7;
+    const uint mag = !v ? 0 : e >= -6 ? (uint(e + 7) << 3) + frac
+        : e >= -9 ? (8u + frac) >> uint(-6 - e) : 127u;
+    const uchar code = uchar(mag | ((bits >> 24) & 128u));
+    const uint restored = as_type<uint>(ds41_mx_unpack(uchar4(code), uint(clamp(s, 10, 246))).x);
+    const bool bad = simd_any(s < 10 || s > 246 || mag >= 127 || restored != bits);
+    if (lane == 0) {
+        if (bad) atomic_store_explicit(failed, 1u, memory_order_relaxed);
+        packed[count + i / 32] = uchar(s);
+    }
+    dense[i] = ushort(bits >> 16);
+    packed[i] = code;
+}
+
+template<uint Packs, uint Width>
+inline void ds41_linear_accumulate(device const packed_float4 *x,
+                                   thread const float4 (&weights)[Packs],
+                                   uint rows, thread float (&acc)[6]) {
     #pragma unroll
     for (uint r = 0; r < 6; ++r) {
         if (r < rows) {
@@ -37,6 +71,16 @@ inline void ds41_linear_fragment(device const packed_float4 *x,
             acc[r] += dot;
         }
     }
+}
+
+template<uint Packs, uint Width, typename W>
+inline void ds41_linear_fragment(device const packed_float4 *x,
+                                 device const W *w,
+                                 uint rows, thread float (&acc)[6]) {
+    float4 weights[Packs];
+    #pragma unroll
+    for (uint p = 0; p < Packs; ++p) weights[p] = ds41_linear_unpack(w[p]);
+    ds41_linear_accumulate<Packs, Width>(x, weights, rows, acc);
 }
 
 // Q-A and KV: twenty independent 256-element sums per column. The last
@@ -129,7 +173,7 @@ kernel void deepseek41_served_linear_wide_control(
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
-template<typename W, uint Width, uint Lanes>
+template<typename W, uint Width, uint Lanes, bool MX = false>
 kernel void ds41_linear_striped(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
@@ -144,7 +188,20 @@ kernel void ds41_linear_striped(
     float acc[6] = {};
     w += column * (Width / 4);
     for (uint p = stripe * 4; p < Width / 4; p += Lanes * 4) {
-        ds41_linear_fragment<4, Width>(x + p, w + p, dims.rows, acc);
+        if constexpr (MX) {
+            const device uchar *scales = reinterpret_cast<device const uchar *>(
+                w + (dims.columns - column) * (Width / 4));
+            const uint scale = scales[column * (Width / 32) + p / 8];
+            // The opaque packed allocation and each 16-code fragment are aligned.
+            const uint4 codes = *reinterpret_cast<device const uint4 *>(w + p);
+            float4 weights[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                weights[i] = ds41_mx_unpack(as_type<uchar4>(codes[i]), scale);
+            ds41_linear_accumulate<4, Width>(x + p, weights, dims.rows, acc);
+        } else {
+            ds41_linear_fragment<4, Width>(x + p, w + p, dims.rows, acc);
+        }
     }
     #pragma unroll
     for (uint r = 0; r < 6; ++r) {
@@ -174,3 +231,7 @@ kernel decltype(ds41_linear_striped<packed_float4, 8192, 32>)
 template [[host_name("deepseek41_served_linear_output_bf16")]]
 kernel decltype(ds41_linear_striped<packed_ushort4, 8192, 32>)
     ds41_linear_striped<packed_ushort4, 8192, 32>;
+template [[host_name("deepseek41_served_linear_query_mx")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true>) ds41_linear_striped<uint, 1280, 16, true>;
+template [[host_name("deepseek41_served_linear_output_mx")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true>) ds41_linear_striped<uint, 8192, 32, true>;

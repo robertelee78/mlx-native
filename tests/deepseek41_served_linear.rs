@@ -71,6 +71,19 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
     {
         *p = bf16::from_f32(v);
     }
+    let decode = if matches!((k, n), (1280, 32768) | (8192, 5120)) {
+        let (wide, codes) = DeepSeek41DecodeWeights::try_pack(registry, device, &w)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wide.as_slice::<u16>().unwrap(),
+            packed.as_slice::<u16>().unwrap()
+        );
+        assert_eq!(codes.byte_len(), n * k / 32 * 33);
+        Some(codes)
+    } else {
+        None
+    };
     for rows in 1..=6 {
         let mut x = matrix(device, rows, k);
         let mut out = matrix(device, rows, n);
@@ -93,7 +106,17 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
         let compact = matrix(device, rows, n);
         dispatch_deepseek41_served_linear(&mut encoder, registry, device, &x, &packed, &compact)
             .unwrap();
+        let decoded = decode.as_ref().map(|codes| {
+            let y = matrix(device, rows, n);
+            codes
+                .dispatch(&mut encoder, registry, device, &x, &y)
+                .unwrap();
+            y
+        });
         encoder.commit_and_wait().unwrap();
+        if let Some(y) = decoded {
+            assert_eq!(out.as_slice::<u32>().unwrap(), y.as_slice::<u32>().unwrap());
+        }
         assert_eq!(
             out.as_slice::<f32>().unwrap(),
             compact.as_slice::<f32>().unwrap()
@@ -141,7 +164,11 @@ fn served_attention_reductions_and_bf16_boundaries() {
     ] {
         exercise(&device, &mut registry, k, n);
     }
-    for name in DEEPSEEK41_SERVED_LINEAR_KERNELS {
+    for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
+        "deepseek41_served_linear_pack",
+        "deepseek41_served_linear_query_mx",
+        "deepseek41_served_linear_output_mx",
+    ]) {
         assert!(registry.pipeline_identity(name).unwrap().precise_fp32_math);
     }
 }
@@ -249,4 +276,53 @@ fn wider_control_rows_preserve_head_and_kv_lane_order() {
         .pipeline_identity("deepseek41_served_linear_wide_control")
         .unwrap()
         .precise_fp32_math);
+}
+
+#[test]
+fn exact_decode_pack_rejects_loss_and_scales_before_accumulating() {
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let (n, k) = (32768, 1280);
+    let mut w = matrix(&d, n, k);
+    w.as_mut_slice::<f32>().unwrap().fill(-0.0);
+    // Anchor a block at scale 2^-10. Include minimum E4M3 subnormal
+    // and both signs. Check that a large finite dot does not overflow
+    // before applying the scale, even for a one-element projection.
+    w.as_mut_slice::<f32>().unwrap()[..3].copy_from_slice(&[0.4375, -1. / 524288., 1. / 524288.]);
+    let (wide, packed) = DeepSeek41DecodeWeights::try_pack(&mut reg, &d, &w)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wide.as_slice::<u16>().unwrap()[3], 0x8000);
+    let mut x = matrix(&d, 6, k);
+    let y = matrix(&d, 6, n);
+    x.as_mut_slice::<f32>().unwrap().fill(0.);
+    let values = x.as_mut_slice::<f32>().unwrap();
+    values[0] = f32::MAX;
+    values[k] = -f32::MAX;
+    values[2 * k + 1] = 524288.;
+    values[3 * k + 2] = 524288.;
+    values[4 * k] = f32::from_bits(1);
+    values[5 * k] = f32::INFINITY;
+    let mut enc = d.command_encoder().unwrap();
+    packed.dispatch(&mut enc, &mut reg, &d, &x, &y).unwrap();
+    enc.commit_and_wait().unwrap();
+    let got = y.as_slice::<f32>().unwrap();
+    let large = bf16::from_f32(f32::MAX * 0.4375).to_f32();
+    for (i, v) in [large, -large, -1., 1., 0., f32::INFINITY]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(got[i * n], v);
+    }
+    for v in [1.01, 1.0625, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+        w.as_mut_slice::<f32>().unwrap()[n * k - 1] = v;
+        assert!(DeepSeek41DecodeWeights::try_pack(&mut reg, &d, &w)
+            .unwrap()
+            .is_none());
+    }
+    let mut enc = d.command_encoder().unwrap();
+    let long = matrix(&d, 7, k);
+    let out = matrix(&d, 7, n);
+    assert!(packed.dispatch(&mut enc, &mut reg, &d, &long, &out).is_err());
+    assert!(DeepSeek41DecodeWeights::try_pack(&mut reg, &d, &matrix(&d, 4096, k)).is_err());
 }
