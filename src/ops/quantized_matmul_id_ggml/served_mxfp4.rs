@@ -61,10 +61,16 @@ impl WidePlan {
         down_cols: 32,
     };
 
-    fn for_tokens(tokens: usize, shape: DeepSeek41Shape) -> Self {
-        // Avoid staging a full K128 bank when most rows would be idle.
+    fn for_tokens(tokens: usize, shape: DeepSeek41Shape, dtype: DType, device: &MlxDevice) -> Self {
+        // On Ultra the compact main bank already amortizes staged loads at
+        // one replay window, even for nearly uniform expert routing.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
-        if average < 96 {
+        if average < 96
+            && !(dtype == DType::BF16
+                && matches!(shape, DeepSeek41Shape::Main)
+                && served_expert_input_dtype(tokens) == DType::BF16
+                && device.metal_device().name() == "Apple M5 Ultra")
+        {
             return Self::DIRECT;
         }
         let tile_rows = 128;
@@ -124,7 +130,7 @@ pub fn dispatch_deepseek41_served_experts(
         activated,
         output,
         shape,
-        WidePlan::for_tokens(tokens, shape),
+        WidePlan::for_tokens(tokens, shape, input.dtype(), device),
     )
 }
 
