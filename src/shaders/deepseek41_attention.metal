@@ -75,7 +75,8 @@ inline DS41Slot ds41_slot(constant DeepSeek41AttentionParams &p,
     if (p.ratio == 0 || slot - width >= 512) return {DS41_PAD, 0};
     const int id = top[ulong(query) * 512 + slot - width];
     if (id == -1) return {DS41_PAD, 0};
-    if (id < 0 || uint(id) >= (t + 1u) / p.ratio) return {DS41_BAD, 0};
+    const uint visible = (t + 1u) / p.ratio;
+    if (id < 0 || uint(id) >= visible || slot - width >= visible) return {DS41_BAD, 0};
     return {DS41_RING_OR_COMPRESSED, p.compressed_offset + uint(id)};
 }
 
@@ -84,16 +85,49 @@ inline device const ushort *ds41_kv(DS41Slot slot, device const ushort *slab,
     return (slot.source == DS41_INCOMING ? window : slab) + ulong(slot.row) * 512;
 }
 
+// The serial reference exposes a variable-width index tensor. Masked holes
+// within it participate in the reduction; physical padding beyond it does not.
+inline uint ds41_logical_slots(constant DeepSeek41AttentionParams &p, uint query) {
+    if (p.draft_visible) return p.draft_visible + p.rows;
+    const uint pos = p.start_pos + query;
+    const uint picks = p.ratio ? min(512u, (pos + 1u) / p.ratio) : 0u;
+    return (pos == 0 ? 1u : 128u) + picks;
+}
+
+// A one-column QK tile is a matrix-vector product on the pinned CPU:
+// 64 strided chains, halving groups of four, then a serial lane fold.
+inline float ds41_single_dot(device const ushort *q, device const ushort *key) {
+    float4 parts[16];
+    for (uint i = 0; i < 16; ++i) {
+        float4 acc = 0.0f;
+        for (uint d = 4 * i; d < 512; d += 64) {
+            const float4 a = as_type<float4>(uint4(*reinterpret_cast<device const packed_ushort4 *>(q + d)) << 16);
+            const float4 b = as_type<float4>(uint4(*reinterpret_cast<device const packed_ushort4 *>(key + d)) << 16);
+            acc = fma(a, b, acc);
+        }
+        parts[i] = acc;
+    }
+    for (uint stride = 8; stride; stride >>= 1)
+        for (uint j = 0; j < stride; ++j) parts[j] += parts[j + stride];
+    const float4 v = parts[0];
+    return v.x + v.y + v.z + v.w;
+}
+
 // Match the ordered K reduction of the diagnostic QK matrix product.
 // A malformed slot is NaN, distinct from -inf padding.
 inline float ds41_score(DS41Slot slot, device const ushort *q,
-                         device const ushort *slab, device const ushort *window) {
+                         device const ushort *slab, device const ushort *window,
+                         bool singleton) {
     if (slot.source == DS41_PAD) return -INFINITY;
     if (slot.source == DS41_BAD) return NAN;
     device const ushort *key = ds41_kv(slot, slab, window);
     float dot = 0.0f;
-    for (uint d = 0; d < 512; ++d) {
-        dot = fma(ds41_widen(q[d]), ds41_widen(key[d]), dot);
+    if (singleton) {
+        dot = ds41_single_dot(q, key);
+    } else {
+        for (uint d = 0; d < 512; ++d) {
+            dot = fma(ds41_widen(q[d]), ds41_widen(key[d]), dot);
+        }
     }
     return isfinite(dot) ? dot * 0.04419417382415922f : NAN; // 512^(-1/2)
 }
@@ -110,7 +144,30 @@ kernel void deepseek41_attention_score_bf16(
     const ulong head = ulong(group.y) * 64 + group.x;
     const uint col = group.z * 64 + tid;
     const DS41Slot slot = ds41_slot(p, top, group.y, col);
-    scores[head * 640 + col] = ds41_score(slot, q + head * 512, slab, window);
+    const bool singleton = ds41_logical_slots(p, group.y) == group.z * 64 + 1;
+    scores[head * 640 + col] = ds41_score(slot, q + head * 512, slab, window, singleton);
+}
+
+// CPU sums the scalar suffix before folding eight SIMD lanes. Complete
+// 32-value blocks contribute to four separate chains; extra vectors join
+// the first chain before the other three are folded in ascending order.
+inline float ds41_tile_sum(float a, float b, uint lane, uint n) {
+    const uint end = n & ~7u;
+    float partial = a;
+    if (end == 64) {
+        partial += b;
+    } else {
+        for (uint i = 32; i < end; i += 8) partial += simd_shuffle(b, (lane + i) & 31);
+    }
+    for (uint i = 8; i < min(end, 32u); i += 8) {
+        float v = simd_shuffle(a, (lane + i) & 31);
+        if (end == 64) v += simd_shuffle(b, (lane + i) & 31);
+        partial += v;
+    }
+    float total = 0.0f;
+    for (uint i = end; i < n; ++i) total += simd_shuffle(i < 32 ? a : b, i & 31);
+    if (end) for (ushort i = 0; i < 8; ++i) total += simd_shuffle(partial, i);
+    return total;
 }
 
 struct DS41Tile {
@@ -135,15 +192,17 @@ inline void ds41_attend(
     const uint width = p.start_pos + group.y == 0 ? 1u : 128u;
     const uint count = p.draft_visible ? p.draft_visible + p.rows
                                        : width + (p.ratio == 0 ? 0u : 512u);
+    const uint logical = ds41_logical_slots(p, group.y);
     float maximum = -1e30f;
     float sum = 0.0f;
     float2 acc = 0.0f;
     bool bad = false;
     for (uint base = 0; base < count; base += 64) {
+        const uint n = min(64u, logical - min(base, logical));
         if (tid < 64) {
             const DS41Slot slot = ds41_slot(p, top, group.y, base + tid);
             tile.slots[tid] = slot;
-            tile.logit[tid] = FUSED ? ds41_score(slot, q + head * 512, slab, window)
+            tile.logit[tid] = FUSED ? ds41_score(slot, q + head * 512, slab, window, n == 1)
                                     : scores[head * 640 + base + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -157,14 +216,7 @@ inline void ds41_attend(
             const float scale = ds41_exp(previous - maximum);
             const float wa = ds41_exp(a - maximum);
             const float wb = ds41_exp(b - maximum);
-            // CPU sum over 64 probabilities: eight strided partials,
-            // then fold lanes in ascending order before adding the sink.
-            float partial = wa;
-            for (ushort j = 8; j < 32; j += 8) partial += simd_shuffle(wa, (lane + j) & 31);
-            partial += wb;
-            for (ushort j = 8; j < 32; j += 8) partial += simd_shuffle(wb, (lane + j) & 31);
-            float tile_sum = simd_shuffle(partial, 0);
-            for (ushort j = 1; j < 8; ++j) tile_sum += simd_shuffle(partial, j);
+            const float tile_sum = ds41_tile_sum(wa, wb, lane, n);
             sum = sum * scale + tile_sum;
             tile.weight[lane] = ds41_widen(ds41_round(wa));
             tile.weight[lane + 32] = ds41_widen(ds41_round(wb));

@@ -268,19 +268,69 @@ fn serial_ring_wrap_partial_tiles_and_full_selection_on_both_origins() {
 }
 
 #[test]
+fn dspark_probability_sum_uses_the_logical_tile_width() {
+    // Pinned CPU sparse attention, q[0] = 1. A padded eight-chain
+    // reduction gives 0.05224609375, 0.0035858154296875 and 0.0078125.
+    let short = [-19, -5, -15, 1, -20, 2, -9, -19, -5, -25, -4, -6];
+    check_probability_sum(&short, -2.0625, 0.052001953125);
+    let mid: [i32; 48] = std::array::from_fn(|i| ((i * (i + 21) + 28) % 101) as i32 - 85);
+    check_probability_sum(&mid, -0.369140625, 0.003570556640625);
+    let full: [i32; 64] = std::array::from_fn(|i| ((i * (i + 20) + 5) % 37) as i32 - 32);
+    check_probability_sum(&full, 1.646484375, 0.007781982421875);
+}
+
+fn check_probability_sum(keys: &[i32], sink: f32, expected: f32) {
+    let device = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let visible = keys.len() - 5;
+    let mut case = Case::new(&device, visible, 5, 0);
+    for q in case.q.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(D) {
+        q.fill(bf16::ZERO);
+        q[0] = bf16::ONE;
+    }
+    case.sinks.as_mut_slice::<f32>().unwrap().fill(sink);
+    let mut ring = case.slab.slice_view(3 * D as u64 * 2, RING * D)
+        .with_shape(vec![1, RING, D]).unwrap();
+    for (i, row) in ring.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(D).take(visible)
+        .chain(case.window.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(D)).enumerate()
+    {
+        row.fill(bf16::ZERO);
+        row[0] = bf16::from_f32(keys[i] as f32);
+        row[1] = if i == 0 { bf16::ONE } else { bf16::ZERO };
+    }
+    let mut invalid = buffer(&device, DType::U32, &[1]);
+    invalid.as_mut_slice::<u32>().unwrap()[0] = 0;
+    let out = buffer(&device, DType::BF16, case.q.shape());
+    let mut enc = device.command_encoder().unwrap();
+    dispatch_deepseek41_dspark_attention(
+        &mut enc, &mut reg, &device, &case.q, &ring, &case.window, &case.sinks,
+        &invalid, &out, visible as u32,
+    ).unwrap();
+    enc.commit_and_wait().unwrap();
+    assert_eq!(invalid.as_slice::<u32>().unwrap(), &[0]);
+    for row in out.as_slice::<bf16>().unwrap().chunks_exact(D) {
+        assert_eq!(row[1].to_f32(), expected);
+    }
+}
+
+#[test]
 fn diagnostic_qk_retains_k_order_and_rotary_uses_supplied_phases() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    let mut case = Case::new(&device, 0, 1, 0);
-    case.q.as_mut_slice::<bf16>().unwrap().fill(bf16::ONE);
-    let row = case.window.as_mut_slice::<bf16>().unwrap();
-    row.fill(bf16::ZERO);
-    // The small addend is lost before cancellation, not after it.
-    row[0] = bf16::from_f32(67108864.);
-    row[1] = bf16::ONE;
-    row[32] = -row[0];
-    let (_, scores) = case.run(&device, &mut registry, false);
-    assert_eq!(scores.as_slice::<f32>().unwrap()[0], 0.);
+    // One-column tiles cancel across the first two half groups before
+    // folding lane 1. A multi-column dot loses the 1 before cancellation.
+    for (start, expected) in [(0, (D as f32).sqrt().recip()), (1, 0.)] {
+        let mut case = Case::new(&device, start, 1, 0);
+        case.q.as_mut_slice::<bf16>().unwrap().fill(bf16::ONE);
+        let row = case.window.as_mut_slice::<bf16>().unwrap();
+        row.fill(bf16::ZERO);
+        row[0] = bf16::from_f32(67108864.);
+        row[1] = bf16::ONE;
+        row[32] = -row[0];
+        let (_, scores) = case.run(&device, &mut registry, false);
+        let col = if start == 0 { 0 } else { RING - 1 };
+        assert_eq!(scores.as_slice::<f32>().unwrap()[col], expected);
+    }
 
     let mut x = buffer(&device, DType::F32, &[1, 1, 1, D]);
     let data = x.as_mut_slice::<f32>().unwrap();
