@@ -109,6 +109,8 @@ kernel void deepseek41_projection_expert_block32(
 
 // Each lane owns one complete 32-wide block. Never fold lanes across
 // blocks with simd_sum: cancellation at a block boundary changes BF16.
+// The token-serial CPU reference switches at 128 output columns. Its
+// wider matvec halves a block at strides 16, 8 and 4, then folds serially.
 template<typename Weight>
 kernel void ds41_projection_block32(
         constant DeepSeek41ProjectionDims &p [[buffer(0)]],
@@ -121,18 +123,28 @@ kernel void ds41_projection_block32(
     weight += ulong(group.x) * p.k;
     float sum = 0.0f;
     for (uint block = 0; block < p.k / 32; block += 32) {
-        float4 partial = 0.0f;
+        float dot = 0.0f;
         if (block + lane < p.k / 32) {
             const uint offset = (block + lane) * 32;
+            float4 partial = 0.0f;
+            float4 products[8];
             for (uint j = 0; j < 32; j += 4) {
                 const uint i = offset + j;
                 const float4 a(x[i], x[i+1], x[i+2], x[i+3]);
                 const float4 b(ds41_projection_weight(weight[i]), ds41_projection_weight(weight[i+1]),
                                ds41_projection_weight(weight[i+2]), ds41_projection_weight(weight[i+3]));
-                partial = fma(a, b, partial);
+                if (p.n >= 128) products[j / 4] = a * b;
+                else partial = fma(a, b, partial);
+            }
+            if (p.n >= 128) {
+                for (uint stride = 4; stride; stride >>= 1)
+                    for (uint j = 0; j < stride; ++j) products[j] += products[j + stride];
+                const float4 v = products[0];
+                dot = v.x + v.y + v.z + v.w;
+            } else {
+                dot = (partial.x + partial.y) + (partial.z + partial.w);
             }
         }
-        const float dot = (partial.x + partial.y) + (partial.z + partial.w);
         for (uint j = 0; j < min(32u, p.k / 32 - block); ++j)
             sum += simd_shuffle(dot, ushort(j));
     }
