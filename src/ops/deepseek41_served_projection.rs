@@ -8,12 +8,16 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const VECTOR: &str = "deepseek41_served_projection_vector";
+const MX_VECTOR: &str = "deepseek41_served_projection_mx_vector";
 pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 1] = [VECTOR];
 pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_projection.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_SERVED_PROJECTION_KERNELS {
+    for name in DEEPSEEK41_SERVED_PROJECTION_KERNELS
+        .into_iter()
+        .chain([MX_VECTOR])
+    {
         registry.register_source(name, DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE);
     }
 }
@@ -38,13 +42,29 @@ pub fn dispatch_deepseek41_served_projection(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
+    project(encoder, registry, device, input, weight, output, false)
+}
+
+pub(super) fn project(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    packed: bool,
+) -> Result<()> {
     const HEADS: usize = 64;
     const DIM: usize = 512;
     let rows = input.shape().first().copied().unwrap_or(0);
     if !(1..=6).contains(&rows) {
         return Err(error("expected 1..=6 rows"));
     }
-    let k = weight.shape().last().copied().unwrap_or(0);
+    let k = if packed {
+        4096
+    } else {
+        weight.shape().last().copied().unwrap_or(0)
+    };
     if k == 0 || k % DIM != 0 || (HEADS * DIM) % k != 0 {
         return Err(error("weight width must partition 64 whole heads"));
     }
@@ -63,7 +83,11 @@ pub fn dispatch_deepseek41_served_projection(
     }
     let width = groups * rank;
     let x = validate(input, DType::F32, &[rows, HEADS * DIM], false)?;
-    let w = validate(weight, DType::BF16, weight.shape(), false)?;
+    let w = if packed {
+        validate(weight, DType::U8, &[8192, 4096 / 32 * 33], false)?
+    } else {
+        validate(weight, DType::BF16, weight.shape(), false)?
+    };
     let out = validate(output, DType::F32, &[rows, width], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, out), (w, out)] {
         if a < d && c < b {
@@ -72,7 +96,7 @@ pub fn dispatch_deepseek41_served_projection(
     }
 
     let metal = device.metal_device();
-    let pipeline = registry.get_pipeline(VECTOR, metal)?;
+    let pipeline = registry.get_pipeline(if packed { MX_VECTOR } else { VECTOR }, metal)?;
     let threads = (k / DIM).min(8) as u64 * 32;
     if pipeline.thread_execution_width() != 32
         || pipeline.max_total_threads_per_threadgroup() < threads

@@ -13,17 +13,25 @@ struct Params {
 constant uint head = 512 / 4;
 constant uint row = 64 * head;
 
-// One SIMD lane owns sixteen consecutive channels. E8M0 scales in the
-// resident weight are already folded into each group of 32 channels.
-template<uint R>
-inline void vector_head(device const packed_float4 *x, device const packed_bfloat4 *w,
-                        uint stride, uint lane, threadgroup float *part) {
+// One lane owns sixteen channels. Each scale applies to eight four-byte packs.
+inline float4 unpack(uint code, uchar scale) {
+    const ushort4 raw = ushort4(as_type<uchar4>(code));
+    const half4 v = as_type<half4>(((raw & ushort4(127)) << 7) | ((raw & ushort4(128)) << 8));
+    return float4(v) * as_type<float>((uint(scale) + 8u) << 23);
+}
+
+template<uint R, typename W>
+inline void vector_head(device const packed_float4 *x, device const W *w,
+                        device const uchar *scales, uint stride, uint lane, threadgroup float *part) {
     // Reuse each weight across all accepted and speculative rows. Stream
     // the much smaller input in pairs instead of keeping six rows live.
     for (uint c = 0; c < 8; ++c) {
         float4 weights[4];
-        for (uint i = 0; i < 4; ++i)
-            weights[i] = float4(bfloat4(w[c * stride + 4 * lane + i]));
+        for (uint i = 0; i < 4; ++i) {
+            const uint index = c * stride + 4 * lane + i;
+            if constexpr (sizeof(W) == 4) weights[i] = unpack(w[index], scales[index / 8]);
+            else weights[i] = float4(bfloat4(w[index]));
+        }
         #pragma unroll 2
         for (uint r = 0; r < R; ++r) {
             auto src = x + r * row + 4 * lane;
@@ -39,8 +47,9 @@ inline void vector_head(device const packed_float4 *x, device const packed_bfloa
 // trained eight heads per group there is one SIMD group per head, one barrier
 // and one output per active thread. Larger groups reuse the tile in head order.
 constant uint N = 8;
+template<typename W>
 inline void project(constant Params &p, device const packed_float4 *input,
-                    device const packed_bfloat4 *weight, device float *out,
+                    device const W *weight, device float *out,
                     uint2 tile, uint lane, uint sg, threadgroup float *parts) {
     uint first = tile.y * p.rank + tile.x * N;
     uint stride = p.heads * head;
@@ -55,14 +64,19 @@ inline void project(constant Params &p, device const packed_float4 *input,
         uint offset = (start + sg) * head;
         auto x = input + tile.y * stride + offset;
         auto w = weight + first * stride + offset;
+        device const uchar *scales = nullptr;
+        if constexpr (sizeof(W) == 4) {
+            scales = reinterpret_cast<device const uchar *>(weight + p.width * stride)
+                   + (first * stride + offset) / 8;
+        }
         auto part = parts + sg * count;
         switch (p.rows) {
-            case 1: vector_head<1>(x, w, stride, lane, part); break;
-            case 2: vector_head<2>(x, w, stride, lane, part); break;
-            case 3: vector_head<3>(x, w, stride, lane, part); break;
-            case 4: vector_head<4>(x, w, stride, lane, part); break;
-            case 5: vector_head<5>(x, w, stride, lane, part); break;
-            case 6: vector_head<6>(x, w, stride, lane, part); break;
+            case 1: vector_head<1>(x, w, scales, stride, lane, part); break;
+            case 2: vector_head<2>(x, w, scales, stride, lane, part); break;
+            case 3: vector_head<3>(x, w, scales, stride, lane, part); break;
+            case 4: vector_head<4>(x, w, scales, stride, lane, part); break;
+            case 5: vector_head<5>(x, w, scales, stride, lane, part); break;
+            case 6: vector_head<6>(x, w, scales, stride, lane, part); break;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint index = tid; index < count; index += parallel * 32) {
@@ -81,6 +95,18 @@ kernel void deepseek41_served_projection_vector(
     constant ds41_oa::Params &p [[buffer(0)]],
     device const packed_float4 *x [[buffer(1)]],
     device const packed_bfloat4 *w [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float parts[8 * 6 * 8];
+    ds41_oa::project(p, x, w, out, tile, lane, sg, parts);
+}
+
+kernel void deepseek41_served_projection_mx_vector(
+    constant ds41_oa::Params &p [[buffer(0)]],
+    device const packed_float4 *x [[buffer(1)]],
+    device const uint *w [[buffer(2)]],
     device float *out [[buffer(3)]],
     uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],

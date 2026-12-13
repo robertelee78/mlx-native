@@ -27,15 +27,8 @@ inline float4 ds41_mx_unpack(uchar4 codes, uint scale) {
 
 // One SIMD per block. Use the decode path itself to reject any inexact
 // element, including an unrepresentable subnormal or a lost sign of zero.
-kernel void deepseek41_served_linear_pack(
-        device const uint *src [[buffer(0)]],
-        device ushort *dense [[buffer(1)]],
-        device uchar *packed [[buffer(2)]],
-        device atomic_uint *failed [[buffer(3)]],
-        uint i [[thread_position_in_grid]],
-        uint count [[threads_per_grid]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    const uint bits = src[i];
+inline void ds41_pack_weight(uint bits, device uchar *packed, device atomic_uint *failed,
+                             uint i, uint count, uint lane) {
     const uint v = bits & 0x7fffffffu;
     const uint peak = simd_max(v);
     const int s = peak == 0 ? 127 : int(peak >> 23) - 8 + int((peak & 0x7fffffu) > 0x600000u);
@@ -50,8 +43,30 @@ kernel void deepseek41_served_linear_pack(
         if (bad) atomic_store_explicit(failed, 1u, memory_order_relaxed);
         packed[count + i / 32] = uchar(s);
     }
-    dense[i] = ushort(bits >> 16);
     packed[i] = code;
+}
+
+kernel void deepseek41_served_linear_pack(
+        device const uint *src [[buffer(0)]],
+        device ushort *dense [[buffer(1)]],
+        device uchar *packed [[buffer(2)]],
+        device atomic_uint *failed [[buffer(3)]],
+        uint i [[thread_position_in_grid]],
+        uint count [[threads_per_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint bits = src[i];
+    ds41_pack_weight(bits, packed, failed, i, count, lane);
+    dense[i] = ushort(bits >> 16);
+}
+
+kernel void deepseek41_served_linear_pack_grouped(
+        device const ushort *src [[buffer(0)]],
+        device uchar *packed [[buffer(2)]],
+        device atomic_uint *failed [[buffer(3)]],
+        uint i [[thread_position_in_grid]],
+        uint count [[threads_per_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    ds41_pack_weight(uint(src[i]) << 16, packed, failed, i, count, lane);
 }
 
 template<uint Packs, uint Width>
@@ -97,7 +112,16 @@ kernel void ds41_linear_input(
     threadgroup float partial[6][20];
     const uint tid = simd * 32 + lane;
     float acc[6] = {};
-    ds41_linear_fragment<2, 5120>(x + tid * 2, w + column * 1280 + tid * 2, dims.rows, acc);
+    if constexpr (sizeof(W) == 1) {
+        const uint i = column * 5120 + tid * 8;
+        const uint2 code = *reinterpret_cast<device const uint2 *>(w + i);
+        const uint scale = w[dims.columns * 5120 + i / 32];
+        const float4 weights[2] = {ds41_mx_unpack(as_type<uchar4>(code.x), scale),
+                                   ds41_mx_unpack(as_type<uchar4>(code.y), scale)};
+        ds41_linear_accumulate<2, 5120>(x + tid * 2, weights, dims.rows, acc);
+    } else {
+        ds41_linear_fragment<2, 5120>(x + tid * 2, w + column * 1280 + tid * 2, dims.rows, acc);
+    }
     #pragma unroll
     for (uint r = 0; r < 6; ++r) {
         if (r < dims.rows) {
@@ -121,6 +145,8 @@ template [[host_name("deepseek41_served_linear_control")]]
 kernel void ds41_linear_input<packed_ushort4, true>(
     constant DS41ServedLinearDims &, device const packed_float4 *,
     device const packed_ushort4 *, device float *, uint, uint, uint);
+template [[host_name("deepseek41_served_linear_input_mx")]]
+kernel decltype(ds41_linear_input<uchar, true>) ds41_linear_input<uchar, true>;
 template [[host_name("deepseek41_served_linear_pool")]]
 kernel void ds41_linear_input<packed_ushort4, false>(
     constant DS41ServedLinearDims &, device const packed_float4 *,

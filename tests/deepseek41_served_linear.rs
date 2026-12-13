@@ -71,7 +71,7 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
     {
         *p = bf16::from_f32(v);
     }
-    let decode = if matches!((k, n), (1280, 32768) | (8192, 5120)) {
+    let decode = if matches!((k, n), (1280, 32768) | (8192, 5120) | (5120, 1280 | 512)) {
         let (wide, codes) = DeepSeek41DecodeWeights::try_pack(registry, device, &w)
             .unwrap()
             .unwrap();
@@ -166,6 +166,7 @@ fn served_attention_reductions_and_bf16_boundaries() {
     }
     for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
         "deepseek41_served_linear_pack",
+        "deepseek41_served_linear_input_mx",
         "deepseek41_served_linear_query_mx",
         "deepseek41_served_linear_output_mx",
     ]) {
