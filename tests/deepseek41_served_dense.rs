@@ -25,6 +25,8 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
         (33, 2, 64, 80, DType::BF16),
         (2048, 1, 128, 64, DType::F32),
         (2051, 2, 128, 64, DType::BF16),
+        (2051, 2, 64, 272, DType::BF16),
+        (2048, 1, 64, 16, DType::BF16),
         (2051, 1, 128, 64, DType::BF16),
         (2051, 1, 96, 64, DType::F32),
     ] {
