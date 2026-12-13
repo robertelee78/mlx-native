@@ -139,3 +139,25 @@ kernel void deepseek41_projection_decoded_bf16(
     }
     if (lane == 0) output[ulong(group.y) * p.n + group.x] = sum;
 }
+
+// The grouped BF16 contraction feeds another quantizer. Keep its FP32
+// accumulation order through the last pair, even for the single-row target.
+kernel void deepseek41_projection_grouped_bf16(
+        constant DeepSeek41ProjectionDims &p [[buffer(0)]],
+        device const float *x                [[buffer(1)]],
+        device const ushort *weight          [[buffer(2)]],
+        device float *output                 [[buffer(3)]],
+        uint2 group                          [[threadgroup_position_in_grid]],
+        uint lane                            [[thread_index_in_simdgroup]]) {
+    x += ulong(group.y) * p.k;
+    weight += ulong(group.x) * p.k;
+    float sum = 0.0f;
+    for (ulong i = lane; i < p.k; i += 32)
+        sum = fma(x[i], ds41_projection_weight(weight[i]), sum);
+    sum += simd_shuffle_xor(sum, 16);
+    sum += simd_shuffle_xor(sum, 8);
+    sum += simd_shuffle_xor(sum, 4);
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    if (lane == 0) output[ulong(group.y) * p.n + group.x] = sum;
+}

@@ -173,6 +173,40 @@ fn check_dspark(device: &MlxDevice, registry: &mut KernelRegistry) {
     }
 }
 
+fn check_grouped(device: &MlxDevice, registry: &mut KernelRegistry) {
+    let k = 4096;
+    let mut w = matrix(device, DType::BF16, 3, k);
+    let bits = w.as_mut_slice::<u16>().unwrap();
+    bits.fill(0);
+    // A 64-lane dot loses the unit in column 0; a left fold loses it
+    // in column 1. Column 2 exercises all three upper shuffle levels.
+    for (i, value) in [
+        (0, 67108864.),
+        (32, -67108864.),
+        (64, 1.),
+        (k, 1.),
+        (k + 2, 67108864.),
+        (k + 3, -67108864.),
+        (3 * k - 1, 3.),
+    ] {
+        bits[i] = bf16::from_f32(value).to_bits();
+    }
+    for rows in [1, 5] {
+        let mut x = matrix(device, DType::F32, rows, k);
+        for (i, row) in x.as_mut_slice::<f32>().unwrap().chunks_mut(k).enumerate() {
+            row.fill((1 << i) as f32);
+        }
+        let out = matrix(device, DType::F32, rows, 3);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_grouped_bf16(&mut enc, registry, device, &x, &w, &out).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (i, row) in out.as_logical_slice::<f32>().unwrap().chunks(3).enumerate() {
+            let scale = (1 << i) as f32;
+            assert_eq!(row, &[scale, scale, 3. * scale]);
+        }
+    }
+}
+
 #[test]
 fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
     let device = MlxDevice::new().unwrap();
@@ -189,6 +223,7 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
             check_blocks(&device, &mut registry, k);
         }
         check_dspark(&device, &mut registry);
+        check_grouped(&device, &mut registry);
         let runtime = explicit
             || matches!(
                 std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
@@ -197,6 +232,7 @@ fn hc_and_head_match_ordered_fma_at_synthetic_and_real_widths() {
         for name in DEEPSEEK41_PROJECTION_KERNELS
             .into_iter()
             .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
+            .chain(["deepseek41_projection_grouped_bf16"])
         {
             let id = registry.pipeline_identity(name).unwrap();
             assert!(id.precise_fp32_math);

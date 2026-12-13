@@ -13,6 +13,7 @@ const BLOCK32: &str = "deepseek41_projection_block32";
 const BLOCK32_BF16: &str = "deepseek41_projection_block32_bf16";
 const CONTROL: &str = "deepseek41_projection_control";
 const DECODED: &str = "deepseek41_projection_decoded_bf16";
+const GROUPED: &str = "deepseek41_projection_grouped_bf16";
 const SIMD_WIDTH: u64 = 32;
 
 pub const DEEPSEEK41_PROJECTION_KERNELS: [&str; 3] = [F32, BF16, BLOCK32];
@@ -24,7 +25,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_PROJECTION_KERNELS
         .into_iter()
         .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
-        .chain([BLOCK32_BF16])
+        .chain([BLOCK32_BF16, GROUPED])
     {
         registry.register_source(name, DEEPSEEK41_PROJECTION_SHADER_SOURCE);
     }
@@ -83,10 +84,26 @@ pub fn dispatch_deepseek41_dspark_projection(
     dispatch(encoder, registry, device, x, weight, output, Order::Dspark)
 }
 
+/// One group of the diagnostic attention output-A contraction, before the
+/// caller rounds to BF16. The BF16 einsum uses 32 strided accumulators with
+/// a pairwise finish, not the vector or decoded-FP8 linear's reduction.
+/// Layout and synchronization as in [`dispatch_deepseek41_projection`].
+pub fn dispatch_deepseek41_grouped_bf16(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(encoder, registry, device, x, weight, output, Order::Grouped)
+}
+
 enum Order {
     Vector,
     Block32,
     Dspark,
+    Grouped,
 }
 
 fn dispatch(
@@ -110,6 +127,8 @@ fn dispatch(
         return Err(error("matrix dimension exceeds u32"));
     }
     let name = match (order, weight.dtype()) {
+        (Order::Grouped, DType::BF16) => GROUPED,
+        (Order::Grouped, _) => return Err(error("grouped projection requires BF16 weight")),
         (Order::Dspark, DType::F32) => CONTROL,
         (Order::Dspark, DType::BF16) => DECODED,
         (Order::Block32, DType::F32) => BLOCK32,
