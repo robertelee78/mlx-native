@@ -270,7 +270,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
             return Err(error("unsupported SIMD geometry"));
         }
     }
-    let dims = [h as u32, d as u32, e as u32, 0];
+    let dims = [h as u32, d as u32, e as u32, m as u32];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
@@ -288,7 +288,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
             (7, KernelArg::Buffer(activated)),
             (8, KernelArg::Bytes(as_bytes(&dims))),
         ],
-        MTLSize::new(d as u64, 7 * m as u64, 1),
+        MTLSize::new(d as u64, (6 * m + 1) as u64, 1),
         MTLSize::new(32, 1, 1),
     );
     encoder.memory_barrier();

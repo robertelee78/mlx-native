@@ -106,12 +106,19 @@ namespace flash_decode_experts {
 inline float packed_dot(device const uchar *block, device const float *x, float sum) {
     uint e = block[0];
     float scale = as_type<float>(e ? e << 23 : 0x00400000u);
-    const auto q = block + 1;
+    const auto q = reinterpret_cast<device const packed_uchar4 *>(block + 1);
+    const auto values = reinterpret_cast<device const packed_float4 *>(x);
     float group = 0;
 #pragma unroll
-    for (uint i = 0; i < 32; ++i) {
-        const uint code = (uint(q[i % 16]) >> (i < 16 ? 0 : 4)) & 15;
-        group = fma(x[i], e2m1[code], group);
+    for (uint j = 0; j < 8; ++j) {
+        uint4 bits = uint4(q[j % 4]) >> (j < 4 ? 0 : 4);
+        // Four-bit table of twice the positive E2M1 magnitudes in a register.
+        uint4 twice = (uint4(0xc8643210u) >> ((bits & 7u) * 4u)) & 15u;
+        int4 neg = -int4((bits >> 3) & 1u);
+        float4 w = float4((int4(twice) ^ neg) - neg) * 0.5f;
+        float4 v = values[j];
+#pragma unroll
+        for (uint i = 0; i < 4; ++i) group = fma(v[i], w[i], group);
     }
     return fma(scale, group, sum);
 }
@@ -137,8 +144,8 @@ inline float activate(float gate, float up, float score) {
 } // namespace flash_decode_experts
 using namespace flash_decode_experts;
 
-// Six routed slots and one shared slot per token. Activation rounds once
-// after weighting. One SIMD group computes a complete gate/up pair.
+// One SIMD per routed gate/up pair. The final group in each column
+// consumes both shared rows once for the entire verification block.
 kernel void deepseek41_served_dense_decode_gate_up(
     device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
@@ -147,26 +154,51 @@ kernel void deepseek41_served_dense_decode_gate_up(
     constant uint4 &dims [[buffer(8)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
-    const uint col = tile.x, token = tile.y / 7, slot = tile.y % 7;
+    const uint col = tile.x;
+    if (tile.y == 6 * dims.w) {
+        float g[6] = {}, u[6] = {};
+        for (uint i = lane; i < h / 32; i += 32) {
+            float a[6] = {}, b[6] = {};
+#pragma unroll
+            for (uint j = 0; j < 32; j += 8) {
+                uint k = i * 32 + j;
+                auto wg = reinterpret_cast<device const packed_float4 *>(sg + col * h + k);
+                auto wu = reinterpret_cast<device const packed_float4 *>(su + col * h + k);
+                float4 g0 = wg[0], g1 = wg[1], u0 = wu[0], u1 = wu[1];
+#pragma unroll
+                for (uint r = 0; r < 6; ++r) if (r < dims.w) {
+                    auto v = reinterpret_cast<device const packed_float4 *>(x + r * h + k);
+                    float4 x0 = v[0], x1 = v[1];
+#pragma unroll
+                    for (uint n = 0; n < 4; ++n) {
+                        a[r] = fma(x0[n], g0[n], a[r]);
+                        a[r] = fma(x1[n], g1[n], a[r]);
+                        b[r] = fma(x0[n], u0[n], b[r]);
+                        b[r] = fma(x1[n], u1[n], b[r]);
+                    }
+                }
+            }
+            for (uint r = 0; r < dims.w; ++r) { g[r] += a[r]; u[r] += b[r]; }
+        }
+        for (uint r = 0; r < dims.w; ++r) {
+            float a = simd_sum(g[r]), b = simd_sum(u[r]);
+            if (lane == 0) output[(r * 7 + 6) * d + col] = activate(a, b, 1.0f);
+        }
+        return;
+    }
+    const uint token = tile.y / 6;
     x += token * h;
-    float g = 0, u = 0, weight = 1;
-    if (slot < 6) {
-        const uint at = token * 6 + slot, id = ids[at];
-        weight = id < experts ? scores[at] : NAN;
-        const ulong row = ulong(min(id, experts - 1) * d + col) * (h / 32);
-        for (uint i = lane; i < (h / 32); i += 32) {
-            g = packed_dot(gate + (row + i) * 17, x + 32 * i, g);
-            u = packed_dot(up + (row + i) * 17, x + 32 * i, u);
-        }
-    } else {
-        for (uint i = lane; i < (h / 32); i += 32) {
-            g = shared_dot(sg + col * h + 32 * i, x + 32 * i, g);
-            u = shared_dot(su + col * h + 32 * i, x + 32 * i, u);
-        }
+    const uint id = ids[tile.y];
+    const float weight = id < experts ? scores[tile.y] : NAN;
+    const ulong row = ulong(min(id, experts - 1) * d + col) * (h / 32);
+    float g = 0, u = 0;
+    for (uint i = lane; i < h / 32; i += 32) {
+        g = packed_dot(gate + (row + i) * 17, x + 32 * i, g);
+        u = packed_dot(up + (row + i) * 17, x + 32 * i, u);
     }
     g = simd_sum(g);
     u = simd_sum(u);
-    if (lane == 0) output[tile.y * d + col] = activate(g, u, weight);
+    if (lane == 0) output[(tile.y + token) * d + col] = activate(g, u, weight);
 }
 
 // Eight lanes per feature, four features per group. Each SIMD owns one
