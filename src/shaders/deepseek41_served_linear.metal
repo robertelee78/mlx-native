@@ -129,11 +129,16 @@ kernel void deepseek41_served_linear_wide_control(
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
-template<uint Width, uint Lanes>
-inline void ds41_linear_striped(constant DS41ServedLinearDims &dims,
-                               device const packed_float4 *x,
-                               device const packed_float4 *w,
-                               device float *out, uint tid, uint lane) {
+template<typename W, uint Width, uint Lanes>
+kernel void ds41_linear_striped(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const W *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint tid = group * 128 + simd * 32 + lane;
     const uint column = tid / Lanes;
     const uint stripe = lane % Lanes;
     float acc[6] = {};
@@ -157,24 +162,15 @@ inline void ds41_linear_striped(constant DS41ServedLinearDims &dims,
     }
 }
 
-kernel void deepseek41_served_linear_query(
-        constant DS41ServedLinearDims &dims [[buffer(0)]],
-        device const packed_float4 *x [[buffer(1)]],
-        device const packed_float4 *w [[buffer(2)]],
-        device float *out [[buffer(3)]],
-        uint group [[threadgroup_position_in_grid]],
-        uint simd [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    ds41_linear_striped<1280, 16>(dims, x, w, out, group * 128 + simd * 32 + lane, lane);
-}
-
-kernel void deepseek41_served_linear_output(
-        constant DS41ServedLinearDims &dims [[buffer(0)]],
-        device const packed_float4 *x [[buffer(1)]],
-        device const packed_float4 *w [[buffer(2)]],
-        device float *out [[buffer(3)]],
-        uint group [[threadgroup_position_in_grid]],
-        uint simd [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    ds41_linear_striped<8192, 32>(dims, x, w, out, group * 128 + simd * 32 + lane, lane);
-}
+template [[host_name("deepseek41_served_linear_query")]]
+kernel decltype(ds41_linear_striped<packed_float4, 1280, 16>)
+    ds41_linear_striped<packed_float4, 1280, 16>;
+template [[host_name("deepseek41_served_linear_query_bf16")]]
+kernel decltype(ds41_linear_striped<packed_ushort4, 1280, 16>)
+    ds41_linear_striped<packed_ushort4, 1280, 16>;
+template [[host_name("deepseek41_served_linear_output")]]
+kernel decltype(ds41_linear_striped<packed_float4, 8192, 32>)
+    ds41_linear_striped<packed_float4, 8192, 32>;
+template [[host_name("deepseek41_served_linear_output_bf16")]]
+kernel decltype(ds41_linear_striped<packed_ushort4, 8192, 32>)
+    ds41_linear_striped<packed_ushort4, 8192, 32>;

@@ -14,6 +14,8 @@ const GATHER_GATE: &str = "deepseek41_served_dense_gather_gate_up";
 const GATHER_DOWN: &str = "deepseek41_served_dense_gather_down";
 const DECODE_GATE: &str = "deepseek41_served_dense_decode_gate_up";
 const DECODE_DOWN: &str = "deepseek41_served_dense_decode_down";
+const DECODE_GATE_BF16: &str = "deepseek41_served_dense_decode_gate_up_bf16";
+const DECODE_DOWN_BF16: &str = "deepseek41_served_dense_decode_down_bf16";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
     let source = include_str!("../../shaders/deepseek41_served_experts.metal");
@@ -26,6 +28,8 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         GATHER_DOWN,
         DECODE_GATE,
         DECODE_DOWN,
+        DECODE_GATE_BF16,
+        DECODE_DOWN_BF16,
     ] {
         registry.register_source(name, source);
     }
@@ -283,7 +287,8 @@ fn dispatch<const GATE_ONLY: bool>(
 
 /// Fused text decode for 1..=6 target rows. Input, IDs, scores and packed
 /// gate/up/down banks follow [`dispatch_deepseek41_served_experts`]. Shared
-/// gate/up/down weights are losslessly expanded MXFP8 in F32 `[out, in]`.
+/// gate/up/down weights are losslessly expanded MXFP8 `[out, in]`, all
+/// in the same storage type (F32 or exact BF16).
 /// `activated` is F32 `[tokens, 7, intermediate]`, the shared expert last.
 /// Unlike wide prefill, combine all seven raw down products *before* BF16
 /// rounding. Returns that update in F32 `[tokens, hidden]` for HC expansion.
@@ -327,9 +332,15 @@ pub fn dispatch_deepseek41_served_decode_experts(
     let g = bank_range(gate, e, d, h)?;
     let u = bank_range(up, e, d, h)?;
     let w = bank_range(down, e, h, d)?;
-    let gs = validate(sg, DType::F32, &[d, h], false)?;
-    let us = validate(su, DType::F32, &[d, h], false)?;
-    let ws = validate(sd, DType::F32, &[h, d], false)?;
+    let dtype = sg.dtype();
+    let (gate_kernel, down_kernel) = match dtype {
+        DType::F32 => (DECODE_GATE, DECODE_DOWN),
+        DType::BF16 => (DECODE_GATE_BF16, DECODE_DOWN_BF16),
+        _ => return Err(error("expected F32 or BF16 shared weights")),
+    };
+    let gs = validate(sg, dtype, &[d, h], false)?;
+    let us = validate(su, dtype, &[d, h], false)?;
+    let ws = validate(sd, dtype, &[h, d], false)?;
     let a = validate(activated, DType::F32, &[m, 7, d], true)?;
     let y = validate(output, DType::F32, &[m, h], true)?;
     let flag = validate(invalid, DType::U32, &[1], true)?;
@@ -345,7 +356,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
         }
     }
     let metal = device.metal_device();
-    for (name, threads) in [(DECODE_GATE, 32), (DECODE_DOWN, 224)] {
+    for (name, threads) in [(gate_kernel, 32), (down_kernel, 224)] {
         let p = registry.get_pipeline(name, metal)?;
         if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < threads {
             return Err(error("unsupported SIMD geometry"));
@@ -357,7 +368,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
         encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
     }
     encoder.encode_threadgroups_with_args(
-        registry.get_pipeline(DECODE_GATE, metal)?,
+        registry.get_pipeline(gate_kernel, metal)?,
         &[
             (0, KernelArg::Buffer(input)),
             (1, KernelArg::Buffer(ids)),
@@ -378,7 +389,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
         encoder.set_pending_buffer_ranges(vec![a, id, w, ws, flag], vec![y, flag]);
     }
     encoder.encode_threadgroups_with_args(
-        registry.get_pipeline(DECODE_DOWN, metal)?,
+        registry.get_pipeline(down_kernel, metal)?,
         &[
             (0, KernelArg::Buffer(activated)),
             (1, KernelArg::Buffer(ids)),

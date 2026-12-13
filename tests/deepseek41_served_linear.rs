@@ -60,6 +60,17 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
             }
         }
     }
+    let mut packed = device
+        .alloc_buffer(n * k * 2, DType::BF16, vec![n, k])
+        .unwrap();
+    for (p, &v) in packed
+        .as_mut_slice::<bf16>()
+        .unwrap()
+        .iter_mut()
+        .zip(weights.iter())
+    {
+        *p = bf16::from_f32(v);
+    }
     for rows in 1..=6 {
         let mut x = matrix(device, rows, k);
         let mut out = matrix(device, rows, n);
@@ -79,7 +90,14 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
         }
         let mut encoder = device.command_encoder().unwrap();
         dispatch_deepseek41_served_linear(&mut encoder, registry, device, &x, &w, &out).unwrap();
+        let compact = matrix(device, rows, n);
+        dispatch_deepseek41_served_linear(&mut encoder, registry, device, &x, &packed, &compact)
+            .unwrap();
         encoder.commit_and_wait().unwrap();
+        assert_eq!(
+            out.as_slice::<f32>().unwrap(),
+            compact.as_slice::<f32>().unwrap()
+        );
         for (r, row) in out.as_slice::<f32>().unwrap().chunks_exact(n).enumerate() {
             let scale = (1 << r) as f32;
             for (c, &actual) in row.iter().enumerate() {

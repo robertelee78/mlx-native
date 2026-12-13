@@ -256,12 +256,13 @@ inline float packed_dot(device const uchar *block, device const float *x, float 
 
 // Shared weights are stored as exact power-of-two scaled F32. Each group
 // spans four eight-wide pairs of alternating low/high quartets.
-inline float shared_dot(device const float *w, device const float *x, float sum) {
+template<typename W>
+inline float shared_dot(device const W *w, device const float *x, float sum) {
     float group = 0;
 #pragma unroll
     for (uint i = 0; i < 32; i++) {
         const uint j = (i & ~7u) + ((i & 7) >> 1) + 4 * (i & 1);
-        group = fma(x[j], w[j], group);
+        group = fma(x[j], float(w[j]), group);
     }
     return sum + group;
 }
@@ -277,11 +278,12 @@ using namespace flash_decode_experts;
 
 // One SIMD per routed gate/up pair. The final group in each column
 // consumes both shared rows once for the entire verification block.
-kernel void deepseek41_served_dense_decode_gate_up(
+template<typename W, typename Pack>
+kernel void ds41_decode_gate_up(
     device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
-    device const uchar *up [[buffer(4)]], device const float *sg [[buffer(5)]],
-    device const float *su [[buffer(6)]], device float *output [[buffer(7)]],
+    device const uchar *up [[buffer(4)]], device const W *sg [[buffer(5)]],
+    device const W *su [[buffer(6)]], device float *output [[buffer(7)]],
     constant uint4 &dims [[buffer(8)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
@@ -293,9 +295,9 @@ kernel void deepseek41_served_dense_decode_gate_up(
 #pragma unroll
             for (uint j = 0; j < 32; j += 8) {
                 uint k = i * 32 + j;
-                auto wg = reinterpret_cast<device const packed_float4 *>(sg + col * h + k);
-                auto wu = reinterpret_cast<device const packed_float4 *>(su + col * h + k);
-                float4 g0 = wg[0], g1 = wg[1], u0 = wu[0], u1 = wu[1];
+                auto wg = reinterpret_cast<device const Pack *>(sg + col * h + k);
+                auto wu = reinterpret_cast<device const Pack *>(su + col * h + k);
+                float4 g0 = float4(wg[0]), g1 = float4(wg[1]), u0 = float4(wu[0]), u1 = float4(wu[1]);
 #pragma unroll
                 for (uint r = 0; r < 6; ++r) if (r < dims.w) {
                     auto v = reinterpret_cast<device const packed_float4 *>(x + r * h + k);
@@ -332,11 +334,17 @@ kernel void deepseek41_served_dense_decode_gate_up(
     if (lane == 0) output[(tile.y + token) * d + col] = activate(g, u, weight);
 }
 
+template [[host_name("deepseek41_served_dense_decode_gate_up")]]
+kernel decltype(ds41_decode_gate_up<float, packed_float4>) ds41_decode_gate_up<float, packed_float4>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_bf16")]]
+kernel decltype(ds41_decode_gate_up<bfloat, packed_bfloat4>) ds41_decode_gate_up<bfloat, packed_bfloat4>;
+
 // Eight lanes per feature, four features per group. Each SIMD owns one
 // slot; combine the seven raw products in order before the BF16 cast.
-kernel void deepseek41_served_dense_decode_down(
+template<typename W>
+kernel void ds41_decode_down(
     device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
-    device const uchar *down [[buffer(2)]], device const float *shared [[buffer(3)]],
+    device const uchar *down [[buffer(2)]], device const W *shared [[buffer(3)]],
     device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
     constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
@@ -366,6 +374,11 @@ kernel void deepseek41_served_dense_decode_down(
         output[token * h + col] = isfinite(y) ? y : 0;
     }
 }
+
+template [[host_name("deepseek41_served_dense_decode_down")]]
+kernel decltype(ds41_decode_down<float>) ds41_decode_down<float>;
+template [[host_name("deepseek41_served_dense_decode_down_bf16")]]
+kernel decltype(ds41_decode_down<bfloat>) ds41_decode_down<bfloat>;
 
 // Unsorted Flash verification and DSpark gather. Each lane accumulates a
 // quartet at a time, applies the block exponent once per lane fragment,

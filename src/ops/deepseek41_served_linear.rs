@@ -13,23 +13,28 @@ const POOL: &str = "deepseek41_served_linear_pool";
 const INPUT: &str = "deepseek41_served_linear_input";
 const QUERY: &str = "deepseek41_served_linear_query";
 const OUTPUT: &str = "deepseek41_served_linear_output";
+const QUERY_BF16: &str = "deepseek41_served_linear_query_bf16";
+const OUTPUT_BF16: &str = "deepseek41_served_linear_output_bf16";
 
 pub const DEEPSEEK41_SERVED_LINEAR_KERNELS: [&str; 3] = [INPUT, QUERY, OUTPUT];
 pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_linear.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_SERVED_LINEAR_KERNELS
-        .into_iter()
-        .chain([CONTROL, WIDE_CONTROL, POOL])
-    {
+    for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
+        CONTROL,
+        WIDE_CONTROL,
+        POOL,
+        QUERY_BF16,
+        OUTPUT_BF16,
+    ]) {
         registry.register_source(name, DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE);
     }
 }
 
 /// Compute `out = widen_bf16(round_bf16(x * wᵀ))` for one to six rows.
-/// All views are contiguous, disjoint F32 matrices: `[rows,K]`, `[N,K]`,
-/// `[rows,N]`. Supply prepared activations and decoded MXFP8/32 weights.
+/// Disjoint contiguous F32 input `[rows,K]` and output `[rows,N]`.
+/// Supply decoded MXFP8/32 weights `[N,K]` in F32 or exact BF16 storage.
 /// No normalization, activation quantization, bias or rotation is applied.
 /// Order writes to the inputs before dispatch; includes an output barrier.
 pub fn dispatch_deepseek41_served_linear(
@@ -84,6 +89,9 @@ fn project(
         (Some(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),
         (Some(true), 5120, 32 | 512) => (CONTROL, 1, 640),
         (Some(false), 5120, 512) => (POOL, 1, 640),
+        (None, 5120, 1280 | 512) if w.dtype() == DType::BF16 => (CONTROL, 1, 640),
+        (None, 1280, 4096 | 32768) if w.dtype() == DType::BF16 => (QUERY_BF16, 8, 128),
+        (None, 8192, 5120) if w.dtype() == DType::BF16 => (OUTPUT_BF16, 4, 128),
         (None, 5120, 1280 | 512) => (INPUT, 1, 640),
         (None, 1280, 4096 | 32768) => (QUERY, 8, 128),
         (None, 8192, 5120) => (OUTPUT, 4, 128),
@@ -92,7 +100,7 @@ fn project(
     let input = validate(x, DType::F32, &[rows, k], false)?;
     let weights = validate(
         w,
-        if bf16.is_some() {
+        if bf16.is_some() || w.dtype() == DType::BF16 {
             DType::BF16
         } else {
             DType::F32

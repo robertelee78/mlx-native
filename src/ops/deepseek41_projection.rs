@@ -10,6 +10,7 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 const F32: &str = "deepseek41_projection_f32";
 const BF16: &str = "deepseek41_projection_bf16";
 const BLOCK32: &str = "deepseek41_projection_block32";
+const BLOCK32_BF16: &str = "deepseek41_projection_block32_bf16";
 const CONTROL: &str = "deepseek41_projection_control";
 const DECODED: &str = "deepseek41_projection_decoded_bf16";
 const SIMD_WIDTH: u64 = 32;
@@ -23,6 +24,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_PROJECTION_KERNELS
         .into_iter()
         .chain(DEEPSEEK41_DSPARK_PROJECTION_KERNELS)
+        .chain([BLOCK32_BF16])
     {
         registry.register_source(name, DEEPSEEK41_PROJECTION_SHADER_SOURCE);
     }
@@ -51,7 +53,7 @@ pub fn dispatch_deepseek41_projection(
     dispatch(encoder, registry, device, x, weight, output, Order::Vector)
 }
 
-/// Multiply the expanded F32 values of an FP8 source linear. Both scales
+/// Multiply the F32 or exact BF16 values of an FP8 source linear. Both scales
 /// are powers of two per K block, so the decoded dot has the same scaling.
 /// Finish each group of 32 before adding it to the ordered F32 accumulator.
 pub fn dispatch_deepseek41_block32(
@@ -111,7 +113,7 @@ fn dispatch(
         (Order::Dspark, DType::F32) => CONTROL,
         (Order::Dspark, DType::BF16) => DECODED,
         (Order::Block32, DType::F32) => BLOCK32,
-        (Order::Block32, _) => return Err(error("expected F32 decoded FP8 weights")),
+        (Order::Block32, DType::BF16) => BLOCK32_BF16,
         (Order::Vector, DType::F32) => F32,
         (Order::Vector, DType::BF16) => BF16,
         _ => return Err(error("expected F32 or BF16 weight")),

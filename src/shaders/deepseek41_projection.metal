@@ -64,10 +64,11 @@ kernel void deepseek41_projection_bf16(
 
 // Each lane owns one complete 32-wide block. Never fold lanes across
 // blocks with simd_sum: cancellation at a block boundary changes BF16.
-kernel void deepseek41_projection_block32(
+template<typename Weight>
+kernel void ds41_projection_block32(
         constant DeepSeek41ProjectionDims &p [[buffer(0)]],
         device const float *x                [[buffer(1)]],
-        device const float *weight           [[buffer(2)]],
+        device const Weight *weight          [[buffer(2)]],
         device float *output                 [[buffer(3)]],
         uint2 group                          [[threadgroup_position_in_grid]],
         uint lane                            [[thread_index_in_simdgroup]]) {
@@ -81,7 +82,8 @@ kernel void deepseek41_projection_block32(
             for (uint j = 0; j < 32; j += 4) {
                 const uint i = offset + j;
                 const float4 a(x[i], x[i+1], x[i+2], x[i+3]);
-                const float4 b(weight[i], weight[i+1], weight[i+2], weight[i+3]);
+                const float4 b(ds41_projection_weight(weight[i]), ds41_projection_weight(weight[i+1]),
+                               ds41_projection_weight(weight[i+2]), ds41_projection_weight(weight[i+3]));
                 partial = fma(a, b, partial);
             }
         }
@@ -91,6 +93,11 @@ kernel void deepseek41_projection_block32(
     }
     if (lane == 0) output[ulong(group.y) * p.n + group.x] = sum;
 }
+
+template [[host_name("deepseek41_projection_block32")]]
+kernel decltype(ds41_projection_block32<float>) ds41_projection_block32<float>;
+template [[host_name("deepseek41_projection_block32_bf16")]]
+kernel decltype(ds41_projection_block32<ushort>) ds41_projection_block32<ushort>;
 
 // The draft is a matrix even for a single committed token. Its control
 // projections have a different reduction contract from target GEMV.
