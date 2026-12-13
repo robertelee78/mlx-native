@@ -120,11 +120,10 @@ inline bfloat4 scaled_codes(ushort4 codes, uint e) {
     return bfloat4(scale * float4(e2m1[codes.x], e2m1[codes.y], e2m1[codes.z], e2m1[codes.w]));
 }
 
-// A stage holds 64 columns x K64, in two 32-column planes: gate/up,
-// or the left/right halves of down. The four loader SIMD groups each
-// own 16 columns, two lanes per column (one whole GGUF block per lane).
-// The padding shifts successive columns across threadgroup memory banks.
-constant uint served_pitch = 18; // bfloat4s
+// K128 by 64 columns: gate/up or the left/right halves of down. Each
+// of the eight SIMD groups loads eight columns (one GGUF block per lane).
+// Ordered K16 products keep their original accumulation and rounding.
+constant uint served_pitch = 34; // bfloat4s
 inline void stage_block(threadgroup bfloat4 *dst, const device uchar *block) {
     const uint e = block[0];
 #pragma unroll
@@ -141,9 +140,11 @@ kernel void served_tiled_experts(
         device const uchar *weight [[buffer(2)]], device const uint *tiles [[buffer(3)]],
         device const uint *ids [[buffer(4)]], device float *output [[buffer(5)]],
         device const uchar *up [[buffer(6)]], device const float *scores [[buffer(7)]],
-        uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint3 tile [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]],
         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint count = tiles[0];
+    tile.x += tile.z * grid.x;
     constexpr uint cols = Gate ? 32 : 64;
     const uint col = tile.y * cols;
     if (count & 0x80000000u) {
@@ -174,23 +175,20 @@ kernel void served_tiled_experts(
                                                      remove_addrspace_t<decltype(b)>, float>();
     for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
     auto pair = acc;
-    const device uchar *bank = Gate && tid >= 64 ? up : weight;
-    const uint channel = col + (tid / 2) % cols;
-    const ulong offset = ulong(expert * p.n + channel) * (p.k / 32 * 17) + (tid & 1) * 17;
-    threadgroup bfloat4 cache[2 * 64 * served_pitch];
-    for (uint pos = 0; pos < stride; pos += 16) {
-        // Ping-pong K64 stages: the previous iteration's barrier protects
-        // reuse, so there is no second barrier after the four ordered K16s.
-        threadgroup bfloat4 *stage = cache + ((pos >> 4) & 1) * 64 * served_pitch;
-        if (tid < 128) {
-            stage_block(stage + (tid / 2) * served_pitch + (tid & 1) * 8,
-                        bank + offset + (pos / 8) * 17);
-        }
+    const device uchar *bank = Gate && tid >= 128 ? up : weight;
+    const uint channel = col + (tid / 4) % cols;
+    const ulong offset = ulong(expert * p.n + channel) * (p.k / 32 * 17) + (tid & 3) * 17;
+    threadgroup bfloat4 stage[64 * served_pitch];
+    for (uint pos = 0; pos < stride; pos += 32) {
+        // Wait for every reader before overwriting the previous K128.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        stage_block(stage + (tid / 4) * served_pitch + (tid & 3) * 8,
+                    bank + offset + (pos / 8) * 17);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // Inactive row stripes still load weights and reach every barrier.
         if (!live) continue;
 #pragma unroll
-        for (uint step = 0; step < 16; step += 4) {
+        for (uint step = 0; step < 32; step += 4) {
 #pragma unroll
             for (uint j = 0; j < 2; ++j) {
                 const bfloat4 x = bfloat4(float4(input[in_base[j] + pos + step]));
@@ -242,11 +240,13 @@ inline float packed_dot(device const uchar *block, device const float *x, float 
     float group = 0;
 #pragma unroll
     for (uint j = 0; j < 8; ++j) {
-        uint4 bits = uint4(q[j % 4]) >> (j < 4 ? 0 : 4);
-        // Four-bit table of twice the positive E2M1 magnitudes in a register.
-        uint4 twice = (uint4(0xc8643210u) >> ((bits & 7u) * 4u)) & 15u;
-        int4 neg = -int4((bits >> 3) & 1u);
-        float4 w = float4((int4(twice) ^ neg) - neg) * 0.5f;
+        // The magnitude bits occupy a half exponent and its top mantissa
+        // bit. Restore the exact E2M1 value before the ordered FMA (even
+        // for magnitude one), and keep both zero codes positive.
+        const ushort4 bits = (ushort4(q[j % 4]) >> (j < 4 ? 0 : 4)) & ushort4(15);
+        const half4 encoded = as_type<half4>((bits & ushort4(7)) << 9);
+        const float4 magnitude = float4(encoded) * 16384.0f;
+        const float4 w = select(magnitude, -magnitude, bits > ushort4(8));
         float4 v = values[j];
 #pragma unroll
         for (uint i = 0; i < 4; ++i) group = fma(v[i], w[i], group);

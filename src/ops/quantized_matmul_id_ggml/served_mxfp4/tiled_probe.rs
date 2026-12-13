@@ -241,6 +241,8 @@ fn served_mxfp4_tiled_tails_and_faults() {
     for counts in [
         [0, 1, 15, 16, 17, 31, 32, 33, 95, 96, 97, 191, 192, 230, 240, 250],
         [0, 1, 15, 16, 17, 63, 64, 65, 95, 96, 97, 191, 192, 260, 270, 286],
+        // 53 descriptors: partial and full 128-row tiles across grid slabs.
+        [0, 1, 127, 128, 129, 255, 256, 257, 384, 511, 512, 513, 600, 640, 831, 1000],
     ] {
         let mut case = Case::new(&device, shape, &counts);
         case.compare(&device, &mut registry, &weights, false, false);
