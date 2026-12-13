@@ -14,6 +14,8 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
                          device const W *weight [[buffer(2)]],
                          device float *output [[buffer(3)]],
                          uint3 tile [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]],
+                         uint simds [[simdgroups_per_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     constexpr auto desc = matmul2d_descriptor(32, 32, 16, false, true, true,
         matmul2d_descriptor::mode::multiply_accumulate);
@@ -23,6 +25,12 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                     remove_addrspace_t<decltype(b)>, float>();
     for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    // A 2x2 group keeps both operands local without a staging buffer or
+    // barrier. Every SIMD still owns its original 32x32 accumulator.
+    if (simds == 4) {
+        tile.x = tile.x * 2 + (simd & 1);
+        tile.y = tile.y * 2 + (simd >> 1);
+    }
     uint first = tile.y * 32, col = tile.z * p.n + tile.x * 32;
     uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
     uint pack = (lane & 1) | ((lane >> 2) & 2);

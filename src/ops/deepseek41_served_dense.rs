@@ -202,7 +202,8 @@ fn dispatch(
         _ => 0,
     };
     let striped = (6..=16).contains(&m) && logical_n >= 1024 && k >= 1024 && k % 128 == 0;
-    let threads = if striped { 256 } else { 32 };
+    let tile = if m >= 2048 && n % 64 == 0 { 64 } else { 32 };
+    let threads = if striped { 256 } else { (tile * tile / 32) as u64 };
     let name = match weight.dtype() {
         DType::BF16 if striped => ROWS_BF16,
         DType::F32 if striped => ROWS_F32,
@@ -291,7 +292,7 @@ fn dispatch(
             (2, KernelArg::Buffer(weight)),
             (3, KernelArg::Buffer(output)),
         ],
-        MTLSize::new((n / 32) as u64, m.div_ceil(32) as u64, groups as u64),
+        MTLSize::new((n / tile) as u64, m.div_ceil(tile) as u64, groups as u64),
         MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();

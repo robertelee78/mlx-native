@@ -137,7 +137,7 @@ fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
     dense.fill(0.);
     dense[(h - 1) * n] = -1.;
     let sd = upload(&d, DType::F32, vec![h, n], &dense);
-    for m in [1, 6] {
+    for m in 1..=6 {
         let mut source = vec![0f32; m * h];
         for i in 0..m {
             source[i * h] = (i + 1) as f32;

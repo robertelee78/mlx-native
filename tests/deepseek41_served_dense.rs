@@ -23,6 +23,9 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
         (93, 1, 96, 128, DType::F32),
         (8, 8, 32, 4096, DType::BF16),
         (33, 2, 64, 80, DType::BF16),
+        (2048, 1, 128, 64, DType::F32),
+        (2051, 2, 128, 64, DType::BF16),
+        (2051, 1, 96, 64, DType::F32),
     ] {
         let width = groups * k;
         let mut x = buffer(&device, DType::F32, &[rows, width]);

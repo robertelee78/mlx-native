@@ -584,6 +584,23 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     }
     encoder.memory_barrier();
 
+    // One radix group per query avoids sorting and merging every 1024
+    // keys. Keep the block-parallel schedule on latency-bound short rows.
+    if served && queries >= 128 {
+        if encoder.is_capturing() {
+            encoder.set_pending_buffer_ranges(vec![buffer_range(scratch)], vec![buffer_range(output)]);
+        }
+        return super::deepseek41_candidates::select_causal(
+            encoder,
+            registry,
+            device,
+            scratch,
+            output,
+            [output_layout.row_stride, output_layout.column_offset],
+            params,
+        );
+    }
+
     let plan = DeepSeek41IndexerTopKPlan {
         block_threads: TOPK_BLOCK_THREADS as u32,
         block_count: block_count as u32,

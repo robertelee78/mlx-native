@@ -18,10 +18,12 @@ pub static DEEPSEEK41_CANDIDATES_SHADER_SOURCE: &str =
 const MAXIMA: &str = "deepseek41_candidate_maxima_f32";
 const SELECT: &str = "deepseek41_candidate_blocks_i32";
 const MASKED: &str = "deepseek41_candidate_masked_topk_i32";
+const CAUSAL: &str = "deepseek41_served_index_topk_i32";
 const THREADS: u64 = 256;
 pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
 pub fn register(registry: &mut KernelRegistry) {
+    registry.register_source(CAUSAL, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     for name in DEEPSEEK41_CANDIDATE_KERNELS {
         registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     }
@@ -161,6 +163,43 @@ fn pipeline<'a>(
         return Err(invalid("unsupported threadgroup geometry"));
     }
     Ok(pipeline)
+}
+
+/// The served indexer has already validated both views, the causal extent,
+/// and the strided destination. Raw scores stay live for block selection.
+pub(super) fn select_causal(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    scores: &MlxBuffer,
+    output: &MlxBuffer,
+    layout: [u32; 2],
+    index: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    let p = Params {
+        queries: index.query_len,
+        width: index.kv_len,
+        start: index.start_pos,
+        ratio: index.ratio,
+        block_size: 1,
+        blocks: index.kv_len,
+        capacity: index.top_k,
+        offset: index.offset,
+    };
+    let select = pipeline(registry, device, CAUSAL)?;
+    encoder.set_op_kind(CapturedOpKind::Other);
+    encoder.encode_threadgroups_with_args(
+        select,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&p))),
+            (1, KernelArg::Buffer(scores)),
+            (2, KernelArg::Buffer(output)),
+            (3, KernelArg::Bytes(as_bytes(&layout))),
+        ],
+        MTLSize::new(u64::from(index.batch) * u64::from(index.query_len), 1, 1),
+        MTLSize::new(THREADS, 1, 1),
+    );
+    Ok(())
 }
 
 /// Encode level one. `scores` is F32 `[batch, query_len, kv_len]` (the

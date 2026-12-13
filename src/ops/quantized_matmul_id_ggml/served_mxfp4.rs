@@ -7,6 +7,8 @@ use metal::MTLSize;
 
 const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
+const TILED_GATE: &str = "deepseek41_served_dense_tiled_gate_up";
+const TILED_DOWN: &str = "deepseek41_served_dense_tiled_down";
 
 const GATHER_GATE: &str = "deepseek41_served_dense_gather_gate_up";
 const GATHER_DOWN: &str = "deepseek41_served_dense_gather_down";
@@ -18,6 +20,8 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
     for name in [
         GATE,
         DOWN,
+        TILED_GATE,
+        TILED_DOWN,
         GATHER_GATE,
         GATHER_DOWN,
         DECODE_GATE,
@@ -37,6 +41,42 @@ fn bank_range(w: &MlxBuffer, e: usize, n: usize, width: usize) -> Result<crate::
         &logical
     };
     crate::ops::deepseek41::validate_storage(w, DType::U8, shape, bytes, false)
+}
+
+#[derive(Clone, Copy)]
+struct WidePlan {
+    gate: &'static str,
+    down: &'static str,
+    tile_rows: usize,
+    threads: u64,
+    down_cols: usize,
+}
+
+impl WidePlan {
+    const DIRECT: Self = Self {
+        gate: GATE,
+        down: DOWN,
+        tile_rows: 32,
+        threads: 32,
+        down_cols: 32,
+    };
+
+    fn for_tokens(tokens: usize, shape: DeepSeek41Shape) -> Self {
+        // At 32 rows per expert, moving weights through threadgroup memory
+        // costs more than direct loads. Reserve staging for wide prefill.
+        let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
+        if average < 96 {
+            return Self::DIRECT;
+        }
+        let tile_rows = 96;
+        Self {
+            gate: TILED_GATE,
+            down: TILED_DOWN,
+            tile_rows,
+            threads: (tile_rows * 2) as u64,
+            down_cols: 64,
+        }
+    }
 }
 
 /// Input `[tokens, hidden]` is BF16-rounded F32. `ids` is U32 `[tokens, k]`;
@@ -59,6 +99,37 @@ pub fn dispatch_deepseek41_served_experts(
     activated: &MlxBuffer,
     output: &MlxBuffer,
     shape: DeepSeek41Shape,
+) -> Result<()> {
+    let tokens = input.shape().first().copied().unwrap_or_default();
+    dispatch::<false>(
+        encoder,
+        registry,
+        device,
+        input,
+        ids,
+        scores,
+        banks,
+        activated,
+        output,
+        shape,
+        WidePlan::for_tokens(tokens, shape),
+    )
+}
+
+// A gate-only instantiation isolates map + fused activation in the GPU probe.
+#[allow(clippy::too_many_arguments)]
+fn dispatch<const GATE_ONLY: bool>(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    ids: &MlxBuffer,
+    scores: &MlxBuffer,
+    banks: [&MlxBuffer; 3],
+    activated: &MlxBuffer,
+    output: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    plan: WidePlan,
 ) -> Result<()> {
     let error = |s: &str| MlxError::InvalidArgument(format!("served MXFP4: {s}"));
     let [gate, up, down] = banks;
@@ -134,10 +205,10 @@ pub fn dispatch_deepseek41_served_experts(
     if !metal.name().starts_with("Apple M5") {
         return Err(error("requires M5 tensor layout"));
     }
-    for name in [GATE, DOWN] {
+    for name in [plan.gate, plan.down] {
         let pipeline = registry.get_pipeline(name, metal)?;
         if pipeline.thread_execution_width() != 32
-            || pipeline.max_total_threads_per_threadgroup() < 32
+            || pipeline.max_total_threads_per_threadgroup() < plan.threads
         {
             return Err(error("unsupported SIMD width"));
         }
@@ -151,22 +222,29 @@ pub fn dispatch_deepseek41_served_experts(
         expert_stride: stride as u64,
         ggml_type: GgmlType::MXFP4,
     };
-    let tiles = compact_max_tiles(rows as u64, e as u64);
-    let (desc_bytes, list_bytes) = id_mm_scratch_bytes(
-        ExpertMmSchedule::CompactTiles,
-        e as u32,
-        tokens as u32,
-        k as u32,
-    )?;
+    // Sum ceil(count[e] / tile_rows), at most one partial per expert.
+    // The validated geometry bounds rows by 8192 * 6, experts by 384.
+    let tiles = rows.min(rows.div_ceil(plan.tile_rows) + e - 1);
+    let desc_bytes = (1 + 3 * tiles) * 4;
+    let list_bytes = (rows + e) * 4;
     let desc = device.alloc_buffer(desc_bytes, DType::U32, vec![desc_bytes / 4])?;
     let list = device.alloc_buffer(list_bytes, DType::U32, vec![list_bytes / 4])?;
     encoder.set_op_kind(CapturedOpKind::Other);
-    encode_compact_map0(
-        encoder, registry, device, ids, &desc, &list, &params, tiles, false,
+    encode_compact_map0_tiled(
+        encoder,
+        registry,
+        device,
+        ids,
+        &desc,
+        &list,
+        &params,
+        tiles as u64,
+        false,
+        plan.tile_rows as u32,
     )?;
-    for (name, src, weight, dst, slots, n, width) in [
-        (GATE, input, gate, activated, k, d, h),
-        (DOWN, activated, down, output, 1, h, d),
+    for (name, src, weight, dst, slots, n, width, cols) in [
+        (plan.gate, input, gate, activated, k, d, h, 32),
+        (plan.down, activated, down, output, 1, h, d, plan.down_cols),
     ] {
         let pipeline = registry.get_pipeline(name, metal)?;
         let args = [rows as u32, slots as u32, n as u32, width as u32];
@@ -174,7 +252,7 @@ pub fn dispatch_deepseek41_served_experts(
         if encoder.is_capturing() {
             let table = validate(&desc, DType::U32, desc.shape(), false)?;
             let indices = validate(&list, DType::U32, list.shape(), false)?;
-            if name == GATE {
+            if name == plan.gate {
                 encoder.set_pending_buffer_ranges(vec![table, indices, x, g, u, score], vec![a]);
             } else {
                 encoder.set_pending_buffer_ranges(vec![table, indices, a, w], vec![y]);
@@ -192,10 +270,13 @@ pub fn dispatch_deepseek41_served_experts(
                 (6, KernelArg::Buffer(up)),
                 (7, KernelArg::Buffer(scores)),
             ],
-            MTLSize::new(tiles, (n / 32) as u64, 1),
-            MTLSize::new(32, 1, 1),
+            MTLSize::new(tiles as u64, (n / cols) as u64, 1),
+            MTLSize::new(plan.threads, 1, 1),
         );
         encoder.memory_barrier();
+        if GATE_ONLY {
+            break;
+        }
     }
     Ok(())
 }
@@ -270,7 +351,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
             return Err(error("unsupported SIMD geometry"));
         }
     }
-    let dims = [h as u32, d as u32, e as u32, 0];
+    let dims = [h as u32, d as u32, e as u32, m as u32];
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
@@ -288,7 +369,7 @@ pub fn dispatch_deepseek41_served_decode_experts(
             (7, KernelArg::Buffer(activated)),
             (8, KernelArg::Bytes(as_bytes(&dims))),
         ],
-        MTLSize::new(d as u64, 7 * m as u64, 1),
+        MTLSize::new(d as u64, (6 * m + 1) as u64, 1),
         MTLSize::new(32, 1, 1),
     );
     encoder.memory_barrier();
@@ -313,3 +394,6 @@ pub fn dispatch_deepseek41_served_decode_experts(
     encoder.memory_barrier();
     Ok(())
 }
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tiled_probe;

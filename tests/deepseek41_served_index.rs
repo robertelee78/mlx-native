@@ -165,7 +165,13 @@ fn f32_cutoff_survives_causal_mask_and_cross_block_selection() {
     }
     let mut registry = KernelRegistry::new();
     // The one-row case forces another pass over the decode key stream.
-    for (rows, keys, start) in [(1, 16411, 32771), (6, 1031, 2044), (17, 1031, 2044)] {
+    for (rows, keys, start) in [
+        (1, 16411, 32771),
+        (6, 1031, 2044),
+        (17, 1031, 2044),
+        (128, 1031, 1934),
+        (256, 8193, 16130),
+    ] {
         let mut c = Case::new(1, rows, keys, start, 2);
         let residual = 1. / 1024.;
         for row in 0..rows {
