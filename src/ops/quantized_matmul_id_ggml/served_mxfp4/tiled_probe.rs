@@ -187,7 +187,10 @@ impl Case {
         poison: bool,
         benchmark: bool,
     ) {
-        let plans = [WidePlan::DIRECT, WidePlan::for_tokens(self.tokens, self.shape)];
+        let plans = [
+            WidePlan::DIRECT,
+            WidePlan::for_tokens(self.tokens, self.shape, DType::F32, device),
+        ];
         assert_ne!(plans[0].gate, plans[1].gate);
         let outputs = plans.map(|_| self.outputs(device, poison));
         let (m, k, h) = (self.tokens, self.shape.top_k(), self.shape.hidden_dim());
@@ -282,7 +285,7 @@ fn served_mxfp4_tiled_tails_and_faults() {
     // One replay window: direct tiles still benefit from compact storage.
     let mut direct = Case::new(&device, shape, &[8 * shape.top_k(); 16]);
     assert_eq!(direct.tokens, 128);
-    assert_eq!(WidePlan::for_tokens(direct.tokens, shape).gate, GATE);
+    assert_eq!(WidePlan::for_tokens(direct.tokens, shape, DType::BF16, &device).gate, GATE);
     for poison in [false, true] {
         if poison {
             direct.ids.as_logical_mut_slice::<u32>().unwrap()[0] = shape.experts() as u32;
@@ -315,6 +318,17 @@ fn served_mxfp4_wide_ab() {
     let mut registry = KernelRegistry::new();
     let shape = DeepSeek41Shape::Main;
     let weights = banks(&device, shape);
+    if device.metal_device().name() == "Apple M5 Ultra" {
+        // Compare the public compact route with independent direct F32
+        // products below the original crossover, including the first tile.
+        for m in [128, 512, 2048, 4096] {
+            let counts = vec![m * shape.top_k() / shape.experts(); shape.experts()];
+            let case = Case::new(&device, shape, &counts);
+            let direct = case.outputs(&device, false);
+            case.run::<false>(&device, &mut registry, &weights, WidePlan::DIRECT, &direct);
+            case.check_compact(&device, &mut registry, &weights, &direct, false);
+        }
+    }
     for m in [6144, 8192] {
         let mean = m * shape.top_k() / shape.experts();
         for skew in [0, 1] {
