@@ -1,13 +1,15 @@
-//! Short served rows after the candidate source. The same block list indexes
+//! Served query tiles after the candidate source. The same block list indexes
 //! both the BF16 keys and the original positions returned by selection.
 use super::*;
 use crate::ops::deepseek41_candidates::{encode_masked, DeepSeek41CandidateLayout};
 
 pub(super) const GATHER: &str = "deepseek41_served_index_gather";
+pub(super) const PREFILL_GATHER: &str = "deepseek41_served_index_prefill_gather";
 const BLOCKS: usize = 2048;
 const BLOCK: usize = 8;
 
-/// Decode/verify one M5 stream, 1–6 queries. Supply the source layer's ordered
+/// One M5 stream, 1–256 queries. Match dense scoring for the tile width:
+/// decode through six rows, then ordered prefill. Supply the source layer's
 /// `[1, rows, 2048]` I32 block IDs (eight keys each, trailing -1 padding),
 /// `[1, rows, 16384]` F32 scratch and `[1, rows, 512]` I32 destination.
 /// Scores use compact order, with padding, future and nonfinite scores set to
@@ -28,9 +30,10 @@ pub fn dispatch_deepseek41_served_index_gather(
 ) -> Result<()> {
     let (batch, rows, keys) = validate_params(params)?;
     let metal = device.metal_device();
-    if batch != 1 || rows > 6 || keys < BLOCKS * BLOCK || !metal.name().starts_with("Apple M5") {
+    if batch != 1 || rows > 256 || keys < BLOCKS * BLOCK || !metal.name().starts_with("Apple M5") {
         return Err(MlxError::InvalidArgument(
-            "served index gather requires one M5 stream, 1..=6 rows and at least 16384 keys".into(),
+            "served index gather requires one M5 stream, 1..=256 rows and at least 16384 keys"
+                .into(),
         ));
     }
     let layout = DeepSeek41CandidateLayout::new(params, BLOCK as u32, BLOCKS as u32)?;
@@ -49,8 +52,15 @@ pub fn dispatch_deepseek41_served_index_gather(
         query_tiles::validate_writable(buf.is_file_backed(), buf.is_cpu_writable())?;
     }
     query_tiles::no_alias(&[inputs[0], inputs[1], inputs[2], inputs[3], scores, ids])?;
-    let pipeline = registry.get_pipeline(GATHER, metal)?;
-    if pipeline.thread_execution_width() != 32 || pipeline.max_total_threads_per_threadgroup() < 128
+    let (name, threads, columns) = if rows <= 6 {
+        (GATHER, 128, 64)
+    } else {
+        (PREFILL_GATHER, 64, 32)
+    };
+    let pipeline = registry.get_pipeline(name, metal)?;
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < threads
+        || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
     {
         return Err(MlxError::InvalidArgument(
             "unsupported served index gather threadgroup".into(),
@@ -70,8 +80,8 @@ pub fn dispatch_deepseek41_served_index_gather(
             (4, KernelArg::Buffer(scratch)),
             (5, KernelArg::Buffer(candidates)),
         ],
-        MTLSize::new(rows as u64, (BLOCKS * BLOCK / 64) as u64, 1),
-        MTLSize::new(128, 1, 1),
+        MTLSize::new(rows as u64, (BLOCKS * BLOCK / columns) as u64, 1),
+        MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
     if encoder.is_capturing() {
