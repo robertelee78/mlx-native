@@ -137,3 +137,98 @@ fn served_coefficients_and_lagged_expansion() {
     assert_eq!(f(&pre)[2].to_bits(), 0x3c0c_8cc8);
     assert_eq!(f(&comb)[0].to_bits(), 0x3ba2_cd04);
 }
+
+#[test]
+fn short_hc_uses_previous_mix_and_exact_norm_tree() {
+    use mlx_native::ops::deepseek41_served_norm::{
+        dispatch_deepseek41_served_ffn_norm, dispatch_deepseek41_served_norm, ServedNorm,
+    };
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    let alloc = |shape: &[usize]| {
+        d.alloc_buffer(
+            4 * shape.iter().product::<usize>(),
+            DType::F32,
+            shape.to_vec(),
+        )
+        .unwrap()
+    };
+    let mut seed = 1017u32;
+    let mut fill = |shape: &[usize]| {
+        let mut x = alloc(shape);
+        for v in x.as_mut_slice::<f32>().unwrap() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (seed as i32) as f32 / 2147483648.;
+        }
+        x
+    };
+    let w = fill(&[24, 20480]);
+    let norm = fill(&[5120]);
+    for rows in 1..=6 {
+        let x = fill(&[rows, 4, 5120]);
+        let previous = fill(&[rows, 4]);
+        let collapsed = alloc(&[rows, 5120]);
+        let expected = alloc(&[rows, 5120]);
+        let actual = alloc(&[rows, 5120]);
+        let mixes = alloc(&[rows, 24]);
+        let combined = alloc(&[rows, 24]);
+        if rows == 1 {
+            let mut e = d.command_encoder().unwrap();
+            let aliased = norm.with_shape(vec![1, 5120]).unwrap();
+            assert!(dispatch_served_hc_decode_input(
+                &mut e, &mut reg, &d, &x, &w, &previous, &norm, &combined, &aliased, 1e-6, false,
+            )
+            .is_err());
+        }
+        for ffn in [false, true] {
+            let mut e = d.command_encoder().unwrap();
+            dispatch_served_hc_decode_dot(&mut e, &mut reg, &d, &x, &w, &mixes, 1e-6, ffn).unwrap();
+            dispatch_served_hc_pre(
+                &mut e,
+                &mut reg,
+                &d,
+                &x,
+                &previous,
+                &collapsed,
+                rows as u32,
+                5120,
+            )
+            .unwrap();
+            if ffn {
+                dispatch_deepseek41_served_ffn_norm(
+                    &mut e, &mut reg, &d, &collapsed, &norm, &expected, 1e-6,
+                )
+                .unwrap();
+            } else {
+                dispatch_deepseek41_served_norm(
+                    &mut e,
+                    &mut reg,
+                    &d,
+                    &collapsed,
+                    &norm,
+                    &expected,
+                    1e-6,
+                    ServedNorm::Decode,
+                )
+                .unwrap();
+            }
+            dispatch_served_hc_decode_input(
+                &mut e, &mut reg, &d, &x, &w, &previous, &norm, &combined, &actual, 1e-6, ffn,
+            )
+            .unwrap();
+            e.commit_and_wait().unwrap();
+            for (a, b) in [(&mixes, &combined), (&expected, &actual)] {
+                for (i, (x, y)) in a
+                    .as_slice::<f32>()
+                    .unwrap()
+                    .iter()
+                    .zip(b.as_slice::<f32>().unwrap())
+                    .enumerate()
+                {
+                    assert!(x.is_finite());
+                    assert_eq!(x.to_bits(), y.to_bits(), "rows={rows} ffn={ffn} index={i}");
+                }
+            }
+        }
+    }
+}
