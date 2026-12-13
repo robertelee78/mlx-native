@@ -104,20 +104,18 @@ template [[host_name(
 template [[host_name(
     "deepseek41_served_dense_down")]] kernel decltype(served_experts<false>) served_experts<false>;
 
-// For normal products the three magnitude bits are an exponent and
-// mantissa with bias one. Magnitude one is the E2M1 subnormal (0.5), and
-// both zero codes map to +0. Keep the original multiply for edge scales
-// where an operand or result can be subnormal, nonfinite or overflow.
+// E2M1 magnitude bits occupy the low half exponent and the high mantissa
+// bit. Widen before undoing the exponent shift, including magnitude one.
+// Both zero nibbles must produce +0.
+inline float4 expert_codes(ushort4 bits) {
+    const half4 encoded = as_type<half4>((bits & ushort4(7)) << 9);
+    const float4 magnitude = float4(encoded) * 16384.0f;
+    return select(magnitude, -magnitude, bits > ushort4(8));
+}
+
 inline bfloat4 scaled_codes(ushort4 codes, uint e) {
-    if (e >= 2 && e <= 252) {
-        const ushort4 m = codes & ushort4(7);
-        const ushort4 bias = ushort4((e - 1) << 7);
-        const ushort4 value = bias + select(m << 6, ushort4(0), m == ushort4(1));
-        const ushort4 sign = (codes & ushort4(8)) << 12;
-        return as_type<bfloat4>(select(value | sign, ushort4(0), m == ushort4(0)));
-    }
     const float scale = as_type<float>(e == 0 ? 0x00400000u : e << 23);
-    return bfloat4(scale * float4(e2m1[codes.x], e2m1[codes.y], e2m1[codes.z], e2m1[codes.w]));
+    return bfloat4(scale * expert_codes(codes));
 }
 
 // K128 by 64 columns: gate/up or the left/right halves of down. Each
@@ -134,11 +132,11 @@ inline void stage_block(threadgroup bfloat4 *dst, const device uchar *block) {
     }
 }
 
-template <bool Gate>
+template <bool Gate, typename X = packed_float4, typename Y = float>
 kernel void served_tiled_experts(
-        constant ServedExpert &p [[buffer(0)]], device const packed_float4 *input [[buffer(1)]],
+        constant ServedExpert &p [[buffer(0)]], device const X *input [[buffer(1)]],
         device const uchar *weight [[buffer(2)]], device const uint *tiles [[buffer(3)]],
-        device const uint *ids [[buffer(4)]], device float *output [[buffer(5)]],
+        device const uint *ids [[buffer(4)]], device Y *output [[buffer(5)]],
         device const uchar *up [[buffer(6)]], device const float *scores [[buffer(7)]],
         uint3 tile [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
         uint tid [[thread_index_in_threadgroup]],
@@ -149,7 +147,7 @@ kernel void served_tiled_experts(
     const uint col = tile.y * cols;
     if (count & 0x80000000u) {
         if (tile.x == 0 && tid < cols)
-            for (uint pos = 0; pos < p.rows; ++pos) output[pos * p.n + col + tid] = NAN;
+            for (uint pos = 0; pos < p.rows; ++pos) output[pos * p.n + col + tid] = Y(NAN);
         return;
     }
     if (tile.x >= count) return;
@@ -191,7 +189,7 @@ kernel void served_tiled_experts(
         for (uint step = 0; step < 32; step += 4) {
 #pragma unroll
             for (uint j = 0; j < 2; ++j) {
-                const bfloat4 x = bfloat4(float4(input[in_base[j] + pos + step]));
+                const bfloat4 x = bfloat4(input[in_base[j] + pos + step]);
                 for (uint t = 0; t < 4; ++t) a[j * 4 + t] = x[t];
             }
 #pragma unroll
@@ -216,7 +214,7 @@ kernel void served_tiled_experts(
         if (row >= rows) continue;
         const uint id = ids[base + row], dst = id * p.n + col + pos[0];
         if constexpr (Gate) {
-            output[dst] = served_activation(acc[i], pair[i], scores[id]);
+            output[dst] = Y(served_activation(acc[i], pair[i], scores[id]));
         } else {
             output[dst] = acc[i];
             output[dst + 32] = pair[i];
@@ -228,6 +226,12 @@ template [[host_name("deepseek41_served_dense_tiled_gate_up")]]
 kernel decltype(served_tiled_experts<true>) served_tiled_experts<true>;
 template [[host_name("deepseek41_served_dense_tiled_down")]]
 kernel decltype(served_tiled_experts<false>) served_tiled_experts<false>;
+template [[host_name("deepseek41_served_dense_compact_gate_up")]]
+kernel decltype(served_tiled_experts<true, packed_bfloat4, bfloat>)
+    served_tiled_experts<true, packed_bfloat4, bfloat>;
+template [[host_name("deepseek41_served_dense_compact_down")]]
+kernel decltype(served_tiled_experts<false, packed_bfloat4>)
+    served_tiled_experts<false, packed_bfloat4>;
 
 namespace flash_decode_experts {
 // The scale belongs to the entire 32-term dot, not its individual terms.
@@ -240,13 +244,8 @@ inline float packed_dot(device const uchar *block, device const float *x, float 
     float group = 0;
 #pragma unroll
     for (uint j = 0; j < 8; ++j) {
-        // The magnitude bits occupy a half exponent and its top mantissa
-        // bit. Restore the exact E2M1 value before the ordered FMA (even
-        // for magnitude one), and keep both zero codes positive.
         const ushort4 bits = (ushort4(q[j % 4]) >> (j < 4 ? 0 : 4)) & ushort4(15);
-        const half4 encoded = as_type<half4>((bits & ushort4(7)) << 9);
-        const float4 magnitude = float4(encoded) * 16384.0f;
-        const float4 w = select(magnitude, -magnitude, bits > ushort4(8));
+        const float4 w = expert_codes(bits);
         float4 v = values[j];
 #pragma unroll
         for (uint i = 0; i < 4; ++i) group = fma(v[i], w[i], group);
