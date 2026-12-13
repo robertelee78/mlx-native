@@ -12,6 +12,7 @@ use crate::encoder::{as_bytes, CapturedOpKind, KernelArg};
 use crate::{CommandEncoder, DType, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
 
 const SPLIT: &str = "deepseek41_hc_split_sinkhorn_f32";
+const DRAFT_SPLIT: &str = "deepseek41_hc_dspark_split_sinkhorn_f32";
 const PRE: &str = "deepseek41_hc_pre_f32";
 const POST: &str = "deepseek41_hc_post_f32";
 const VECTOR_THREADS: u64 = 128;
@@ -26,7 +27,7 @@ pub static DEEPSEEK41_HC_SHADER_SOURCE: &str = concat!(
 );
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_HC_KERNELS {
+    for name in DEEPSEEK41_HC_KERNELS.into_iter().chain([DRAFT_SPLIT]) {
         registry.register_source(name, DEEPSEEK41_HC_SHADER_SOURCE);
     }
 }
@@ -86,6 +87,31 @@ pub fn dispatch_hc_split_sinkhorn(
 ) -> Result<()> {
     encode_split_sinkhorn(
         SPLIT, encoder, registry, device, mixes, scale, base, pre, post, comb, n_tokens,
+    )
+}
+
+/// As [`dispatch_hc_split_sinkhorn`], for a single DSpark block. Unlike
+/// serial target rows, its four-lane gates are contiguous across tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_hc_dspark_split_sinkhorn(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    mixes: &MlxBuffer,
+    scale: &MlxBuffer,
+    base: &MlxBuffer,
+    pre: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    n_tokens: u32,
+) -> Result<()> {
+    let kernel = match n_tokens {
+        2 => SPLIT,
+        5 => DRAFT_SPLIT,
+        _ => return Err(invalid("expected a two- or five-token DSpark block")),
+    };
+    encode_split_sinkhorn(
+        kernel, encoder, registry, device, mixes, scale, base, pre, post, comb, n_tokens,
     )
 }
 
