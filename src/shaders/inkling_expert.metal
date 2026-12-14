@@ -177,10 +177,36 @@ inline float ie_mx(uint code, uint scale, thread bool &bad) {
     return decoded;
 }
 
+// Fuse ordinary steps. If a nonzero product might consume or produce a
+// subnormal, or the running sum is subnormal, round the product separately
+// before adding. Cancellation can also flush a fused result to zero, so a
+// tiny result from a nonzero sum needs the same two-rounding path.
+inline float ie_ordered_mac(float x, float w, float sum) {
+    const uint a = ie_mag(x), b = ie_mag(w), c = ie_mag(sum);
+    const bool tiny_product = a && b &&
+        (min(a, b) < 0x800000u || (a >> 23) + (b >> 23) < 128u);
+    if (!tiny_product && (!c || c >= 0x800000u)) {
+        const float next = fma(x, w, sum);
+        if (!c || ie_mag(next) >= 0x800000u) return next;
+    }
+    return ie_add(sum, ie_mul(x, w));
+}
+
+// Only lane zero consumes the result. Keep the four surviving partials
+// intact while gathering them for the final left-to-right additions.
+inline float ie_ordered_sum(float lo, float hi) {
+    float x = ie_add(lo, hi);
+    for (ushort step = 16; step >= 4; step >>= 1)
+        x = ie_add(x, simd_shuffle_xor(x, step));
+    float sum = x;
+    for (ushort i = 1; i < 4; ++i) sum = ie_add(sum, simd_shuffle(x, i));
+    return sum;
+}
+
 // One SIMD group per output channel and sorted slot. Four-row tiles reuse
 // the decoded weight across equal expert hits without requiring that rows
 // agree on routing. The tile can cross lane boundaries and end in padding.
-template<bool NV, uint M>
+template<bool NV, uint M, bool Ordered>
 inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         device const uchar *codes, device const uchar *scales, device const float *outer,
         device const uchar *weights, device const float *factors, device const uchar *up,
@@ -224,40 +250,56 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         }
     }
     if (!any_live) return;
-    for (uint k = lane; k < p.k; k += 32) {
-        uint previous = 128;
-        float weight = 0;
-        for (uint i = 0; i < M; ++i) {
-            if (physical[i] >= 128) continue;
-            if (physical[i] != previous) {
-                device const uchar *w = bank + (physical[i] * width + column) * bytes;
-                if (NV) {
-                    device const uchar *block = w + (k / 64) * 36;
-                    const uint group = (k / 16) & 3u;
-                    const uint pair = block[4 + group * 8 + (k & 7u)];
-                    weight = ie_nv(pair >> ((k & 8u) / 2), block[group], sf[i], bad);
-                } else {
-                    device const uchar *block = w + (k / 32) * 33;
-                    weight = ie_mx(block[1 + lane], block[0], bad);
+    // Each SIMD32 lane owns two independent chains in an ordered chunk.
+    // A final 32-wide half block leaves the other chain untouched.
+    const uint chunk = Ordered ? 2048u : p.k;
+    for (uint base = 0; base < p.k; base += chunk) {
+        const uint end = min(base + chunk, p.k);
+        float lo[M] = {}, hi[M] = {};
+        for (uint k = base + lane; k < end; k += 32) {
+            uint previous = 128;
+            float weight = 0;
+            for (uint i = 0; i < M; ++i) {
+                if (physical[i] >= 128) continue;
+                if (physical[i] != previous) {
+                    device const uchar *w = bank + (physical[i] * width + column) * bytes;
+                    if (NV) {
+                        device const uchar *block = w + (k / 64) * 36;
+                        const uint group = (k / 16) & 3u;
+                        const uint pair = block[4 + group * 8 + (k & 7u)];
+                        weight = ie_nv(pair >> ((k & 8u) / 2), block[group], sf[i], bad);
+                    } else {
+                        device const uchar *block = w + (k / 32) * 33;
+                        weight = ie_mx(block[1 + lane], block[0], bad);
+                    }
+                    previous = physical[i];
                 }
-                previous = physical[i];
+                const uint j = input[i] * p.k + k;
+                const float x = NV ? ie_nv(uint(codes[j / 2]) >> (4 * (j & 1u)), scales[j / 16], af[i], bad)
+                                   : ie_mx(codes[j], scales[j / 32], bad);
+                if (!Ordered) sum[i] = ie_add(sum[i], ie_mul(x, weight));
+                else if (k & 32u) hi[i] = ie_ordered_mac(x, weight, hi[i]);
+                else lo[i] = ie_ordered_mac(x, weight, lo[i]);
             }
-            const uint j = input[i] * p.k + k;
-            const float x = NV ? ie_nv(uint(codes[j / 2]) >> (4 * (j & 1u)), scales[j / 16], af[i], bad)
-                               : ie_mx(codes[j], scales[j / 32], bad);
-            sum[i] = ie_add(sum[i], ie_mul(x, weight));
+        }
+        if (Ordered) {
+            for (uint i = 0; i < M; ++i) {
+                if (physical[i] >= 128) continue;
+                const float partial = ie_ordered_sum(lo[i], hi[i]);
+                if (!lane) sum[i] = ie_add(sum[i], partial);
+            }
         }
     }
     if (simd_any(bad) && !lane) ie_error(status);
     for (uint i = 0; i < M; ++i) {
         if (physical[i] >= 128) continue;
         const uint slot = (g.y * M + i) * p.slots + g.z;
-        const float value = ie_sum(sum[i]);
+        const float value = Ordered ? sum[i] : ie_sum(sum[i]);
         if (!lane) out[slot * p.n + g.x] = ie_round(value, status);
     }
 }
 
-#define IE_PROJECT(NAME, NV, M) \
+#define IE_PROJECT(NAME, NV, M, ORDERED) \
 kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
         device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
         device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]], \
@@ -265,12 +307,16 @@ kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status
         device const float *up_factors [[buffer(8)]], device const uint *ids [[buffer(9)]], \
         device ushort *out [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]], \
         uint lane [[thread_index_in_threadgroup]]) { \
-    ie_project<NV, M>(p, status, codes, scales, outer, weights, factors, up, up_factors, ids, out, g, lane); \
+    ie_project<NV, M, ORDERED>(p, status, codes, scales, outer, weights, factors, up, up_factors, ids, out, g, lane); \
 }
-IE_PROJECT(inkling_expert_nvfp4_mv, true, 1)
-IE_PROJECT(inkling_expert_nvfp4_mm, true, 4)
-IE_PROJECT(inkling_expert_mxfp8_mv, false, 1)
-IE_PROJECT(inkling_expert_mxfp8_mm, false, 4)
+IE_PROJECT(inkling_expert_nvfp4_mv, true, 1, false)
+IE_PROJECT(inkling_expert_nvfp4_mm, true, 4, false)
+IE_PROJECT(inkling_expert_mxfp8_mv, false, 1, false)
+IE_PROJECT(inkling_expert_mxfp8_mm, false, 4, false)
+IE_PROJECT(inkling_expert_nvfp4_ordered_mv, true, 1, true)
+IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 4, true)
+IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true)
+IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 4, true)
 
 inline float ie_cap(float x, uint cap) {
     const uint a = ie_mag(x), e = a >> 23;

@@ -24,9 +24,26 @@ const NV_MV: &str = "inkling_expert_nvfp4_mv";
 const NV_MM: &str = "inkling_expert_nvfp4_mm";
 const MX_MV: &str = "inkling_expert_mxfp8_mv";
 const MX_MM: &str = "inkling_expert_mxfp8_mm";
+const NV_ORDERED_MV: &str = "inkling_expert_nvfp4_ordered_mv";
+const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
+const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
+const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
 const SWIGLU: &str = "inkling_expert_swiglu";
 const REDUCE: &str = "inkling_expert_reduce";
-pub(crate) const KERNELS: &[&str] = &[ROUTER, TOP8, NV_MV, NV_MM, MX_MV, MX_MM, SWIGLU, REDUCE];
+pub(crate) const KERNELS: &[&str] = &[
+    ROUTER,
+    TOP8,
+    NV_MV,
+    NV_MM,
+    MX_MV,
+    MX_MM,
+    NV_ORDERED_MV,
+    NV_ORDERED_MM,
+    MX_ORDERED_MV,
+    MX_ORDERED_MM,
+    SWIGLU,
+    REDUCE,
+];
 pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_expert.metal");
 
 /// Activation codes are **not** GGUF rows. For A activation rows, NV uses
@@ -356,6 +373,53 @@ impl Batch {
         out: &MlxBuffer,
         status: &MlxBuffer,
     ) -> Result<()> {
+        self.project(
+            e, r, d, projection, expert_ids, routing, activation, out, status, false,
+        )
+    }
+
+    /// Same packing, routing, masking and status as [`Self::dispatch_project`],
+    /// with a fixed F32 dot order. Each successive chunk of up to 2048 inputs
+    /// starts 64 zeroed accumulators. Accumulator `i` takes positions `i`,
+    /// `i+64`, ... by FMA. Add corresponding halves down to four, then sum
+    /// `((0+1)+2)+3`. Add chunk sums in order and round to BF16 only at output.
+    ///
+    /// To avoid flushing subnormals, round the product and then the addition
+    /// separately in F32 for a subnormal accumulator, nonzero operands with
+    /// a subnormal operand or biased exponent sum below 128, or a zero or
+    /// subnormal FMA result from a nonzero accumulator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_ordered_project(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        projection: Projection<'_>,
+        expert_ids: &[u32],
+        routing: Routing<'_>,
+        activation: Activation<'_>,
+        out: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        self.project(
+            e, r, d, projection, expert_ids, routing, activation, out, status, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        projection: Projection<'_>,
+        expert_ids: &[u32],
+        routing: Routing<'_>,
+        activation: Activation<'_>,
+        out: &MlxBuffer,
+        status: &MlxBuffer,
+        ordered: bool,
+    ) -> Result<()> {
         let (bank, up) = match projection {
             Projection::Linear(x) | Projection::W13(x) | Projection::W2(x) => (x, None),
             Projection::W13Split { gate, up } => (gate, Some(up)),
@@ -418,11 +482,15 @@ impl Batch {
         } else {
             (None, None)
         };
-        let name = match (nv, rows == 1) {
-            (true, true) => NV_MV,
-            (true, false) => NV_MM,
-            (false, true) => MX_MV,
-            (false, false) => MX_MM,
+        let name = match (ordered, nv, rows == 1) {
+            (false, true, true) => NV_MV,
+            (false, true, false) => NV_MM,
+            (false, false, true) => MX_MV,
+            (false, false, false) => MX_MM,
+            (true, true, true) => NV_ORDERED_MV,
+            (true, true, false) => NV_ORDERED_MM,
+            (true, false, true) => MX_ORDERED_MV,
+            (true, false, false) => MX_ORDERED_MM,
         };
         encode(
             e,
