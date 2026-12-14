@@ -79,10 +79,23 @@ fn groups_offsets_and_partial_tiles_match_scalar_dots() {
                 *dst = bf16::from_f32(src);
             }
             let result = buffer(&device, DType::F32, y.shape());
+            let narrow = buffer(&device, DType::BF16, y.shape());
             let mut enc = device.command_encoder().unwrap();
             project(&mut enc, &mut registry, &device, &compact, &w, &result).unwrap();
+            dispatch_deepseek41_served_dense_bf16(
+                &mut enc, &mut registry, &device, &compact, &w, &narrow,
+            )
+            .unwrap();
             enc.commit_and_wait().unwrap();
             assert_eq!(result.as_slice::<f32>().unwrap(), y.as_slice::<f32>().unwrap());
+            for (&v, &expected) in narrow
+                .as_slice::<bf16>()
+                .unwrap()
+                .iter()
+                .zip(y.as_slice::<f32>().unwrap())
+            {
+                assert_eq!(v.to_f32().to_bits(), expected.to_bits());
+            }
         }
         for (i, (got, want)) in y
             .as_logical_slice::<f32>()
@@ -114,6 +127,58 @@ fn rejects_alias_and_incomplete_group() {
     assert!(
         dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &wrong, &y).is_err()
     );
+}
+
+#[test]
+fn compact_output_rounds_halfway_values_once() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let mut enc = device.command_encoder().unwrap();
+    let mut x = buffer(&device, DType::BF16, &[2048, 16]);
+    let mut w = buffer(&device, DType::BF16, &[64, 16]);
+    let y = buffer(&device, DType::BF16, &[2048, 64]);
+    x.as_mut_slice::<bf16>().unwrap().fill(bf16::ONE);
+    for (i, row) in w.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(16).enumerate() {
+        row.fill(bf16::ZERO);
+        row[0] = bf16::ONE;
+        row[1] = bf16::from_f32(if i % 2 == 0 { 1. / 256. } else { 3. / 256. });
+    }
+    dispatch_deepseek41_served_dense_bf16(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+    enc.commit_and_wait().unwrap();
+    for pair in y.as_slice::<bf16>().unwrap().chunks_exact(2) {
+        assert_eq!(pair[0], bf16::ONE);
+        assert_eq!(pair[1].to_f32(), 1. + 2. / 128.);
+    }
+}
+
+#[test]
+fn compact_output_requires_wide_disjoint_bf16_matrices() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut enc = device.command_encoder().unwrap();
+    let x = buffer(&device, DType::BF16, &[2048, 64]);
+    let w = buffer(&device, DType::BF16, &[64, 64]);
+    let f = buffer(&device, DType::F32, x.shape());
+    let y = buffer(&device, DType::BF16, x.shape());
+    let narrow = buffer(&device, DType::BF16, &[32, 64]);
+    let half = buffer(&device, DType::BF16, &[2048, 32]);
+    for (src, weight, dst) in [
+        (&x, &w, &x),
+        (&f, &w, &y),
+        (&x, &w, &f),
+        (&x, &narrow, &half),
+        (&narrow, &w, &buffer(&device, DType::BF16, narrow.shape())),
+    ] {
+        assert!(dispatch_deepseek41_served_dense_bf16(
+            &mut enc, &mut registry, &device, src, weight, dst,
+        )
+        .is_err());
+    }
+    assert!(dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, &x, &w, &y).is_err());
+    assert_eq!(registry.cached_count(), 0);
 }
 
 #[test]

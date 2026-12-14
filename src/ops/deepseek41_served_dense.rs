@@ -13,11 +13,13 @@ const ROWS_BF16: &str = "deepseek41_served_dense_rows_bf16";
 const ROWS_F32: &str = "deepseek41_served_dense_rows_f32";
 const THIN: &str = "deepseek41_served_dense_thin";
 const COMPACT: &str = "deepseek41_served_dense_compact";
+const COMPACT_BF16: &str = "deepseek41_served_dense_compact_bf16";
 const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
     registry.register_source(COMPACT, SOURCE);
+    registry.register_source(COMPACT_BF16, SOURCE);
     registry.register_source(ROWS_BF16, SOURCE);
     registry.register_source(ROWS_F32, SOURCE);
     for name in DEEPSEEK41_SERVED_DENSE_KERNELS {
@@ -64,6 +66,28 @@ pub fn dispatch_deepseek41_served_dense(
         weight,
         output,
         Product::Dense,
+    )
+}
+
+/// Wide, single-partition BF16 projection. Same layout and rounding as
+/// [`dispatch_deepseek41_served_dense`], with BF16 input, weights and output.
+/// Requires M >= 2048 and N a multiple of 64 per group.
+pub fn dispatch_deepseek41_served_dense_bf16(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Product::Compact,
     )
 }
 
@@ -161,6 +185,7 @@ pub fn dispatch_deepseek41_served_span_mm(
 enum Product {
     Span,
     Dense,
+    Compact,
     Slice(usize),
     Wide(usize),
 }
@@ -207,7 +232,12 @@ fn dispatch(
     let striped = (6..=16).contains(&m) && logical_n >= 1024 && k >= 1024 && k % 128 == 0;
     let tile = if m >= 2048 && n % 64 == 0 { 64 } else { 32 };
     let threads = if striped { 256 } else { (tile * tile / 32) as u64 };
+    let compact_output = matches!(product, Product::Compact);
+    if compact_output && (tile != 64 || weight.dtype() != DType::BF16) {
+        return Err(err("BF16 output requires wide BF16 weights"));
+    }
     let name = match weight.dtype() {
+        DType::BF16 if compact_output => COMPACT_BF16,
         DType::BF16
             if input.dtype() == DType::BF16
                 && tile == 64
@@ -222,14 +252,15 @@ fn dispatch(
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
         _ => return Err(err("invalid matrix type")),
     };
-    let storage = if name == COMPACT {
+    let storage = if name == COMPACT || compact_output {
         DType::BF16
     } else {
         DType::F32
     };
     let x = validate(input, storage, &[m, width], false)?;
     let w = validate(weight, weight.dtype(), weight.shape(), false)?;
-    let y = validate(output, DType::F32, &[m, groups * n], true)?;
+    let dtype = if compact_output { DType::BF16 } else { DType::F32 };
+    let y = validate(output, dtype, &[m, groups * n], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, y), (w, y)] {
         if a < d && c < b {
             return Err(err("matrix ranges overlap"));
@@ -284,6 +315,7 @@ fn dispatch(
             };
             (span, true)
         }
+        Product::Compact => (k, true),
         Product::Dense | Product::Slice(_) if striped || groups > 1 => (k, true),
         Product::Dense | Product::Slice(_) => (k / partitions(m, logical_n, k), true),
     };

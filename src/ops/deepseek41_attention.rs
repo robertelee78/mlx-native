@@ -20,6 +20,7 @@ const SCORE: &str = "deepseek41_attention_score_bf16";
 const REDUCE: &str = "deepseek41_attention_reduce_bf16";
 const FLASH: &str = "deepseek41_attention_flash_bf16";
 const ROTATE: &str = "deepseek41_attention_rotate_bf16";
+const ROTATE_TAIL: &str = "deepseek41_attention_rotate_tail";
 
 pub const DEEPSEEK41_ATTENTION_KERNELS: [&str; 3] = [SCORE, REDUCE, FLASH];
 pub static DEEPSEEK41_ATTENTION_SHADER_SOURCE: &str = concat!(
@@ -32,6 +33,7 @@ pub static DEEPSEEK41_ATTENTION_SHADER_SOURCE: &str = concat!(
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(ROTATE, DEEPSEEK41_ATTENTION_SHADER_SOURCE);
+    registry.register_source(ROTATE_TAIL, DEEPSEEK41_ATTENTION_SHADER_SOURCE);
     for name in DEEPSEEK41_ATTENTION_KERNELS {
         registry.register_source(name, DEEPSEEK41_ATTENTION_SHADER_SOURCE);
     }
@@ -68,6 +70,56 @@ fn pipeline<'a>(
     Ok(pipeline)
 }
 
+fn rotary_geometry(input: &MlxBuffer, phases: &MlxBuffer) -> Result<[usize; 4]> {
+    let [1, rows, heads, dim] = *input.shape() else {
+        return Err(error("expected [1, rows, heads, dim]"));
+    };
+    let [_, tail] = *phases.shape() else {
+        return Err(error("expected [rows, tail] phases"));
+    };
+    if rows == 0 || rows > u32::MAX as usize || heads == 0 || heads > HEADS
+        || dim > DIM || dim % 2 != 0 || tail == 0 || tail > dim || tail % 2 != 0
+    {
+        return Err(error("invalid rotary geometry"));
+    }
+    Ok([rows, heads, dim, tail])
+}
+
+/// Forward RoPE on BF16 `[1, rows, heads, dim]` already narrowed by the
+/// projection. Only the last `tail` channels are touched. Supply disjoint
+/// F32 `[rows, tail]` cosine/sine pairs and order prior writes before use.
+pub fn dispatch_deepseek41_rotate_tail_in_place(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    heads_in_out: &MlxBuffer,
+    phases: &MlxBuffer,
+) -> Result<()> {
+    let [rows, heads, dim, tail] = rotary_geometry(heads_in_out, phases)?;
+    let data = validate(heads_in_out, DType::BF16, heads_in_out.shape(), true)?;
+    let table = validate(phases, DType::F32, &[rows, tail], false)?;
+    if data.0 < table.1 && table.0 < data.1 {
+        return Err(error("rotary phases overlap heads"));
+    }
+    let pass = pipeline(registry, device, ROTATE_TAIL)?;
+    let p = [heads as u32, dim as u32, tail as u32, 0];
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![data, table], vec![data]);
+    }
+    encoder.encode_threadgroups_with_args(
+        pass,
+        &[
+            (0, KernelArg::Buffer(heads_in_out)),
+            (1, KernelArg::Buffer(phases)),
+            (2, KernelArg::Bytes(as_bytes(&p))),
+        ],
+        MTLSize::new(heads as u64, rows as u64, 1),
+        MTLSize::new((tail / 2) as u64, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
+}
+
 /// Rotate the tail of `[1, rows, heads, dim]` F32 with `[rows, tail]`
 /// interleaved cosine/sine pairs. Round the completed result to BF16.
 #[allow(clippy::too_many_arguments)]
@@ -80,17 +132,7 @@ pub fn dispatch_deepseek41_rotate(
     output: &MlxBuffer,
     inverse: bool,
 ) -> Result<()> {
-    let [1, rows, heads, dim] = *input.shape() else {
-        return Err(error("expected [1, rows, heads, dim]"));
-    };
-    let [_, tail] = *phases.shape() else {
-        return Err(error("expected [rows, tail] phases"));
-    };
-    if rows == 0 || rows > u32::MAX as usize || heads == 0 || heads > HEADS
-        || dim > DIM || dim % 2 != 0 || tail == 0 || tail > dim || tail % 2 != 0
-    {
-        return Err(error("invalid rotary geometry"));
-    }
+    let [rows, heads, dim, tail] = rotary_geometry(input, phases)?;
     let src = validate(input, DType::F32, input.shape(), false)?;
     let table = validate(phases, DType::F32, &[rows, tail], false)?;
     let dst = validate(output, DType::BF16, input.shape(), true)?;

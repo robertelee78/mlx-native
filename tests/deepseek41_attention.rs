@@ -354,6 +354,41 @@ fn diagnostic_qk_retains_k_order_and_rotary_uses_supplied_phases() {
 }
 
 #[test]
+fn compact_rope_matches_full_rotation_across_rows_and_heads() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut q = buffer(&device, DType::BF16, &[1, 3, H, D]);
+    let mut x = buffer(&device, DType::F32, q.shape());
+    let y = buffer(&device, DType::BF16, q.shape());
+    for (i, v) in x.as_mut_slice::<f32>().unwrap().iter_mut().enumerate() {
+        *v = match i {
+            0 => -0.,
+            1 => f32::INFINITY,
+            510 => f32::NAN,
+            1022 => f32::NEG_INFINITY,
+            _ => (((i * 17) % 509) as f32 - 254.) / 128.,
+        };
+    }
+    for tail in [2, 64, D] {
+        let mut phases = buffer(&device, DType::F32, &[3, tail]);
+        for (i, pair) in phases.as_mut_slice::<f32>().unwrap().chunks_exact_mut(2).enumerate() {
+            let (s, c) = (i as f32 * 0.37).sin_cos();
+            pair.copy_from_slice(&[c, s]);
+        }
+        for (dst, &v) in q.as_mut_slice::<bf16>().unwrap().iter_mut().zip(x.as_slice::<f32>().unwrap()) {
+            *dst = bf16::from_f32(v);
+        }
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_rotate(&mut enc, &mut registry, &device, &x, &phases, &y, false).unwrap();
+        dispatch_deepseek41_rotate_tail_in_place(&mut enc, &mut registry, &device, &q, &phases).unwrap();
+        enc.commit_and_wait().unwrap();
+        for (&got, &expected) in q.as_slice::<bf16>().unwrap().iter().zip(y.as_slice::<bf16>().unwrap()) {
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
+    }
+}
+
+#[test]
 fn first_token_rounds_only_unnormalized_pv_weights_and_adds_sink_last() {
     let device = MlxDevice::new().unwrap();
     let mut case = Case::new(&device, 0, 1, 1);
@@ -451,5 +486,13 @@ fn malformed_views_geometry_and_aliases_fail_before_encoding() {
     reject(p, top, None, &wrong_type, &out);
     let unaligned = scratch.view_dtype(DType::U32).unwrap().slice_view(1, 1);
     reject(p, top, None, &unaligned, &out);
+    let alias = case.q.view_dtype(DType::F32).unwrap().slice_view(16, 128)
+        .with_shape(vec![2, 64]).unwrap();
+    for phases in [alias, buffer(&device, DType::F32, &[2, 63]), buffer(&device, DType::F32, &[1, 64])] {
+        assert!(dispatch_deepseek41_rotate_tail_in_place(
+            &mut enc, &mut registry, &device, &case.q, &phases,
+        )
+        .is_err());
+    }
     assert_eq!(registry.cached_count(), 0);
 }
