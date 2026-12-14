@@ -69,12 +69,12 @@ kernel void deepseek41_served_linear_pack_grouped(
     ds41_pack_weight(uint(src[i]) << 16, packed, failed, i, count, lane);
 }
 
-template<uint Packs, uint Width>
+template<uint Packs, uint Width, uint Capacity>
 inline void ds41_linear_accumulate(device const packed_float4 *x,
                                    thread const float4 (&weights)[Packs],
-                                   uint rows, thread float (&acc)[6]) {
+                                   uint rows, thread float (&acc)[Capacity]) {
     #pragma unroll
-    for (uint r = 0; r < 6; ++r) {
+    for (uint r = 0; r < Capacity; ++r) {
         if (r < rows) {
             float dot = 0.0f;
             #pragma unroll
@@ -88,10 +88,10 @@ inline void ds41_linear_accumulate(device const packed_float4 *x,
     }
 }
 
-template<uint Packs, uint Width, typename W>
+template<uint Packs, uint Width, typename W, uint Capacity>
 inline void ds41_linear_fragment(device const packed_float4 *x,
                                  device const W *w,
-                                 uint rows, thread float (&acc)[6]) {
+                                 uint rows, thread float (&acc)[Capacity]) {
     float4 weights[Packs];
     #pragma unroll
     for (uint p = 0; p < Packs; ++p) weights[p] = ds41_linear_unpack(w[p]);
@@ -100,7 +100,7 @@ inline void ds41_linear_fragment(device const packed_float4 *x,
 
 // Q-A and KV: twenty independent 256-element sums per column. The last
 // fold is serial in ascending K, not a second SIMD reduction.
-template<typename W, bool Narrow>
+template<typename W, bool Narrow, bool Single = false>
 kernel void ds41_linear_input(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
@@ -109,28 +109,30 @@ kernel void ds41_linear_input(
         uint column [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partial[6][20];
+    constexpr uint Capacity = Single ? 1 : 6;
+    const uint rows = Single ? 1 : dims.rows;
+    threadgroup float partial[Capacity][20];
     const uint tid = simd * 32 + lane;
-    float acc[6] = {};
+    float acc[Capacity] = {};
     if constexpr (sizeof(W) == 1) {
         const uint i = column * 5120 + tid * 8;
         const uint2 code = *reinterpret_cast<device const uint2 *>(w + i);
         const uint scale = w[dims.columns * 5120 + i / 32];
         const float4 weights[2] = {ds41_mx_unpack(as_type<uchar4>(code.x), scale),
                                    ds41_mx_unpack(as_type<uchar4>(code.y), scale)};
-        ds41_linear_accumulate<2, 5120>(x + tid * 2, weights, dims.rows, acc);
+        ds41_linear_accumulate<2, 5120>(x + tid * 2, weights, rows, acc);
     } else {
-        ds41_linear_fragment<2, 5120>(x + tid * 2, w + column * 1280 + tid * 2, dims.rows, acc);
+        ds41_linear_fragment<2, 5120>(x + tid * 2, w + column * 1280 + tid * 2, rows, acc);
     }
     #pragma unroll
-    for (uint r = 0; r < 6; ++r) {
-        if (r < dims.rows) {
+    for (uint r = 0; r < Capacity; ++r) {
+        if (r < rows) {
             const float sum = simd_sum(acc[r]);
             if (lane == 0) partial[r][simd] = sum;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < dims.rows) {
+    if (tid < rows) {
         float sum = 0.0f;
         for (uint i = 0; i < 20; ++i) sum += partial[tid][i];
         out[tid * dims.columns + column] = Narrow ? ds41_linear_round(sum) : sum;
@@ -199,7 +201,7 @@ kernel void deepseek41_served_linear_wide_control(
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
-template<typename W, uint Width, uint Lanes, bool MX = false>
+template<typename W, uint Width, uint Lanes, bool MX = false, bool Single = false>
 kernel void ds41_linear_striped(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
@@ -211,7 +213,9 @@ kernel void ds41_linear_striped(
     const uint tid = group * 128 + simd * 32 + lane;
     const uint column = tid / Lanes;
     const uint stripe = lane % Lanes;
-    float acc[6] = {};
+    constexpr uint Capacity = Single ? 1 : 6;
+    const uint rows = Single ? 1 : dims.rows;
+    float acc[Capacity] = {};
     w += column * (Width / 4);
     for (uint p = stripe * 4; p < Width / 4; p += Lanes * 4) {
         if constexpr (MX) {
@@ -224,14 +228,14 @@ kernel void ds41_linear_striped(
             #pragma unroll
             for (uint i = 0; i < 4; ++i)
                 weights[i] = ds41_mx_unpack(as_type<uchar4>(codes[i]), scale);
-            ds41_linear_accumulate<4, Width>(x + p, weights, dims.rows, acc);
+            ds41_linear_accumulate<4, Width>(x + p, weights, rows, acc);
         } else {
-            ds41_linear_fragment<4, Width>(x + p, w + p, dims.rows, acc);
+            ds41_linear_fragment<4, Width>(x + p, w + p, rows, acc);
         }
     }
     #pragma unroll
-    for (uint r = 0; r < 6; ++r) {
-        if (r < dims.rows) {
+    for (uint r = 0; r < Capacity; ++r) {
+        if (r < rows) {
             float sum = acc[r];
             if (Lanes == 16) {
                 #pragma unroll
@@ -261,3 +265,14 @@ template [[host_name("deepseek41_served_linear_query_mx")]]
 kernel decltype(ds41_linear_striped<uint, 1280, 16, true>) ds41_linear_striped<uint, 1280, 16, true>;
 template [[host_name("deepseek41_served_linear_output_mx")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true>) ds41_linear_striped<uint, 8192, 32, true>;
+
+// Plain decode needs only one live accumulator. Keep the same ordered
+// reductions as the dynamic multirow path, including the final BF16 store.
+template [[host_name("deepseek41_served_linear_input_mx_one")]]
+kernel decltype(ds41_linear_input<uchar, true, true>) ds41_linear_input<uchar, true, true>;
+template [[host_name("deepseek41_served_linear_query_mx_one")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, true>)
+    ds41_linear_striped<uint, 1280, 16, true, true>;
+template [[host_name("deepseek41_served_linear_output_mx_one")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, true>)
+    ds41_linear_striped<uint, 8192, 32, true, true>;
