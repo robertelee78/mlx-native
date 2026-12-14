@@ -41,6 +41,22 @@ Reach for **[candle](https://github.com/huggingface/candle)** instead if you nee
 
 **Active development, pre-1.0.** API may change between minor versions (`0.x.0 → 0.(x+1).0` signals breaking changes). Public functions and structs evolve as new model families are added. Patch versions (`0.x.y → 0.x.(y+1)`) are non-breaking.
 
+### Migrating to 0.29
+
+Exhaustive matches on `GgmlType` must now handle `NVFP4`. It is a storage
+type, not a dense or expert matmul capability. Use `gguf::inkling::ExpertCodec`
+to repack a row or `GgufFile::inkling_expert_rows` to decode a selected row.
+Do not substitute MXFP4 or cast a Rust enum discriminant to a GGUF type ID.
+
+The single-file `inkling2_loop` profile requires the explicit
+`gguf::inkling::ENCODING_KEY` and `ENCODING` pair. NVFP4 (wire 40) stores
+64 lanes per 36 bytes; each `.weight` needs F32 `.amax` and `.scale` vectors
+and a one-element `.outer_scale_denominator`. The direct scale must match
+the per-expert F32 quotient bit for bit. In this profile wire 43 denotes
+32-lane MXFP8 only, without outer companions. Header admission checks layout;
+row reads validate factors and the requested payload. These are not generic
+unmarked GGUF encodings.
+
 ### Migrating to 0.28
 
 IQ3_XXS and IQ2_S add CPU decoding and expert-routed GPU operations, not dense
