@@ -2052,8 +2052,9 @@ impl<'a> GraphSession<'a> {
     ///
     /// Checks if the next dispatch (with the given read and write buffers)
     /// actually conflicts with any dispatch in the current concurrent group.
-    /// If yes, emits a Metal barrier and resets the tracker. If no, the
-    /// barrier is elided and the dispatch can run concurrently.
+    /// If yes, ensure there is a Metal barrier and reset the tracker. A
+    /// trailing native barrier already separates the two groups. Otherwise
+    /// independent work can run concurrently.
     #[inline]
     pub fn barrier_between(&mut self, reads: &[&MlxBuffer], writes: &[&MlxBuffer]) {
         // ADR-040 §25 — gated host-encode profiling (HF2Q_BARRIER_NS=1): time the
@@ -2092,7 +2093,7 @@ impl<'a> GraphSession<'a> {
                 let idx = (self.dispatch_in_group as usize).min(self.group_sizes.len()) - 1;
                 self.group_sizes[idx] += 1;
             }
-            self.encoder.memory_barrier();
+            self.encoder.fence_graph_conflict();
             self.tracker.reset();
             self.barrier_count += 1;
             self.dispatch_in_group = 0;
@@ -2167,7 +2168,8 @@ impl<'a> GraphSession<'a> {
         self.tracker.add(reads, writes);
     }
 
-    /// Return the number of barriers inserted so far in this session.
+    /// Number of logical group boundaries, including those satisfied by an
+    /// adjacent native-op barrier. `crate::barrier_count()` counts Metal calls.
     #[inline]
     pub fn barrier_count(&self) -> u32 {
         self.barrier_count
