@@ -23,6 +23,32 @@ inline float4 unpack(uint code, uchar scale) {
 template<uint R, typename W>
 inline void vector_head(device const packed_float4 *x, device const W *w,
                         device const uchar *scales, uint stride, uint lane, threadgroup float *part) {
+    if constexpr (R == 1 && sizeof(W) == 4) {
+        // One input fragment serves all eight columns. Fetch four aligned
+        // fragments before consuming them, retaining the per-column dot order.
+        float4 input[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) input[i] = float4(x[4 * lane + i]);
+        for (uint c = 0; c < 8; c += 4) {
+            uint4 codes[4];
+            uchar scale[4];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint p = (c + j) * stride + 4 * lane;
+                codes[j] = *reinterpret_cast<device const uint4 *>(w + p);
+                scale[j] = scales[p / 8];
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                float v = dot(input[0], unpack(codes[j].x, scale[j]));
+                #pragma unroll
+                for (uint i = 1; i < 4; ++i) v += dot(input[i], unpack(codes[j][i], scale[j]));
+                const float sum = simd_sum(v);
+                if (lane == c + j) part[c + j] = sum;
+            }
+        }
+        return;
+    }
     // Reuse each weight across all accepted and speculative rows. Stream
     // the much smaller input in pairs instead of keeping six rows live.
     for (uint c = 0; c < 8; ++c) {

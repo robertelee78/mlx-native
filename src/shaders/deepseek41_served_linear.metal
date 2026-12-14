@@ -244,18 +244,30 @@ kernel void ds41_linear_striped(
     const uint rows = Single ? 1 : dims.rows;
     float acc[Capacity] = {};
     w += column * (Width / 4);
-    for (uint p = stripe * 4; p < Width / 4; p += Lanes * 4) {
+    // A single O-B column has sixteen independent packed loads per
+    // lane. Issue four at a time without regrouping any dot products.
+    constexpr uint Ahead = MX && Single && Width == 8192 ? 4 : 1;
+    static_assert(Width % (Lanes * 16 * Ahead) == 0, "incomplete stripe");
+    for (uint p = stripe * 4; p < Width / 4; p += Lanes * 4 * Ahead) {
         if constexpr (MX) {
             const device uchar *scales = reinterpret_cast<device const uchar *>(
-                w + (dims.columns - column) * (Width / 4));
-            const uint scale = scales[column * (Width / 32) + p / 8];
-            // The opaque packed allocation and each 16-code fragment are aligned.
-            const uint4 codes = *reinterpret_cast<device const uint4 *>(w + p);
-            float4 weights[4];
+                w + (dims.columns - column) * (Width / 4)) + column * (Width / 32);
+            uint4 codes[Ahead];
+            uint scale[Ahead];
             #pragma unroll
-            for (uint i = 0; i < 4; ++i)
-                weights[i] = ds41_mx_unpack(as_type<uchar4>(codes[i]), scale);
-            ds41_linear_accumulate<4, Width>(x + p, weights, rows, acc);
+            for (uint j = 0; j < Ahead; ++j) {
+                const uint offset = p + j * Lanes * 4;
+                codes[j] = *reinterpret_cast<device const uint4 *>(w + offset);
+                scale[j] = scales[offset / 8];
+            }
+            #pragma unroll
+            for (uint j = 0; j < Ahead; ++j) {
+                float4 weights[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    weights[i] = ds41_mx_unpack(as_type<uchar4>(codes[j][i]), scale[j]);
+                ds41_linear_accumulate<4, Width>(x + p + j * Lanes * 4, weights, rows, acc);
+            }
         } else {
             ds41_linear_fragment<4, Width>(x + p, w + p, rows, acc);
         }
