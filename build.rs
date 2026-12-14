@@ -213,6 +213,7 @@ fn main() {
             || stem == "deepseek41_moe_routing"
             || stem == "deepseek41_projection"
             || stem == "deepseek41_rms"
+            || stem == "grouped_delta"
         {
             command.args([
                 "-fno-fast-math",
