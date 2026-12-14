@@ -4,7 +4,7 @@
 use half::bf16;
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_served,
-    DeepSeek41IndexerParams,
+    dispatch_deepseek41_served_index_radix, DeepSeek41IndexerParams,
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -78,11 +78,27 @@ impl Case {
             offset: OFFSET,
         };
         let mut enc = device.command_encoder().unwrap();
-        dispatch_deepseek41_indexer_into_served(
-            &mut enc, registry, device, &q, &kv, &weights, &scores, &workspace, &output, STRIDE,
-            COLUMN, &params,
-        )
-        .unwrap();
+        if r > 256 {
+            dispatch_deepseek41_served_index_radix(
+                &mut enc, registry, device, &q, &kv, &weights, &scores, &output, STRIDE, COLUMN,
+                &params,
+            )
+            .unwrap();
+        } else {
+            if r < 128 {
+                let error = dispatch_deepseek41_served_index_radix(
+                    &mut enc, registry, device, &q, &kv, &weights, &scores, &output, STRIDE, COLUMN,
+                    &params,
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("at least 128 queries"));
+            }
+            dispatch_deepseek41_indexer_into_served(
+                &mut enc, registry, device, &q, &kv, &weights, &scores, &workspace, &output, STRIDE,
+                COLUMN, &params,
+            )
+            .unwrap();
+        }
         enc.commit_and_wait().unwrap();
 
         let scores = scores.as_slice::<f32>().unwrap();
@@ -169,8 +185,11 @@ fn f32_cutoff_survives_causal_mask_and_cross_block_selection() {
         (1, 16411, 32771),
         (6, 1031, 2044),
         (17, 1031, 2044),
+        (127, 1031, 1935),
         (128, 1031, 1934),
         (256, 8193, 16130),
+        (463, 1031, 1599),
+        (512, 1031, 1550),
     ] {
         let mut c = Case::new(1, rows, keys, start, 2);
         let residual = 1. / 1024.;

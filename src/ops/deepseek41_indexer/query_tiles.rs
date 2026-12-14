@@ -124,9 +124,9 @@ pub(super) fn validate_writable(file_backed: bool, cpu_writable: bool) -> Result
     Ok(())
 }
 
-pub(super) fn no_alias(ranges: &[(usize, usize); 6]) -> Result<()> {
+pub(super) fn no_alias(ranges: &[(usize, usize)]) -> Result<()> {
     // Read-only q/KV/weights may overlap; all writable ranges must be disjoint.
-    for a in 3..6 {
+    for a in 3..ranges.len() {
         for b in 0..a {
             if ranges[a].0 < ranges[b].1 && ranges[b].0 < ranges[a].1 {
                 return Err(invalid("writable range aliases another argument"));

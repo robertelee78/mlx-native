@@ -257,7 +257,7 @@ pub fn dispatch_deepseek41_indexer_into(
         kv,
         weights,
         scratch,
-        topk_scratch,
+        Some(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
@@ -297,7 +297,7 @@ pub fn dispatch_deepseek41_indexer_into_bf16(
         kv,
         weights,
         scratch,
-        topk_scratch,
+        Some(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
@@ -341,12 +341,46 @@ pub fn dispatch_deepseek41_indexer_into_served(
         kv,
         weights,
         scratch,
-        topk_scratch,
+        Some(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
         params,
         kernel,
+    )
+}
+
+/// Served prefill with causal radix selection and no merge workspace.
+/// Same scores and strided output as [`dispatch_deepseek41_indexer_into_served`].
+/// At least 128 queries are required, including on the final tile.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_index_radix(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    output_row_stride: usize,
+    output_column_offset: usize,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        None,
+        output,
+        output_row_stride,
+        output_column_offset,
+        params,
+        DEEPSEEK41_SERVED_INDEX_PREFILL,
     )
 }
 
@@ -379,7 +413,7 @@ pub fn dispatch_deepseek41_indexer_into_mma(
         kv,
         weights,
         scratch,
-        topk_scratch,
+        Some(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
@@ -397,7 +431,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     kv: &MlxBuffer,
     weights: &MlxBuffer,
     scratch: &MlxBuffer,
-    topk_scratch: &MlxBuffer,
+    topk_scratch: Option<&MlxBuffer>,
     output: &MlxBuffer,
     output_row_stride: usize,
     output_column_offset: usize,
@@ -459,12 +493,14 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         .ok_or_else(|| {
             MlxError::InvalidArgument("deepseek41_indexer: top-k row stride overflows".into())
         })?;
-    validate_buffer(
-        topk_scratch,
-        "topk_scratch",
-        DType::I32,
-        &[batch, queries, 2 * scratch_row_stride],
-    )?;
+    if let Some(banks) = topk_scratch {
+        validate_buffer(
+            banks,
+            "topk_scratch",
+            DType::I32,
+            &[batch, queries, 2 * scratch_row_stride],
+        )?;
+    }
     validate_buffer(
         output,
         "output",
@@ -472,23 +508,41 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         &[batch, queries, output_row_stride],
     )?;
 
-    for writable in [scratch, topk_scratch, output] {
+    for writable in [scratch, output].into_iter().chain(topk_scratch) {
         query_tiles::validate_writable(writable.is_file_backed(), writable.is_cpu_writable())?;
     }
-    query_tiles::no_alias(&[
+    let mut ranges = [
         query_tiles::physical_range(q)?,
         query_tiles::physical_range(kv)?,
         query_tiles::physical_range(weights)?,
         query_tiles::physical_range(scratch)?,
-        query_tiles::physical_range(topk_scratch)?,
         query_tiles::physical_range(output)?,
-    ])?;
+        (0, 0),
+    ];
+    if let Some(banks) = topk_scratch {
+        ranges[5] = query_tiles::physical_range(banks)?;
+        query_tiles::no_alias(&ranges)?;
+    } else {
+        query_tiles::no_alias(&ranges[..5])?;
+    }
 
     let metal = device.metal_device();
     let served = matches!(
         score_kernel,
         DEEPSEEK41_SERVED_INDEX_DECODE | DEEPSEEK41_SERVED_INDEX_PREFILL
     );
+    let bulk = score_kernel == DEEPSEEK41_SERVED_INDEX_PREFILL && queries >= 128;
+    let short =
+        score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (16384..=131072).contains(&kv_len);
+    let merge = if bulk || short {
+        None
+    } else {
+        Some(topk_scratch.ok_or_else(|| {
+            MlxError::InvalidArgument(
+                "deepseek41_indexer: bank-free prefill requires at least 128 queries".into(),
+            )
+        })?)
+    };
     if served && !metal.name().starts_with("Apple M5") {
         return Err(MlxError::InvalidArgument(
             "deepseek41_indexer: served scores require M5 tensor register layout".into(),
@@ -592,7 +646,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     // Bulk rows amortize streaming radix. For short decode, use a single
     // register group when the complete row fits; keep the merge schedule
     // outside the measured range. Both paths leave the original scores live.
-    if served && (queries >= 128 || (queries <= 6 && (16384..=131072).contains(&kv_len))) {
+    let Some(topk_scratch) = merge else {
         if encoder.is_capturing() {
             encoder.set_pending_buffer_ranges(vec![buffer_range(scratch)], vec![buffer_range(output)]);
         }
@@ -605,7 +659,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             [output_layout.row_stride, output_layout.column_offset],
             params,
         );
-    }
+    };
 
     let plan = DeepSeek41IndexerTopKPlan {
         block_threads: TOPK_BLOCK_THREADS as u32,
