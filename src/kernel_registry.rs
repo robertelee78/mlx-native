@@ -142,6 +142,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_projection_")
         || name.starts_with("deepseek41_rms_")
         || name.starts_with("deepseek41_vision_")
+        || name.starts_with("inkling_state_")
 }
 
 /// Op `register` functions whose sources the constructor installs as
@@ -1948,6 +1949,9 @@ impl KernelRegistry {
         sources.insert("deepseek_tail_rope_bf16".into(), deepseek_rope_src);
         let sdpa_decode_src: &'static str = include_str!("shaders/sdpa_decode.metal");
         sources.insert("sdpa_decode".into(), sdpa_decode_src);
+        for kernel in crate::ops::inkling_state::KERNELS {
+            sources.insert((*kernel).into(), crate::ops::inkling_state::SOURCE);
+        }
 
         let mut registry = Self {
             ggml_routing_policy: None,

@@ -196,3 +196,4 @@ pub mod im2col_2d_3ch;
 
 /// Explicit actual-kernel MoE selection boundary diagnostics; never enabled by default.
 pub mod routing_selection_witness;
+pub mod inkling_state;
