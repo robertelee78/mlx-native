@@ -20,6 +20,9 @@ const QUERY_MX: &str = "deepseek41_served_linear_query_mx";
 const OUTPUT_MX: &str = "deepseek41_served_linear_output_mx";
 const PACK_GROUPED: &str = "deepseek41_served_linear_pack_grouped";
 const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
+const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
+const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
+const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
 
 pub const DEEPSEEK41_SERVED_LINEAR_KERNELS: [&str; 3] = [INPUT, QUERY, OUTPUT];
 pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str =
@@ -37,6 +40,9 @@ pub fn register(registry: &mut KernelRegistry) {
         INPUT_MX,
         QUERY_MX,
         OUTPUT_MX,
+        INPUT_ONE,
+        QUERY_ONE,
+        OUTPUT_ONE,
     ]) {
         registry.register_source(name, DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE);
     }
@@ -232,9 +238,9 @@ fn project(
         ));
     }
     let (name, columns, threads) = match (mode, k, n) {
-        (Decode, 1280, 32768) => (QUERY_MX, 8, 128),
-        (Decode, 8192, 5120) => (OUTPUT_MX, 4, 128),
-        (Decode, 5120, 1280 | 512) => (INPUT_MX, 1, 640),
+        (Decode, 1280, 32768) => (if rows == 1 { QUERY_ONE } else { QUERY_MX }, 8, 128),
+        (Decode, 8192, 5120) => (if rows == 1 { OUTPUT_ONE } else { OUTPUT_MX }, 4, 128),
+        (Decode, 5120, 1280 | 512) => (if rows == 1 { INPUT_ONE } else { INPUT_MX }, 1, 640),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
         (Control(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),
         (Control(true), 5120, 32 | 512) => (CONTROL, 1, 640),
