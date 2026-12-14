@@ -254,17 +254,32 @@ kernel decltype(served_tiled_experts<false, packed_bfloat4>)
     served_tiled_experts<false, packed_bfloat4>;
 
 namespace flash_decode_experts {
-// The scale belongs to the entire 32-term dot, not its individual terms.
+// The 17-byte stride requires byte-aligned device loads. Stage the four
+// words once so the low and high nibbles share the same register values.
+struct RoutedBlock {
+    uint4 codes;
+    uint exponent;
+};
 
+inline RoutedBlock load_routed_block(device const uchar *block) {
+    RoutedBlock value;
+    value.exponent = block[0];
+    const auto words = reinterpret_cast<device const packed_uchar4 *>(block + 1);
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) value.codes[j] = as_type<uint>(uchar4(words[j]));
+    return value;
+}
+
+// The scale belongs to the entire 32-term dot, not its individual terms.
 template<typename X>
-inline float packed_dot(device const uchar *block, device const X *x, float sum) {
-    uint e = block[0];
+inline float packed_dot(RoutedBlock block, device const X *x, float sum) {
+    const uint e = block.exponent;
     float scale = as_type<float>(e ? e << 23 : 0x00400000u);
-    const auto q = reinterpret_cast<device const packed_uchar4 *>(block + 1);
     float group = 0;
 #pragma unroll
     for (uint j = 0; j < 8; ++j) {
-        const ushort4 bits = (ushort4(q[j % 4]) >> (j < 4 ? 0 : 4)) & ushort4(15);
+        const uchar4 codes = as_type<uchar4>(block.codes[j % 4]);
+        const ushort4 bits = (ushort4(codes) >> (j < 4 ? 0 : 4)) & ushort4(15);
         const float4 w = expert_codes(bits);
         float4 v;
         if constexpr (sizeof(X) == 2) {
@@ -409,8 +424,10 @@ kernel void ds41_decode_gate_up(
     const ulong row = ulong(min(id, experts - 1) * d + col) * (h / 32);
     float g = 0, u = 0;
     for (uint i = lane; i < h / 32; i += 32) {
-        g = packed_dot(gate + (row + i) * 17, x + 32 * i, g);
-        u = packed_dot(up + (row + i) * 17, x + 32 * i, u);
+        const auto g_block = load_routed_block(gate + (row + i) * 17);
+        const auto u_block = load_routed_block(up + (row + i) * 17);
+        g = packed_dot(g_block, x + 32 * i, g);
+        u = packed_dot(u_block, x + 32 * i, u);
     }
     g = simd_sum(g);
     u = simd_sum(u);
@@ -443,7 +460,7 @@ kernel void ds41_decode_down(
         const uint id = ids[token * 6 + slot];
         const ulong row = ulong(min(id, experts - 1) * h + col) * (d / 32);
         for (uint i = lane / 4; i < (d / 32); i += 8)
-            partial = packed_dot(down + (row + i) * 17, x + 32 * i, partial);
+            partial = packed_dot(load_routed_block(down + (row + i) * 17), x + 32 * i, partial);
         if (id >= experts) partial = NAN;
     } else {
         for (uint i = lane / 4; i < (d / 32); i += 8) {
