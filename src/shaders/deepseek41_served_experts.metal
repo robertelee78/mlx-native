@@ -121,6 +121,9 @@ kernel decltype(served_experts<true, packed_bfloat4, bfloat>)
     served_experts<true, packed_bfloat4, bfloat>;
 template [[host_name("deepseek41_served_dense_direct_compact_down")]]
 kernel decltype(served_experts<false, packed_bfloat4>) served_experts<false, packed_bfloat4>;
+template [[host_name("deepseek41_served_dense_direct_compact_down_bf16")]]
+kernel decltype(served_experts<false, packed_bfloat4, bfloat>)
+    served_experts<false, packed_bfloat4, bfloat>;
 
 // K128 by 64 columns: gate/up or the left/right halves of down. Each
 // of the eight SIMD groups loads eight columns (one GGUF block per lane).
@@ -236,8 +239,8 @@ kernel void served_tiled_experts(
         if constexpr (Gate) {
             output[dst] = Y(served_activation(sums[0][i], sums[1][i], scores[id]));
         } else {
-            output[dst] = sums[0][i];
-            output[dst + 32] = sums[1][i];
+            output[dst] = Y(sums[0][i]);
+            output[dst + 32] = Y(sums[1][i]);
         }
     }
 }
@@ -252,6 +255,9 @@ kernel decltype(served_tiled_experts<true, packed_bfloat4, bfloat>)
 template [[host_name("deepseek41_served_dense_compact_down")]]
 kernel decltype(served_tiled_experts<false, packed_bfloat4>)
     served_tiled_experts<false, packed_bfloat4>;
+template [[host_name("deepseek41_served_dense_compact_down_bf16")]]
+kernel decltype(served_tiled_experts<false, packed_bfloat4, bfloat>)
+    served_tiled_experts<false, packed_bfloat4, bfloat>;
 
 namespace flash_decode_experts {
 // The scale belongs to the entire 32-term dot, not its individual terms.
