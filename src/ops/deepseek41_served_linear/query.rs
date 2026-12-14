@@ -94,6 +94,13 @@ pub fn dispatch(
         );
     }
     let dims = [1u32, 512];
+    // One KV group, then 16 Q columns per group on Ultra. Cover all
+    // 32,768 columns in one pass instead of striding through eight stripes.
+    let query_groups = if device.name() == "Apple M5 Ultra" {
+        32768 / 16
+    } else {
+        256
+    };
     encoder.encode_threadgroups_with_args(
         registry.get_pipeline(HEADS_ONE, metal)?,
         &[
@@ -109,7 +116,7 @@ pub fn dispatch(
             (9, KernelArg::Bytes(as_bytes(&dims))),
             (10, KernelArg::Bytes(as_bytes(&epsilon))),
         ],
-        MTLSize::new(257, 1, 1),
+        MTLSize::new(1 + query_groups, 1, 1),
         MTLSize::new(256, 1, 1),
     );
     encoder.memory_barrier();
