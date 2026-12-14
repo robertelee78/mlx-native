@@ -23,6 +23,23 @@ fn e4(x: u8) -> f32 {
         (1. + m / 8.) * 2f32.powi(e - 7)
     }
 }
+
+// The ordered contract rounds twice at the edges of the normal range.
+// Derive that range from the operand binades, not a rounded product.
+pub(super) fn ordered_mac(x: f32, w: f32, acc: f32) -> f32 {
+    let exponent = |v: f32| ((v.abs().to_bits() >> 23) as i32) - 127;
+    let fused = x.mul_add(w, acc);
+    if acc.is_subnormal()
+        || (x != 0. && w != 0.
+            && (x.is_subnormal() || w.is_subnormal() || exponent(x) + exponent(w) < -126))
+        || (acc != 0. && fused.abs() < f32::MIN_POSITIVE)
+    {
+        x * w + acc
+    } else {
+        fused
+    }
+}
+
 impl Source {
     fn new(nv: bool, k: usize, seed: usize, factor: f32) -> Self {
         let mut x = (seed as u32 + 1) * 71;
@@ -75,6 +92,23 @@ impl Source {
             }
         }
         bf16::from_f32(partial[0])
+    }
+    fn ordered_dot(&self, nv: bool, k: usize, x: &Self) -> bf16 {
+        let mut sum = 0f32;
+        for start in (0..k).step_by(2048) {
+            let mut lanes = [0f32; 64];
+            for j in start..k.min(start + 2048) {
+                let acc = &mut lanes[(j - start) % 64];
+                *acc = ordered_mac(x.value(nv, j), self.value(nv, j), *acc);
+            }
+            for width in [32, 16, 8, 4] {
+                for i in 0..width {
+                    lanes[i] += lanes[i + width];
+                }
+            }
+            sum += ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3];
+        }
+        bf16::from_f32(sum)
     }
 }
 
@@ -231,7 +265,7 @@ impl Case {
             status,
         }
     }
-    fn encode(&self, d: &MlxDevice, e: &mut CommandEncoder, r: &mut KernelRegistry) {
+    fn encode(&self, d: &MlxDevice, e: &mut CommandEncoder, r: &mut KernelRegistry, ordered: bool) {
         let bank = self.first.packed();
         let projection = if let Some(up) = &self.up {
             Projection::W13Split {
@@ -248,33 +282,47 @@ impl Case {
         } else {
             Routing::Top8(&self.ids)
         };
-        self.batch
-            .dispatch_project(
-                e,
-                r,
-                d,
-                projection,
-                &BANK,
-                route,
-                Activation {
-                    codes: &self.codes,
-                    scales: &self.scales,
-                    outer: self.outer.as_ref(),
-                },
-                &self.out,
-                &self.status,
-            )
-            .unwrap();
+        let dispatch = if ordered {
+            Batch::dispatch_ordered_project
+        } else {
+            Batch::dispatch_project
+        };
+        dispatch(
+            &self.batch,
+            e,
+            r,
+            d,
+            projection,
+            &BANK,
+            route,
+            Activation {
+                codes: &self.codes,
+                scales: &self.scales,
+                outer: self.outer.as_ref(),
+            },
+            &self.out,
+            &self.status,
+        )
+        .unwrap();
     }
-    fn check(&self, r: &KernelRegistry) {
-        let name = match (self.nv, self.live.len() == 1) {
-            (true, true) => "inkling_expert_nvfp4_mv",
-            (true, false) => "inkling_expert_nvfp4_mm",
-            (false, true) => "inkling_expert_mxfp8_mv",
-            (false, false) => "inkling_expert_mxfp8_mm",
+    fn check(&self, r: &KernelRegistry, ordered: bool) {
+        let name = match (ordered, self.nv, self.live.len() == 1) {
+            (false, true, true) => "inkling_expert_nvfp4_mv",
+            (false, true, false) => "inkling_expert_nvfp4_mm",
+            (false, false, true) => "inkling_expert_mxfp8_mv",
+            (false, false, false) => "inkling_expert_mxfp8_mm",
+            (true, true, true) => "inkling_expert_nvfp4_ordered_mv",
+            (true, true, false) => "inkling_expert_nvfp4_ordered_mm",
+            (true, false, true) => "inkling_expert_mxfp8_ordered_mv",
+            (true, false, false) => "inkling_expert_mxfp8_ordered_mm",
         };
         origin(r, name);
         assert_eq!(u(&self.status), &[0], "{name}");
+        let oracle = if ordered {
+            Source::ordered_dot
+        } else {
+            Source::dot
+        };
         for (row, &live) in self.live.iter().enumerate() {
             let mut order = [127; 8];
             if self.slots == 8 {
@@ -292,7 +340,7 @@ impl Case {
                 let input = &self.inputs[if self.k == N { row } else { slot }];
                 let dot = |plane: &Plane| {
                     std::array::from_fn::<_, PATTERNS, _>(|j| {
-                        plane.source[p * PATTERNS + j].dot(self.nv, self.k, input)
+                        oracle(&plane.source[p * PATTERNS + j], self.nv, self.k, input)
                     })
                 };
                 let first = dot(&self.first);
@@ -334,9 +382,32 @@ fn packed_matrices_decode_four_lane_verify_and_prefill() {
             ] {
                 let case = Case::new(&d, nv, k, split, stride, valid, slots);
                 let mut e = d.command_encoder().unwrap();
-                case.encode(&d, &mut e, &mut r);
+                case.encode(&d, &mut e, &mut r, false);
                 e.commit_and_wait().unwrap();
-                case.check(&r);
+                case.check(&r, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_packed_matrices_match_logical_rows_and_masked_tiles() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for nv in [true, false] {
+        for k in [N, N / 2] {
+            // Six rows cross a lane boundary and end in a partial four-row tile.
+            for (stride, valid, slots, split) in [
+                (1, &[1][..], 1, false),
+                (1, &[1][..], 8, k == N),
+                (3, &[1, 2][..], 1, k == N),
+                (3, &[1, 2][..], 8, false),
+            ] {
+                let case = Case::new(&d, nv, k, split, stride, valid, slots);
+                let mut e = d.command_encoder().unwrap();
+                case.encode(&d, &mut e, &mut r, true);
+                e.commit_and_wait().unwrap();
+                case.check(&r, true);
             }
         }
     }
@@ -347,15 +418,22 @@ fn packed_matrices_decode_four_lane_verify_and_prefill() {
 fn projection_cost() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
+    for ordered in [false, true] {
+        eprintln!("ordered={ordered}");
+        measure_projection(&d, &mut r, ordered);
+    }
+}
+
+fn measure_projection(d: &MlxDevice, r: &mut KernelRegistry, ordered: bool) {
     for nv in [true, false] {
         for k in [N, N / 2] {
             let begin = Instant::now();
-            let case = Case::new(&d, nv, k, false, 1, &[1], 8);
+            let case = Case::new(d, nv, k, false, 1, &[1], 8);
             let prep = begin.elapsed();
             let mut warm = d.command_encoder().unwrap();
-            case.encode(&d, &mut warm, &mut r);
+            case.encode(d, &mut warm, r, ordered);
             warm.commit_and_wait().unwrap();
-            case.check(&r);
+            case.check(r, ordered);
             let weights = case.first.bytes();
             let activations = case.codes.data_byte_len()
                 + case.scales.data_byte_len()
@@ -371,7 +449,7 @@ fn projection_cost() {
                 );
                 let start = Instant::now();
                 let mut e = d.command_encoder().unwrap();
-                case.encode(&d, &mut e, &mut r);
+                case.encode(d, &mut e, r, ordered);
                 let (a, b) = e.commit_wait_with_gpu_time().unwrap();
                 wall[i] = start.elapsed().as_secs_f64() * 1e6;
                 gpu[i] = (b - a) * 1e6;
