@@ -14,8 +14,10 @@ use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::kernel_registry::KernelRegistry;
 
-pub static DEEPSEEK41_ACTIVATION_QUANT_SHADER_SOURCE: &str =
-    include_str!("../shaders/deepseek41_activation_quant.metal");
+pub static DEEPSEEK41_ACTIVATION_QUANT_SHADER_SOURCE: &str = concat!(
+    include_str!("../shaders/deepseek41_activation_quant.h"),
+    include_str!("../shaders/deepseek41_activation_quant.metal")
+);
 
 /// The three distinct activation contracts; no rotation is applied by any.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
