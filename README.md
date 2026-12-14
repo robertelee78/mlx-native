@@ -57,6 +57,18 @@ the per-expert F32 quotient bit for bit. In this profile wire 43 denotes
 row reads validate factors and the requested payload. These are not generic
 unmarked GGUF encodings.
 
+0.29.1 adds three independent Metal operation families. Retain all buffers and
+plans through completion and publish only the committed cache rows.
+
+- `ops::grouped_delta` handles four-stream residual mixing, embedding gates
+  and consecutive-head DeltaNet. Supply disjoint state generations and insert
+  a barrier between dependent calls.
+- `ops::qsa` uses a per-batch `QsaPlan` for ratio-four sparse attention.
+  Keep pooled indexer keys separate from the attention KV cache.
+- `ops::inkling_state` handles relative attention, convolution and depth/message
+  updates. Allocate a distinct `VisitCache` per logical visit, even when weights
+  are shared. Both this module and `ops::qsa` include output barriers.
+
 ### Migrating to 0.28
 
 IQ3_XXS and IQ2_S add CPU decoding and expert-routed GPU operations, not dense
