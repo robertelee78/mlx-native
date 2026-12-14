@@ -80,9 +80,10 @@ template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_de
 // Compact inputs are wide, single-partition BF16 products. Pair consecutive
 // K16 fragments in registers, but keep the original F32 accumulation order.
 // Every SIMD reaches the K256 rendezvous, including the last partial row tile.
-kernel void deepseek41_served_dense_compact(
+template <typename T>
+kernel void served_dense_compact(
     constant ServedDense &p [[buffer(0)]], device const packed_bfloat4 *x [[buffer(1)]],
-    device const packed_bfloat4 *w [[buffer(2)]], device float *y [[buffer(3)]],
+    device const packed_bfloat4 *w [[buffer(2)]], device T *y [[buffer(3)]],
     uint3 tile [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     constexpr auto desc = matmul2d_descriptor(32, 32, 16, false, true, true,
@@ -153,9 +154,12 @@ kernel void deepseek41_served_dense_compact(
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         const auto pos = acc.get_multidimensional_index(i);
         const uint row = first + pos[1];
-        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = float(bfloat(sums[i]));
+        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(sums[i]));
     }
 }
+
+template [[host_name("deepseek41_served_dense_compact")]] kernel decltype(served_dense_compact<float>) served_dense_compact<float>;
+template [[host_name("deepseek41_served_dense_compact_bf16")]] kernel decltype(served_dense_compact<bfloat>) served_dense_compact<bfloat>;
 
 // Short quantized products distribute successive 128-channel stripes to
 // eight SIMD groups. Each K16 fragment gathers four channels from each

@@ -34,6 +34,24 @@ kernel void deepseek41_attention_rotate_bf16(
     output[index + 1] = bfloat(fma(x, s, y * c));
 }
 
+// BF16 projection already wrote the prefix. One thread owns each tail pair.
+kernel void deepseek41_attention_rotate_tail(
+        device bfloat *input [[buffer(0)]],
+        device const float *phases [[buffer(1)]],
+        constant uint4 &p [[buffer(2)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint heads = p.x, dim = p.y, tail = p.z;
+    const uint col = 2 * tid;
+    const ulong index = (ulong(group.y) * heads + group.x) * dim + (dim - tail) + col;
+    const float x = input[index], y = input[index + 1];
+    const ulong offset = ulong(group.y) * tail + col;
+    const float c = phases[offset];
+    const float s = phases[offset + 1];
+    input[index] = bfloat(fma(x, c, -y * s));
+    input[index + 1] = bfloat(fma(x, s, y * c));
+}
+
 struct DeepSeek41AttentionParams {
     uint start_pos, window_offset, compressed_offset, ratio;
     uint draft_visible, rows;
