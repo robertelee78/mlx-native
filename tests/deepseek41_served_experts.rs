@@ -104,12 +104,13 @@ fn sub_half_activations_survive_ragged_expert_tiles_and_bad_maps_poison() {
 
 #[test]
 fn decode_combines_raw_products_before_rounding_and_preserves_faults() {
-    check_combined_decode(DType::F32);
-    check_combined_decode(DType::BF16);
-    check_combined_decode(DType::U8);
+    check_combined_decode(DType::F32, DType::F32);
+    check_combined_decode(DType::BF16, DType::F32);
+    check_combined_decode(DType::U8, DType::F32);
+    check_combined_decode(DType::U8, DType::BF16);
 }
 
-fn check_combined_decode(dtype: DType) {
+fn check_combined_decode(dtype: DType, storage: DType) {
     use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
     use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
         dispatch_deepseek41_served_decode_experts, SharedWeights,
@@ -149,7 +150,7 @@ fn check_combined_decode(dtype: DType) {
     let mut dense = vec![0f32; n * h];
     dense[0] = 1.;
     dense[32 * h] = 1.;
-    let shared = |shape, values: &[f32]| match dtype {
+    let upload_as = |dtype, shape, values: &[f32]| match dtype {
         DType::F32 => upload(&d, dtype, shape, values),
         DType::U8 => upload(&d, DType::F32, shape, values),
         DType::BF16 => {
@@ -161,13 +162,13 @@ fn check_combined_decode(dtype: DType) {
     // Give all three final blocks different exponents. A swapped gate/up
     // or a scale read from block zero must change the penultimate output.
     dense[n * h - 1] = 2.;
-    let sg = shared(vec![n, h], &dense);
+    let sg = upload_as(dtype, vec![n, h], &dense);
     dense[n * h - 1] = -4.;
-    let su = shared(vec![n, h], &dense);
+    let su = upload_as(dtype, vec![n, h], &dense);
     dense.fill(0.);
     dense[(h - 1) * n] = -1.;
     dense[(h - 2) * n + n - 1] = 0.25;
-    let sd = shared(vec![h, n], &dense);
+    let sd = upload_as(dtype, vec![h, n], &dense);
     let (gate, up, down_shared);
     let weights = if dtype == DType::U8 {
         let mut pack = |w| {
@@ -189,34 +190,40 @@ fn check_combined_decode(dtype: DType) {
             source[i * h] = (i + 1) as f32;
             source[i * h + h - 1] = 0.5;
         }
-        let x = upload(&d, DType::F32, vec![m, h], &source);
+        let x = upload_as(storage, vec![m, h], &source);
         let mut order: Vec<u32> = (0..m * 6).map(|i| ((i + i / 6) % 6) as u32).collect();
         let scores = upload(&d, DType::F32, vec![m * 6], &vec![1f32; m * 6]);
-        let a = upload(&d, DType::F32, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);
+        let a = upload_as(storage, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);
         let y = upload(&d, DType::F32, vec![m, h], &vec![f32::NAN; m * h]);
         let fault = upload(&d, DType::U32, vec![1], &[0u32]);
-        let mut run = |ids: &[u32]| {
+        let mut run = |ids: &[u32], x: &MlxBuffer, a: &MlxBuffer| {
             let ids = upload(&d, DType::U32, vec![m, 6], ids);
             let mut enc = d.command_encoder().unwrap();
             dispatch_deepseek41_served_decode_experts(
                 &mut enc,
                 &mut reg,
                 &d,
-                &x,
+                x,
                 &ids,
                 &scores,
                 [&packed, &packed, &down],
                 weights,
-                &a,
+                a,
                 &y,
                 &fault,
                 shape,
-            )
-            .unwrap();
+            )?;
             enc.commit_and_wait().unwrap();
-            fault.as_logical_slice::<u32>().unwrap()[0]
+            Ok::<_, mlx_native::MlxError>(fault.as_logical_slice::<u32>().unwrap()[0])
         };
-        assert_eq!(run(&order), 0);
+        if storage == DType::BF16 && m == 1 {
+            let padded = upload_as(storage, vec![h + 1], &vec![0.; h + 1]);
+            let unaligned = padded.slice_view(2, h).with_shape(vec![m, h]).unwrap();
+            let wide = upload_as(DType::F32, vec![m, 7, n], &vec![0.; m * 7 * n]);
+            assert!(run(&order, &unaligned, &a).is_err());
+            assert!(run(&order, &x, &wide).is_err());
+        }
+        assert_eq!(run(&order, &x, &a).unwrap(), 0);
         for (i, row) in y
             .as_logical_slice::<f32>()
             .unwrap()
@@ -236,12 +243,12 @@ fn check_combined_decode(dtype: DType) {
             assert!(row[32..h - 2].iter().all(|&x| x == 0.));
         }
         order[0] = e as u32;
-        assert_eq!(run(&order), 1);
+        assert_eq!(run(&order, &x, &a).unwrap(), 1);
         assert!(y.as_logical_slice::<f32>().unwrap()[..h]
             .iter()
             .all(|&x| x == 0.));
         order[0] = 0;
-        assert_eq!(run(&order), 1);
+        assert_eq!(run(&order, &x, &a).unwrap(), 1);
     }
 }
 
