@@ -309,6 +309,9 @@ pub enum GgmlType {
     /// Wire 21: 256 values, 9-bit grid indices and explicit signs.
     #[serde(rename = "iq3_s")]
     IQ3_S,
+    /// Wire 40: four E4M3 scales and 64 E2M1 values; needs an outer factor.
+    #[serde(rename = "nvfp4")]
+    NVFP4,
 }
 
 impl GgmlType {
@@ -334,6 +337,7 @@ impl GgmlType {
             GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => QK6_K,
             GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ3_S => QK6_K,
             GgmlType::MXFP4 | GgmlType::MXFP8 => 32,
+            GgmlType::NVFP4 => 64,
             GgmlType::F8_E4M3 => 1,
         }
     }
@@ -364,6 +368,7 @@ impl GgmlType {
             GgmlType::IQ1_S => BLOCK_IQ1_S_BYTES,
             GgmlType::IQ3_S => BLOCK_IQ3_S_BYTES,
             GgmlType::MXFP4 => 17,
+            GgmlType::NVFP4 => 36,
             GgmlType::MXFP8 => 33,
             GgmlType::F8_E4M3 => 1,
         }
@@ -375,6 +380,7 @@ impl GgmlType {
         Ok(match self {
             // Scalar/non-quantized types are not applicable to this dispatch.
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::NVFP4
             | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mv" });
             }
@@ -412,6 +418,7 @@ impl GgmlType {
             // ADR-022 Phase 2 — Q5_K dense mm ported.
             // ADR-022 Phase 3 — Q4_K dense mm ported.
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::NVFP4
             | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_mm" });
             }
@@ -442,6 +449,7 @@ impl GgmlType {
             // ADR-022 Phase 2: Q5_K tensor mm landed.
             // ADR-022 Phase 3: Q4_K tensor mm landed.
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::NVFP4
             | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_mm" });
             }
@@ -470,6 +478,7 @@ impl GgmlType {
     pub(crate) fn mm_tensor_v2_kernel_name(self) -> Result<&'static str> {
         Ok(match self {
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
+            | GgmlType::NVFP4
             | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "dense_tensor_v2_mm" });
             }

@@ -89,6 +89,7 @@ fn new_block_decoders_reject_partial_blocks_and_short_outputs_without_writing() 
 fn wire_id_geometry_and_serde_contracts_are_distinct() {
     for (kind, name, values, bytes) in [
         (GgmlType::MXFP4, "mxfp4", 32, 17),
+        (GgmlType::NVFP4, "nvfp4", 64, 36),
         (GgmlType::MXFP8, "mxfp8", 32, 33),
         (GgmlType::F8_E4M3, "f8_e4m3", 1, 1),
         (GgmlType::IQ2_XS, "iq2_xs", 256, 74),
@@ -108,6 +109,7 @@ fn wire_id_geometry_and_serde_contracts_are_distinct() {
         );
     }
     assert_eq!(test_only_ggml_type_from_u32(39).unwrap(), GgmlType::MXFP4);
+    assert_eq!(test_only_ggml_type_from_u32(40).unwrap(), GgmlType::NVFP4);
     assert!(
         test_only_ggml_type_from_u32(43).is_err(),
         "wire 43 cannot be resolved without an extent"
@@ -470,7 +472,7 @@ fn native_scalars_controls_and_existing_iq_storage_remain_admitted() {
 
 #[test]
 fn every_operation_refuses_storage_without_a_kernel() {
-    for kind in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::F8_E4M3] {
+    for kind in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::F8_E4M3, GgmlType::NVFP4] {
         let shape = GgmlExpertShape {
             n_tokens: 1,
             n: 32,
