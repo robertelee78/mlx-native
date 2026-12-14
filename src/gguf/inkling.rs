@@ -1,4 +1,5 @@
 //! Source-preserving expert row codecs. Storage does not select a compute kernel.
+//! Packed matrix names are a nonempty base (at most 64 bytes) plus `.weight`.
 //! All widths count logical values, including both signs of zero.
 use super::{microscaling, GgmlType, GgufFile, GgufTensorSource, MetadataValue, TensorInfo};
 use crate::{MlxError, Result};
@@ -229,10 +230,25 @@ impl ExpertRows<'_> {
     }
 
     pub(super) fn expand(&self, output: &mut [f32]) -> Result<()> {
-        let shape = &self.source.tensor_info().shape;
-        let mut wire = vec![0; self.row_bytes];
-        for (i, row) in output.chunks_exact_mut(shape[2]).enumerate() {
-            self.read_row(i / shape[1], i % shape[1], &mut wire, row)?;
+        // Decode whole blocks from one expert per read. Cap scratch independently
+        // of the declared row width, including for unusually wide matrices.
+        let info = self.source.tensor_info();
+        let block_bytes = info.ggml_type.block_bytes() as usize;
+        let block_values = info.ggml_type.block_values() as usize;
+        let per_expert = output.len() / info.shape[0];
+        let blocks = (per_expert / block_values).min(256 * 1024 / block_bytes);
+        let mut wire = vec![0; blocks * block_bytes];
+        let mut offset = self.source.range().start;
+        for (expert, values) in output.chunks_exact_mut(per_expert).enumerate() {
+            let codec = ExpertCodec(self.factors.get(expert).copied());
+            for chunk in values.chunks_mut(blocks * block_values) {
+                let bytes = &mut wire[..chunk.len() / block_values * block_bytes];
+                self.source
+                    .read_exact_at(offset, bytes)
+                    .map_err(|e| MlxError::IoError(e.to_string()))?;
+                codec.decode_row(bytes, chunk)?;
+                offset += bytes.len() as u64;
+            }
         }
         Ok(())
     }

@@ -1,4 +1,4 @@
-//! Exact host-only checks of the two expert storage contracts.
+//! Exact checks of the two expert storage contracts.
 use mlx_native::gguf::inkling::{ExpertCodec, ENCODING, ENCODING_KEY};
 use mlx_native::gguf::GgufHeaderLimits;
 use mlx_native::{GgmlType, GgufFile, Result};
@@ -192,6 +192,66 @@ fn open(entries: &[Entry], extra: &[(&str, &str)], bounded: bool) -> Result<Gguf
 }
 
 #[test]
+fn zero_dimensions_fail_during_admission_before_any_consumer() {
+    for bounded in [false, true] {
+        for axis in 0..3 {
+            for mut entries in [fixture(), vec![(WEIGHT, 43, vec![32, 2, 2], vec![])]] {
+                entries[0].2[axis] = 0;
+                entries[0].3.clear();
+                let error = open(&entries, &[(ENCODING_KEY, ENCODING)], bounded)
+                    .err()
+                    .expect("zero dimension admitted");
+                assert!(
+                    error.to_string().contains("dimensions must be non-zero"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn random_rows_match_chunked_host_and_device_expansion() {
+    let device = mlx_native::MlxDevice::new().unwrap();
+    for bounded in [false, true] {
+        for mut entries in [
+            fixture(),
+            vec![(WEIGHT, 43, vec![32, 2, 2], vec![127; 132])],
+        ] {
+            let width = entries[0].2[0] as usize;
+            let block = entries[0].3.len() / 4;
+            let rows = 8001;
+            entries[0].2[1] = rows as u64;
+            let mut payload = entries[0].3[..block].repeat(2 * rows);
+            payload[(rows - 1) * block] = 1;
+            payload[(2 * rows - 1) * block] = 2;
+            if width == 32 {
+                for bytes in payload.chunks_exact_mut(block) {
+                    bytes[1..].fill(56);
+                }
+            }
+            entries[0].3 = payload;
+            let file = open(&entries, &[(ENCODING_KEY, ENCODING)], bounded).unwrap();
+            let matrix = file.inkling_expert_rows(WEIGHT).unwrap();
+            let host = file.read_tensor_f32_host(WEIGHT).unwrap();
+            let buffer = file.load_tensor_f32(WEIGHT, &device).unwrap();
+            assert_eq!(buffer.as_slice::<f32>().unwrap(), host);
+            let mut wire = vec![0; matrix.row_bytes()];
+            let mut out = vec![0.; width];
+            for expert in 0..2 {
+                for row in [0, rows - 1] {
+                    matrix.read_row(expert, row, &mut wire, &mut out).unwrap();
+                    let start = (expert * rows + row) * width;
+                    assert_eq!(&host[start..start + width], out);
+                }
+            }
+            assert!(matrix.read_row(2, 0, &mut wire, &mut out).is_err());
+            assert!(matrix.read_row(0, rows, &mut wire, &mut out).is_err());
+        }
+    }
+}
+
+#[test]
 fn same_fd_decoding_uses_the_correct_expert_and_rejects_corrupt_companions() {
     let marker = [(ENCODING_KEY, ENCODING)];
     for bounded in [false, true] {
@@ -211,6 +271,12 @@ fn same_fd_decoding_uses_the_correct_expert_and_rejects_corrupt_companions() {
         for i in 1..4 {
             let mut entries = fixture();
             entries.remove(i);
+            assert!(open(&entries, &marker, bounded).is_err());
+            let mut entries = fixture();
+            entries[i].1 = 1;
+            assert!(open(&entries, &marker, bounded).is_err());
+            let mut entries = fixture();
+            entries[i].2.push(1);
             assert!(open(&entries, &marker, bounded).is_err());
             for bad in [-1., f32::INFINITY, f32::NAN, 0.125] {
                 let mut entries = fixture();
