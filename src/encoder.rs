@@ -886,6 +886,8 @@ pub struct CommandEncoder {
     /// SAFETY: the pointer is valid as long as `cmd_buf` is alive and
     /// `end_encoding()` has not been called on it.
     active_encoder: *const ComputeCommandEncoderRef,
+    /// Only a live, already-issued buffer fence can satisfy a graph conflict.
+    live_fenced: bool,
     /// When `Some`, dispatches are recorded here instead of being encoded
     /// into Metal.  Set via `start_capture()`, extracted via `take_capture()`.
     capture: Option<Vec<CapturedNode>>,
@@ -1174,6 +1176,7 @@ impl CommandEncoder {
             cmd_buf: PooledCommandBuffer::new(cmd_buf),
             queue: queue.to_owned(),
             active_encoder: std::ptr::null(),
+            live_fenced: false,
             capture: None,
             observation: None,
             capture_scopes: None,
@@ -1544,6 +1547,9 @@ impl CommandEncoder {
     /// valid until `end_active_encoder()` is called.
     #[inline]
     fn get_or_create_encoder(&mut self) -> &ComputeCommandEncoderRef {
+        // All live dispatches (including indirect and replay) borrow the
+        // encoder here. Treat any borrow as work, even a pipeline change.
+        self.live_fenced = false;
         if self.active_encoder.is_null() {
             // Use MTLDispatchTypeConcurrent to allow independent dispatches
             // to overlap on the GPU.  Memory barriers are inserted between
@@ -1606,6 +1612,7 @@ impl CommandEncoder {
                 let _: () = msg_send![enc, release];
             });
             self.active_encoder = std::ptr::null();
+            self.live_fenced = false;
         }
     }
 
@@ -1661,6 +1668,16 @@ impl CommandEncoder {
             BARRIER_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
         } else {
             issue_metal_buffer_barrier(encoder);
+        }
+        self.live_fenced = true;
+    }
+
+    /// A native op can finish with its own fence, outside GraphSession's
+    /// conflict tracker. Preserve every explicit barrier and captured node.
+    #[inline]
+    pub(crate) fn fence_graph_conflict(&mut self) {
+        if !self.live_fenced || self.capture.is_some() {
+            self.memory_barrier();
         }
     }
 
@@ -3464,6 +3481,7 @@ impl CommandEncoder {
         // Per-CB scratch state — every field that's documented as being
         // bounded by a CB lifetime resets here.
         self.active_encoder = std::ptr::null();
+        self.live_fenced = false;
         self.dispatch_in_cb = 0;
         self.timeline_encode_begin_s = 0.0;
         self.last_label.clear();
