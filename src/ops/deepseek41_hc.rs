@@ -45,12 +45,32 @@ pub(super) fn prepare<'a, const N: usize>(
     inputs: usize,
     buffers: [(&MlxBuffer, &[usize]); N],
 ) -> Result<&'a ComputePipelineState> {
+    prepare_typed(
+        encoder,
+        registry,
+        device,
+        kernel,
+        threads,
+        inputs,
+        buffers.map(|(buf, shape)| (buf, DType::F32, shape)),
+    )
+}
+
+pub(super) fn prepare_typed<'a, const N: usize>(
+    encoder: &mut CommandEncoder,
+    registry: &'a mut KernelRegistry,
+    device: &MlxDevice,
+    kernel: &str,
+    threads: u64,
+    inputs: usize,
+    buffers: [(&MlxBuffer, DType, &[usize]); N],
+) -> Result<&'a ComputePipelineState> {
     let mut ranges = [(0, 0); N];
-    for (i, (buf, shape)) in buffers.into_iter().enumerate() {
+    for (i, (buf, dtype, shape)) in buffers.into_iter().enumerate() {
         if shape.contains(&0) {
             return Err(invalid("token count and embedding width must be positive"));
         }
-        let (start, end) = validate(buf, DType::F32, shape, i >= inputs)?;
+        let (start, end) = validate(buf, dtype, shape, i >= inputs)?;
         if ranges[..i].iter().any(|&(a, b)| start < b && a < end) {
             return Err(invalid("overlapping buffer ranges"));
         }
@@ -177,13 +197,14 @@ pub fn dispatch_hc_pre(
     n_embd: u32,
 ) -> Result<()> {
     encode_pre(
-        PRE, encoder, registry, device, x, weights, output, n_tokens, n_embd,
+        PRE, DType::F32, encoder, registry, device, x, weights, output, n_tokens, n_embd,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_pre(
     kernel: &str,
+    stream: DType,
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
     device: &MlxDevice,
@@ -194,14 +215,18 @@ pub(super) fn encode_pre(
     n_embd: u32,
 ) -> Result<()> {
     let (t, d) = (n_tokens as usize, n_embd as usize);
-    let pipeline = prepare(
+    let pipeline = prepare_typed(
         encoder,
         registry,
         device,
         kernel,
         VECTOR_THREADS,
         2,
-        [(x, &[t, 4, d]), (weights, &[t, 4]), (output, &[t, d])],
+        [
+            (x, stream, &[t, 4, d]),
+            (weights, DType::F32, &[t, 4]),
+            (output, DType::F32, &[t, d]),
+        ],
     )?;
     encoder.encode_threadgroups_with_args(
         pipeline,
@@ -239,13 +264,15 @@ pub fn dispatch_hc_post(
     n_embd: u32,
 ) -> Result<()> {
     encode_post(
-        POST, encoder, registry, device, x, residual, post, comb, output, n_tokens, n_embd,
+        POST, DType::F32, encoder, registry, device, x, residual, post, comb, output, n_tokens,
+        n_embd,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_post(
     kernel: &str,
+    stream: DType,
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
     device: &MlxDevice,
@@ -258,7 +285,7 @@ pub(super) fn encode_post(
     n_embd: u32,
 ) -> Result<()> {
     let (t, d) = (n_tokens as usize, n_embd as usize);
-    let pipeline = prepare(
+    let pipeline = prepare_typed(
         encoder,
         registry,
         device,
@@ -266,11 +293,11 @@ pub(super) fn encode_post(
         VECTOR_THREADS,
         4,
         [
-            (x, &[t, d]),
-            (residual, &[t, 4, d]),
-            (post, &[t, 4]),
-            (comb, &[t, 4, 4]),
-            (output, &[t, 4, d]),
+            (x, DType::F32, &[t, d]),
+            (residual, stream, &[t, 4, d]),
+            (post, DType::F32, &[t, 4]),
+            (comb, DType::F32, &[t, 4, 4]),
+            (output, stream, &[t, 4, d]),
         ],
     )?;
     encoder.encode_threadgroups_with_args(

@@ -76,6 +76,43 @@ fn served_coefficients_and_lagged_expansion() {
         )
         .unwrap();
         e.commit_and_wait().unwrap();
+        if decode.is_none() {
+            let compact = || {
+                d.alloc_buffer(2 * R * 4 * D, DType::BF16, vec![R, 4, D])
+                    .unwrap()
+            };
+            let mut bx = compact();
+            for (dst, &src) in bx.as_mut_slice::<bf16>().unwrap().iter_mut().zip(f(&x)) {
+                *dst = bf16::from_f32(src);
+            }
+            let bm = alloc(&[R, 24]);
+            let bu = alloc(&[R, D]);
+            let by = compact();
+            let mut e = d.command_encoder().unwrap();
+            dispatch_served_hc_dot(&mut e, &mut reg, &d, &bx, &w, &bm, 1e-6).unwrap();
+            dispatch_served_hc_pre(&mut e, &mut reg, &d, &bx, &pre, &bu, R as u32, D as u32)
+                .unwrap();
+            dispatch_served_hc_post(
+                &mut e, &mut reg, &d, &bu, &bx, &post, &comb, &by, R as u32, D as u32,
+            )
+            .unwrap();
+            e.commit_and_wait().unwrap();
+            for (actual, expected) in [(&bm, &mixes), (&bu, &update)] {
+                for (a, b) in f(actual).iter().zip(f(expected)) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+            for (a, b) in by.as_slice::<bf16>().unwrap().iter().zip(f(&out)) {
+                assert_eq!(a.to_f32().to_bits(), b.to_bits());
+            }
+            let mut e = d.command_encoder().unwrap();
+            for invalid in [&bx, &out] {
+                assert!(dispatch_served_hc_post(
+                    &mut e, &mut reg, &d, &bu, &bx, &post, &comb, invalid, R as u32, D as u32,
+                )
+                .is_err());
+            }
+        }
         for r in 0..R {
             let mut z = [0.; 24];
             for i in 0..24 {

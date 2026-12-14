@@ -4,9 +4,10 @@ using namespace metal;
 // A four-row tile shares six coefficient vectors. The lane stride and
 // final ordered sum of SIMD partials do not depend on the tail width.
 struct ServedHcTile { uint rows, width; float epsilon; };
-kernel void deepseek41_served_hc_dot(
+template <typename T>
+kernel void served_hc_dot(
         constant ServedHcTile &p [[buffer(0)]],
-        device const float *x [[buffer(1)]],
+        device const T *x [[buffer(1)]],
         device const float *w [[buffer(2)]],
         device float *mix [[buffer(3)]],
         uint2 tile [[threadgroup_position_in_grid]],
@@ -21,7 +22,7 @@ kernel void deepseek41_served_hc_dot(
         float weights[6];
         for (uint j = 0; j < 6; ++j) weights[j] = w[(col + j) * p.width + i];
         for (uint r = 0; r < 4; ++r) {
-            const float v = first + r < p.rows ? x[(first + r) * p.width + i] : 0.0f;
+            const float v = first + r < p.rows ? float(x[(first + r) * p.width + i]) : 0.0f;
             for (uint j = 0; j < 6; ++j) acc[r][j] = fma(v, weights[j], acc[r][j]);
             acc[r][6] = fma(v, v, acc[r][6]);
         }
@@ -43,6 +44,8 @@ kernel void deepseek41_served_hc_dot(
     }
     mix[ulong(first + r) * 24 + col + j] = dot * precise::rsqrt(ss / float(p.width) + p.epsilon);
 }
+template [[host_name("deepseek41_served_hc_dot")]] kernel decltype(served_hc_dot<float>) served_hc_dot<float>;
+template [[host_name("deepseek41_served_hc_dot_bf16")]] kernel decltype(served_hc_dot<bfloat>) served_hc_dot<bfloat>;
 
 inline float served_hc_sum(float v, ushort base, ushort step) {
     float total = 0;
@@ -82,39 +85,45 @@ kernel void deepseek41_served_hc_split(
     if (lane < 16) comb[ulong(row) * 16 + lane] = v;
 }
 
-kernel void deepseek41_served_hc_collapse(
+template <typename T>
+kernel void served_hc_collapse(
         constant uint &width [[buffer(0)]],
-        device const float *x [[buffer(1)]],
+        device const T *x [[buffer(1)]],
         device const float *pre [[buffer(2)]],
         device float *out [[buffer(3)]],
         uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= width) return;
     const ulong first = ulong(pos.y) * 4;
     float v = 0;
-    for (uint j = 0; j < 4; ++j) v = fma(x[(first+j) * width + pos.x], pre[first+j], v);
+    for (uint j = 0; j < 4; ++j) v = fma(float(x[(first+j) * width + pos.x]), pre[first+j], v);
     out[ulong(pos.y) * width + pos.x] = float(bfloat(v));
 }
+template [[host_name("deepseek41_served_hc_collapse")]] kernel decltype(served_hc_collapse<float>) served_hc_collapse<float>;
+template [[host_name("deepseek41_served_hc_collapse_bf16")]] kernel decltype(served_hc_collapse<bfloat>) served_hc_collapse<bfloat>;
 
-kernel void deepseek41_served_hc_expand(
+template <typename T>
+kernel void served_hc_expand(
         constant uint &width [[buffer(0)]],
         device const float *update [[buffer(1)]],
-        device const float *residual [[buffer(2)]],
+        device const T *residual [[buffer(2)]],
         device const float *post [[buffer(3)]],
         device const float *comb [[buffer(4)]],
-        device float *out [[buffer(5)]],
+        device T *out [[buffer(5)]],
         uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= width) return;
     const ulong first = ulong(pos.y) * 4;
     float4 acc = 0;
     for (uint j = 0; j < 4; ++j) {
-        const float v = residual[(first+j) * width + pos.x];
+        const float v = float(residual[(first+j) * width + pos.x]);
         for (uint k = 0; k < 4; ++k) acc[k] = fma(comb[4 * (first+j) + k], v, acc[k]);
     }
     const float y = update[ulong(pos.y) * width + pos.x];
     for (uint k = 0; k < 4; ++k) {
-        out[(first+k) * width + pos.x] = float(bfloat(fma(y, post[first+k], acc[k])));
+        out[(first+k) * width + pos.x] = T(bfloat(fma(y, post[first+k], acc[k])));
     }
 }
+template [[host_name("deepseek41_served_hc_expand")]] kernel decltype(served_hc_expand<float>) served_hc_expand<float>;
+template [[host_name("deepseek41_served_hc_expand_bf16")]] kernel decltype(served_hc_expand<bfloat>) served_hc_expand<bfloat>;
 
 // Short target rows: a SIMD partial covers all four streams across 256
 // attention channels or 128 FFN channels. Reduce the 20 or 40 partials

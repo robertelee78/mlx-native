@@ -1,8 +1,8 @@
-//! Flash-1017 served HC. Split decisions remain F32, while each
-//! collapse or expansion publishes a BF16 value in F32 storage.
-use super::deepseek41_hc::prepare;
+//! Flash-1017 served HC. Wide four-stream activations may use BF16 or
+//! F32 storage; controls, collapsed values and sublayer updates stay F32.
+use super::deepseek41_hc::{prepare, prepare_typed};
 use crate::encoder::{as_bytes, KernelArg};
-use crate::{CommandEncoder, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
+use crate::{CommandEncoder, DType, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
 use metal::MTLSize;
 
 pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
@@ -14,16 +14,35 @@ pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
 const DECODE_DOT: &str = "deepseek41_served_hc_decode_dot";
 const DECODE_INPUT: &str = "deepseek41_served_hc_decode_input";
 const DECODE_SPLIT: &str = "deepseek41_served_hc_decode_split";
+const BF16_DOT: &str = "deepseek41_served_hc_dot_bf16";
+const BF16_PRE: &str = "deepseek41_served_hc_collapse_bf16";
+const BF16_POST: &str = "deepseek41_served_hc_expand_bf16";
+
 pub fn register(registry: &mut KernelRegistry) {
     for kernel in
         DEEPSEEK41_SERVED_HC_KERNELS
             .into_iter()
             .chain([DECODE_DOT, DECODE_INPUT, DECODE_SPLIT])
+            .chain([BF16_DOT, BF16_PRE, BF16_POST])
     {
         registry.register_source(
             kernel,
             include_str!("../shaders/deepseek41_served_hc.metal"),
         );
+    }
+}
+
+fn stream_kernel(
+    stream: &MlxBuffer,
+    wide: &'static str,
+    compact: &'static str,
+) -> Result<&'static str> {
+    match stream.dtype() {
+        DType::F32 => Ok(wide),
+        DType::BF16 => Ok(compact),
+        _ => Err(MlxError::InvalidArgument(
+            "expected F32 or BF16 HC stream".into(),
+        )),
     }
 }
 
@@ -51,17 +70,17 @@ pub fn dispatch_served_hc_dot(
     {
         return Err(invalid());
     }
-    let kernel = prepare(
+    let kernel = prepare_typed(
         encoder,
         registry,
         device,
-        DEEPSEEK41_SERVED_HC_KERNELS[0],
+        stream_kernel(x, DEEPSEEK41_SERVED_HC_KERNELS[0], BF16_DOT)?,
         1024,
         2,
         [
-            (x, &[rows, 4, width]),
-            (weight, &[24, 4 * width]),
-            (mixes, &[rows, 24]),
+            (x, x.dtype(), &[rows, 4, width]),
+            (weight, DType::F32, &[24, 4 * width]),
+            (mixes, DType::F32, &[rows, 24]),
         ],
     )?;
     let params = [rows as u32, 4 * width as u32, epsilon.to_bits()];
@@ -260,7 +279,8 @@ pub fn dispatch_served_hc_pre(
     n_embd: u32,
 ) -> Result<()> {
     super::deepseek41_hc::encode_pre(
-        DEEPSEEK41_SERVED_HC_KERNELS[2],
+        stream_kernel(x, DEEPSEEK41_SERVED_HC_KERNELS[2], BF16_PRE)?,
+        x.dtype(),
         encoder,
         registry,
         device,
@@ -273,6 +293,7 @@ pub fn dispatch_served_hc_pre(
 }
 
 /// FMA residual expansion including the final weighted update.
+/// Residual and output must use the same storage dtype and be disjoint.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_served_hc_post(
     encoder: &mut CommandEncoder,
@@ -287,7 +308,8 @@ pub fn dispatch_served_hc_post(
     n_embd: u32,
 ) -> Result<()> {
     super::deepseek41_hc::encode_post(
-        DEEPSEEK41_SERVED_HC_KERNELS[3],
+        stream_kernel(residual, DEEPSEEK41_SERVED_HC_KERNELS[3], BF16_POST)?,
+        residual.dtype(),
         encoder,
         registry,
         device,
