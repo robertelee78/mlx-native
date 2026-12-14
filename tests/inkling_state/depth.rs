@@ -1,0 +1,164 @@
+use super::*;
+fn rms(row: &[f32]) -> Vec<f32> {
+    let gain = (row.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / W as f64 + 1e-6)
+        .sqrt()
+        .recip() as f32;
+    row.iter().map(|x| x * gain).collect()
+}
+fn depth(bank: &[Vec<f32>], q: &[f32]) -> Vec<f32> {
+    let v = bank.iter().map(|x| rms(x)).collect::<Vec<_>>();
+    let logits = v
+        .iter()
+        .map(|x| x.iter().zip(q).map(|(a, b)| a * b).sum::<f32>() / 48.)
+        .collect::<Vec<_>>();
+    let peak = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let weights = logits.iter().map(|x| (x - peak).exp()).collect::<Vec<_>>();
+    let denom = weights.iter().sum::<f32>();
+    (0..W)
+        .map(|i| {
+            v.iter()
+                .zip(&weights)
+                .map(|(x, w)| x[i] * (w / denom))
+                .sum()
+        })
+        .collect()
+}
+
+#[test]
+fn previous_pass_bank_and_restored_local_stream_feed_distinct_gates() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let batch = Batch::new(Attention::Local, 2, &[lane(400, 2), lane(2, 1)]).unwrap();
+    let n = 4;
+    let row = |j: usize, i: usize| {
+        if i / W == 3 {
+            f32::NAN
+        } else {
+            code(i / W, j, i % W, 0) * 1.17 + 0.002
+        }
+    };
+    let prelude = f(&d, &[1, n, W], |i| row(0, i));
+    let restart = f(&d, &[n, W], |i| row(1, i));
+    let later = f(&d, &[1, n, W], |i| row(2, i));
+    let previous = f(&d, &[n, W], |i| row(3, i));
+    let attn_query = f(
+        &d,
+        &[1, W],
+        |i| if i < 4 { code(0, 3, i, 1) * 16. } else { 0. },
+    );
+    let msg_query = f(&d, &[4, W], |i| {
+        if i % W < 4 {
+            code(i / W, 1, i % W, 0) * 13.
+        } else {
+            0.
+        }
+    });
+    let state = buf(&d, DType::F32, &[1, n, W]);
+    let messages = buf(&d, DType::F32, &[4, n, W]);
+    let gamma = bf(&d, &[1, W], |i| 1. + (i % 3) as f32 / 8.);
+    // A sparse rank-64 factorization makes the down/forget/gain order and
+    // F32 promotion independently observable without another dense product.
+    let down = bf(&d, &[3, 64, 2 * W], |i| {
+        let stream = i / (64 * 2 * W);
+        let rank = i / (2 * W) % 64;
+        let col = i % (2 * W);
+        if col == rank {
+            0.25 + stream as f32 / 8.
+        } else if col == W + rank + 7 {
+            -0.5
+        } else {
+            0.
+        }
+    });
+    let up = bf(&d, &[3, 2 * W, 64], |i| {
+        let c = i / 64 % (2 * W);
+        if i % 64 != c % 64 {
+            0.
+        } else if c < W {
+            0.6875
+        } else {
+            -1.125
+        }
+    });
+    let pair = buf(&d, DType::F32, &[3, n, 2 * W]);
+    let mid = buf(&d, DType::F32, &[3, n, 64]);
+    let qkv = messages
+        .slice_view(0, 3 * n * W)
+        .with_shape(vec![3, n, W])
+        .unwrap();
+    let m = Messages {
+        mixed: &qkv,
+        down: &down,
+        forget_gain: &up,
+        pair: &pair,
+        mid: &mid,
+    };
+    let result = f(&d, &[3, n, W], |_| f32::NAN);
+    let mut e = d.command_encoder().unwrap();
+    batch
+        .dispatch_depth(
+            &mut e,
+            &mut r,
+            &d,
+            Some(&prelude),
+            &restart,
+            &attn_query,
+            &state,
+        )
+        .unwrap();
+    batch
+        .dispatch_depth(
+            &mut e,
+            &mut r,
+            &d,
+            Some(&later),
+            &previous,
+            &msg_query,
+            &messages,
+        )
+        .unwrap();
+    batch
+        .dispatch_inputs(&mut e, &mut r, &d, &state, &gamma, Some(&m), &result)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    origin(&r, "inkling_state_depth");
+    origin(&r, "inkling_state_norm");
+    origin(&r, "hf2q_dense_gemv_bf16_f32_r1_4");
+    let mut expected_state = vec![0.; n * W];
+    let mut expected_messages = vec![0.; 4 * n * W];
+    let mut expected = vec![0.; 3 * n * W];
+    for t in 0..3 {
+        let src = |j| (0..W).map(|c| row(j, t * W + c)).collect::<Vec<_>>();
+        let x = depth(&[src(0), src(1)], fs(&attn_query));
+        let normalized = rms(&x);
+        expected_state[t * W..(t + 1) * W].copy_from_slice(&x);
+        let wrong = depth(&[src(2), src(3)], fs(&attn_query));
+        assert!((wrong[0] - x[0]).abs() > 0.01);
+        for s in 0..4 {
+            let base = (s * n + t) * W;
+            let msg = depth(&[src(2), src(3)], &fs(&msg_query)[s * W..(s + 1) * W]);
+            expected_messages[base..base + W].copy_from_slice(&msg);
+            if s == 3 {
+                continue;
+            }
+            let y = rms(&msg);
+            let mixed = (0..W)
+                .map(|i| {
+                    let col = i % 64;
+                    let z = (0.25 + s as f32 / 8.) * normalized[col] - 0.5 * y[col + 7];
+                    assert!((fs(&mid)[(s * n + t) * 64 + col] - z).abs() < 0.00001);
+                    (1. - (z * 0.6875).tanh()) * x[i] + (-1.125 * z).tanh() * msg[i]
+                })
+                .collect::<Vec<_>>();
+            for (i, value) in rms(&mixed).iter().enumerate() {
+                expected[base + i] = b(value * bs(&gamma)[i].to_f32())
+            }
+        }
+    }
+    compare("restored live", &state, &expected_state);
+    compare("message bank", &messages, &expected_messages);
+    compare("message gates", &result, &expected);
+    for stream in fs(&result).chunks_exact(n * W) {
+        assert!(stream[3 * W..].iter().all(|x| *x == 0.))
+    }
+}

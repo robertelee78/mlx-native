@@ -1,0 +1,762 @@
+//! Relative GQA and loop-state primitives. No graph policy or hidden mutable state.
+//!
+//! `R = lanes * stride` flat rows, lane-major with a contiguous valid prefix per
+//! lane. Padding produces zeros and is never consumed. Dense projections and
+//! residuals use F32 storage; producers round through BF16 **in** the kernels
+//! at the indicated boundaries. The BF16 cache and four raw history rings belong
+//! to one logical visit, never to its shared weight owner. Keep their backing
+//! disjoint across visits, order external producers, and retain all resources
+//! through command completion. Each dispatch includes its output barrier.
+//!
+//! The ordinary online-softmax kernels round before normalization; here the
+//! *normalized* probabilities must cross BF16. The training convolution has
+//! neither carry nor head coefficients. Neither is a compatible replacement.
+//! Message projections do reuse the BF16-weight, unrounded F32 GEMV path.
+
+use super::dense_gemv_bf16::{dense_gemv_bf16_f32, dense_gemv_bf16_f32_tiled4};
+use super::dense_mm_bf16::DenseMmBf16F32Params;
+use crate::device::metal_device_registry_id;
+use crate::encoder::{CommandEncoder, KernelArg, MemRange};
+use crate::error::{MlxError, Result};
+use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+use metal::MTLSize;
+
+const Q: &str = "inkling_state_queries";
+const KV: &str = "inkling_state_kv";
+const ATTN: &str = "inkling_state_attention";
+const WRITE: &str = "inkling_state_writer";
+const COMMIT: &str = "inkling_state_commit";
+const DEPTH: &str = "inkling_state_depth";
+const NORM: &str = "inkling_state_norm";
+pub(crate) const KERNELS: &[&str] = &[Q, KV, ATTN, WRITE, COMMIT, DEPTH, NORM];
+pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_state.metal");
+const W: usize = 2304;
+const K: usize = 1024;
+const MAX_POSITION: u32 = 1 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attention {
+    /// 1024 rows; absolute position modulo 1024.
+    Local,
+    /// Full history, addressed by absolute position.
+    Global { capacity: u32 },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lane {
+    /// Absolute position of the first incoming row, also the prior cursor.
+    pub start: u32,
+    /// Incoming rows available to verify. Zero masks this entire lane.
+    pub valid: u32,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Batch {
+    p: Params,
+}
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    start: [u32; 4],
+    valid: [u32; 4],
+    stride: u32,
+    rows: u32,
+    capacity: u32,
+    global: u32,
+    splits: u32,
+    stage: u32,
+    count: u32,
+    streams: u32,
+}
+/// Read-only during evaluation. Each history is BF16 `[lanes,4,width]`,
+/// slot `absolute_position % 4`, holding **pre-convolution** projections.
+/// Widths in order: 1024, 1024, 2304, 2304. KV planes: BF16 `[lanes,C,8,128]`.
+pub struct VisitCache<'a> {
+    pub keys: &'a MlxBuffer,
+    pub values: &'a MlxBuffer,
+    pub key_history: &'a MlxBuffer,
+    pub value_history: &'a MlxBuffer,
+    pub attention_history: &'a MlxBuffer,
+    pub ffn_history: &'a MlxBuffer,
+}
+/// Output convolution finish. At a boundary save the **incoming** partial
+/// into a dedicated `[R,2304]` F32 block, not the new attention writer.
+pub enum Finish<'a> {
+    Attention,
+    Boundary { save: &'a MlxBuffer },
+    Ffn,
+}
+/// Rank-64 residual message gates, query order supplied by the caller.
+/// S=3 for Q/K/V, S=1 for the MLP. Use separate views into the four mixes.
+pub struct Messages<'a> {
+    /// F32 `[S,R,2304]` depth mixes of the previous pass's message bank.
+    pub mixed: &'a MlxBuffer,
+    /// BF16 `[S,64,4608]`, input concatenation is normalized state then message.
+    pub down: &'a MlxBuffer,
+    /// BF16 `[S,4608,64]`, forget rows followed by gain rows.
+    pub forget_gain: &'a MlxBuffer,
+    /// Writable F32 `[S,R,4608]` and `[S,R,64]`. The concatenation storage
+    /// is reused for the two unrounded projections, not retained as history.
+    pub pair: &'a MlxBuffer,
+    pub mid: &'a MlxBuffer,
+}
+fn error(s: &str) -> MlxError {
+    MlxError::InvalidArgument(format!("inkling_state: {s}"))
+}
+
+// Metadata is checked on the CPU; no GPU contents are inspected or synchronized.
+#[derive(Clone, Copy)]
+struct Arg<'a> {
+    buf: &'a MlxBuffer,
+    range: MemRange,
+    read: bool,
+    write: bool,
+}
+fn arg<'a>(buf: &'a MlxBuffer, ty: DType, shape: &[usize], write: bool) -> Result<Arg<'a>> {
+    let bytes = shape
+        .iter()
+        .try_fold(ty.size_of(), |x, &y| x.checked_mul(y))
+        .ok_or_else(|| error("extent overflow"))?;
+    let offset = usize::try_from(buf.byte_offset()).map_err(|_| error("offset overflow"))?;
+    let base = buf.contents_ptr() as usize;
+    if buf.dtype() != ty
+        || buf.shape() != shape
+        || buf.data_byte_len() != bytes
+        || base == 0
+        || base % ty.size_of() != 0
+        || offset % ty.size_of() != 0
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > buf.byte_len())
+        || write && (buf.is_file_backed() || !buf.is_cpu_writable())
+    {
+        return Err(error(&format!(
+            "expected {} {ty} {shape:?} with exact aligned extent, got {} {:?}",
+            if write { "writable" } else { "readable" },
+            buf.dtype(),
+            buf.shape()
+        )));
+    }
+    let start = base
+        .checked_add(offset)
+        .ok_or_else(|| error("address overflow"))?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or_else(|| error("end overflow"))?;
+    Ok(Arg {
+        buf,
+        range: (start, end),
+        read: !write,
+        write,
+    })
+}
+fn f<'a>(x: &'a MlxBuffer, s: &[usize]) -> Result<Arg<'a>> {
+    arg(x, DType::F32, s, false)
+}
+fn b<'a>(x: &'a MlxBuffer, s: &[usize]) -> Result<Arg<'a>> {
+    arg(x, DType::BF16, s, false)
+}
+fn out<'a>(x: &'a MlxBuffer, s: &[usize]) -> Result<Arg<'a>> {
+    arg(x, DType::F32, s, true)
+}
+fn bout<'a>(x: &'a MlxBuffer, s: &[usize]) -> Result<Arg<'a>> {
+    arg(x, DType::BF16, s, true)
+}
+fn check(e: &CommandEncoder, d: &MlxDevice, args: &[Arg<'_>]) -> Result<()> {
+    let id = d.registry_id();
+    if e.device_registry_id() != id {
+        return Err(error("encoder device mismatch"));
+    }
+    for (i, a) in args.iter().enumerate() {
+        if metal_device_registry_id(a.buf.metal_buffer().device()) != id {
+            return Err(error("buffer device mismatch"));
+        }
+        for other in &args[..i] {
+            if (a.write || other.write) && a.range.0 < other.range.1 && other.range.0 < a.range.1 {
+                return Err(error("overlapping mutable ranges"));
+            }
+        }
+    }
+    Ok(())
+}
+fn capture(e: &mut CommandEncoder, args: &[Arg<'_>]) {
+    if e.is_capturing() {
+        e.set_pending_buffer_ranges(
+            args.iter().filter(|a| a.read).map(|a| a.range).collect(),
+            args.iter().filter(|a| a.write).map(|a| a.range).collect(),
+        );
+    }
+}
+fn pipeline<'a>(
+    r: &'a mut KernelRegistry,
+    d: &MlxDevice,
+    name: &str,
+    threads: u64,
+    extra: u64,
+) -> Result<&'a metal::ComputePipelineState> {
+    let metal = d.metal_device();
+    let p = r.get_pipeline(name, metal)?;
+    if p.thread_execution_width() != 32
+        || p.max_total_threads_per_threadgroup() < threads
+        || p.static_threadgroup_memory_length().saturating_add(extra)
+            > metal.max_threadgroup_memory_length()
+    {
+        return Err(error(
+            "requires SIMD32 and sufficient threadgroup resources",
+        ));
+    }
+    Ok(p)
+}
+fn encode(
+    e: &mut CommandEncoder,
+    pipe: &metal::ComputePipelineState,
+    args: &[Arg<'_>],
+    p: &Params,
+    grid: MTLSize,
+    threads: u64,
+) {
+    let mut bindings: [_; 13] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[])));
+    bindings[0].1 = KernelArg::Bytes(bytemuck::bytes_of(p));
+    for (slot, a) in bindings[1..].iter_mut().zip(args) {
+        slot.1 = KernelArg::Buffer(a.buf)
+    }
+    capture(e, args);
+    e.encode_threadgroups_with_args(
+        pipe,
+        &bindings[..=args.len()],
+        grid,
+        MTLSize::new(threads, 1, 1),
+    );
+    e.memory_barrier();
+}
+
+impl Batch {
+    /// One to four lanes, at most 4096 rows per lane per chunk. Longer
+    /// prefills chain commits. The full cursor range is admitted independently.
+    pub fn new(mode: Attention, stride: u32, lanes: &[Lane]) -> Result<Self> {
+        let (capacity, global) = match mode {
+            Attention::Local => (1024, 0),
+            Attention::Global { capacity } => (capacity, 1),
+        };
+        if !(1..=4).contains(&lanes.len())
+            || !(1..=4096).contains(&stride)
+            || !(1..=MAX_POSITION).contains(&capacity)
+        {
+            return Err(error("invalid lane count, stride or capacity"));
+        }
+        let rows = stride * lanes.len() as u32;
+        let mut p = Params {
+            start: [0; 4],
+            valid: [0; 4],
+            stride,
+            rows,
+            capacity,
+            global,
+            splits: 0,
+            stage: 0,
+            count: 0,
+            streams: 0,
+        };
+        let mut max_end = 0;
+        for (i, x) in lanes.iter().enumerate() {
+            if x.valid > stride
+                || x.start
+                    .checked_add(x.valid)
+                    .is_none_or(|end| end > if global == 1 { capacity } else { MAX_POSITION })
+            {
+                return Err(error("invalid lane cursor or tail"));
+            }
+            p.start[i] = x.start;
+            p.valid[i] = x.valid;
+            if x.valid > 0 {
+                max_end = max_end.max(x.start + x.valid)
+            }
+        }
+        if max_end == 0 {
+            return Err(error("empty batch"));
+        }
+        if global == 1 && max_end > 1024 {
+            p.splits = max_end.div_ceil(1024).min((64 / rows).max(1))
+        }
+        Ok(Self { p })
+    }
+    fn rows(&self) -> usize {
+        self.p.rows as usize
+    }
+    fn lanes(&self) -> usize {
+        (self.p.rows / self.p.stride) as usize
+    }
+    fn plane(&self) -> [usize; 4] {
+        [self.lanes(), self.p.capacity as usize, 8, 128]
+    }
+
+    // Even an unbound state plane must not double as temporary output: the
+    // caller may still reject the entire speculative suffix after this pass.
+    fn cache_planes<'a>(&self, cache: &VisitCache<'a>) -> Result<[Arg<'a>; 6]> {
+        let l = self.lanes();
+        Ok([
+            bout(cache.keys, &self.plane())?,
+            bout(cache.values, &self.plane())?,
+            bout(cache.key_history, &[l, 4, K])?,
+            bout(cache.value_history, &[l, 4, K])?,
+            bout(cache.attention_history, &[l, 4, W])?,
+            bout(cache.ffn_history, &[l, 4, W])?,
+        ])
+    }
+
+    fn preserve_cache(&self, cache: &VisitCache<'_>, outputs: &[Arg<'_>]) -> Result<()> {
+        let planes = self.cache_planes(cache)?;
+        for (i, a) in planes.iter().enumerate() {
+            if planes[..i]
+                .iter()
+                .chain(outputs.iter().filter(|x| x.write))
+                .any(|b| a.range.0 < b.range.1 && b.range.0 < a.range.1)
+            {
+                return Err(error("cache planes overlap each other or temporary output"));
+            }
+        }
+        Ok(())
+    }
+    /// F32 `[R,24,splits,130]` (two softmax statistics and 128 PV partials).
+    /// No scratch for a single tile. Parallelism is capped, not context-sized.
+    pub fn attention_scratch_shape(&self) -> Option<[usize; 4]> {
+        (self.p.splits > 0).then_some([self.rows(), 24, self.p.splits as usize, 130])
+    }
+
+    /// Projected F32 `[R,24,128]` and `[R,24,16]` → BF16 same shapes.
+    /// BF16 per-head scales. Round projections, scale, L2 clip, round, then
+    /// (global only) apply absolute-position log scaling and round again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_queries(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        q: &MlxBuffer,
+        rel: &MlxBuffer,
+        qs: &MlxBuffer,
+        rs: &MlxBuffer,
+        query: &MlxBuffer,
+        relative: &MlxBuffer,
+    ) -> Result<()> {
+        let n = self.rows();
+        let a = [n, 24, 128];
+        let z = [n, 24, 16];
+        let args = [
+            f(q, &a)?,
+            f(rel, &z)?,
+            b(qs, &a[1..])?,
+            b(rs, &z[1..])?,
+            bout(query, &a)?,
+            bout(relative, &z)?,
+        ];
+        check(e, d, &args)?;
+        encode(
+            e,
+            pipeline(r, d, Q, 32, 0)?,
+            &args,
+            &self.p,
+            MTLSize::new(24, n as u64, 1),
+            32,
+        );
+        Ok(())
+    }
+    /// Projected F32 `[R,1024]`, history BF16 `[lanes,4,1024]`, taps BF16
+    /// `[4,1024]`. Global requires F32 projected coefficients `[R,8,4]` for
+    /// both planes. Produces clipped K and unweighted RMS V, BF16 `[R,8,128]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_kv(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        cache: &VisitCache<'_>,
+        key: &MlxBuffer,
+        value: &MlxBuffer,
+        kt: &MlxBuffer,
+        vt: &MlxBuffer,
+        dynamic: Option<(&MlxBuffer, &MlxBuffer)>,
+        keys: &MlxBuffer,
+        values: &MlxBuffer,
+    ) -> Result<()> {
+        let n = self.rows();
+        let hist = [self.lanes(), 4, K];
+        let raw = [n, K];
+        let kv = [n, 8, 128];
+        let (dk, dv) = match (self.p.global, dynamic) {
+            (1, Some((k, v))) => (f(k, &[n, 8, 4])?, f(v, &[n, 8, 4])?),
+            (0, None) => (f(key, &raw)?, f(value, &raw)?),
+            _ => return Err(error("global KV alone requires both dynamic projections")),
+        };
+        let args = [
+            f(key, &raw)?,
+            f(value, &raw)?,
+            b(cache.key_history, &hist)?,
+            b(cache.value_history, &hist)?,
+            b(kt, &[4, K])?,
+            b(vt, &[4, K])?,
+            dk,
+            dv,
+            bout(keys, &kv)?,
+            bout(values, &kv)?,
+        ];
+        check(e, d, &args)?;
+        self.preserve_cache(cache, &args[8..])?;
+        encode(
+            e,
+            pipeline(r, d, KV, 32, 0)?,
+            &args,
+            &self.p,
+            MTLSize::new(16, n as u64, 1),
+            32,
+        );
+        Ok(())
+    }
+    /// Read prior KV and the causal prefix of the separate incoming planes;
+    /// do not evict a wrapped entry needed by an earlier verify row. BF16
+    /// Q/relative as above, profiles `[16,1024]` indexed backwards from the
+    /// query, BF16 incoming `[R,8,128]`. F32 sink `[R,24]` and gate
+    /// `[R,24,128]` projections cross BF16 before use. The gated result is
+    /// widened BF16 in F32 `[R,24,128]`, ready for the dense output GEMV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_attention(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        q: &MlxBuffer,
+        rel: &MlxBuffer,
+        table: &MlxBuffer,
+        sink: &MlxBuffer,
+        gate: &MlxBuffer,
+        old_k: &MlxBuffer,
+        old_v: &MlxBuffer,
+        k: &MlxBuffer,
+        v: &MlxBuffer,
+        scratch: Option<&MlxBuffer>,
+        output: &MlxBuffer,
+    ) -> Result<()> {
+        let n = self.rows();
+        let query = [n, 24, 128];
+        let kv = [n, 8, 128];
+        let scratch = match (self.attention_scratch_shape(), scratch) {
+            (Some(s), Some(x)) => out(x, &s)?,
+            (None, None) => f(gate, &query)?,
+            _ => return Err(error("incorrect attention scratch presence")),
+        };
+        let mut args = [
+            b(q, &query)?,
+            b(rel, &[n, 24, 16])?,
+            b(table, &[16, K])?,
+            f(sink, &[n, 24])?,
+            f(gate, &query)?,
+            b(old_k, &self.plane())?,
+            b(old_v, &self.plane())?,
+            b(k, &kv)?,
+            b(v, &kv)?,
+            scratch,
+            out(output, &query)?,
+        ];
+        check(e, d, &args)?;
+        let pipe = pipeline(r, d, ATTN, 256, 0)?;
+        let mut p = self.p;
+        for stage in 0..if p.splits == 0 { 1 } else { 3 } {
+            p.stage = stage;
+            if p.splits != 0 {
+                // Statistics -> statistics + PV -> final gated output.
+                args[9].read = stage != 0;
+                args[9].write = stage != 2;
+                args[10].write = stage == 2;
+            }
+            let parts = if stage == 2 { 1 } else { p.splits.max(1) };
+            encode(
+                e,
+                pipe,
+                &args,
+                &p,
+                MTLSize::new(24, n as u64, parts as u64),
+                256,
+            )
+        }
+        Ok(())
+    }
+    /// F32 projected writer, incoming live stream, residual result `[R,2304]`.
+    /// Static BF16 taps `[4,2304]`. Attention residuals stay F32; FFN rounds
+    /// only after adding the BF16-convolved writer to the unrounded residual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_writer(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        cache: &VisitCache<'_>,
+        raw: &MlxBuffer,
+        taps: &MlxBuffer,
+        live: &MlxBuffer,
+        finish: Finish<'_>,
+        result: &MlxBuffer,
+    ) -> Result<()> {
+        let mut p = self.p;
+        let shape = [self.rows(), W];
+        let saved = match finish {
+            Finish::Attention => f(live, &shape)?,
+            Finish::Boundary { save } => {
+                p.stage = 1;
+                out(save, &shape)?
+            }
+            Finish::Ffn => {
+                p.stage = 2;
+                f(live, &shape)?
+            }
+        };
+        let history = if p.stage == 2 {
+            cache.ffn_history
+        } else {
+            cache.attention_history
+        };
+        let args = [
+            f(raw, &shape)?,
+            b(taps, &[4, W])?,
+            b(history, &[self.lanes(), 4, W])?,
+            f(live, &shape)?,
+            saved,
+            out(result, &shape)?,
+        ];
+        check(e, d, &args)?;
+        self.preserve_cache(cache, &args[4..])?;
+        encode(
+            e,
+            pipeline(r, d, WRITE, 256, 0)?,
+            &args,
+            &p,
+            MTLSize::new(9, self.rows() as u64, 1),
+            256,
+        );
+        Ok(())
+    }
+    /// Publish only accepted prefixes. `raw` = K, V, attention and FFN
+    /// pre-convolution F32 rows in that order. No whole-cache copies. Advance
+    /// host cursors by `accepted` after successful command completion only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_commit(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        cache: &VisitCache<'_>,
+        keys: &MlxBuffer,
+        values: &MlxBuffer,
+        raw: [&MlxBuffer; 4],
+        accepted: &[u32],
+    ) -> Result<()> {
+        let mut p = self.p;
+        let n = self.rows();
+        let l = self.lanes();
+        if accepted.len() != l || accepted.iter().zip(p.valid).any(|(&a, v)| a > v) {
+            return Err(error("accepted count exceeds lane prefix"));
+        }
+        p.valid[..l].copy_from_slice(accepted);
+        let [k, v, kh, vh, ah, fh] = self.cache_planes(cache)?;
+        let args = [
+            b(keys, &[n, 8, 128])?,
+            b(values, &[n, 8, 128])?,
+            f(raw[0], &[n, K])?,
+            f(raw[1], &[n, K])?,
+            f(raw[2], &[n, W])?,
+            f(raw[3], &[n, W])?,
+            k,
+            v,
+            kh,
+            vh,
+            ah,
+            fh,
+        ];
+        check(e, d, &args)?;
+        encode(
+            e,
+            pipeline(r, d, COMMIT, 256, 0)?,
+            &args,
+            &p,
+            MTLSize::new(9, n as u64, 1),
+            256,
+        );
+        Ok(())
+    }
+    /// F32 normalized-key **and** normalized-value attention over a prefix
+    /// `[blocks,R,2304]` (0..=4 blocks, `None` for zero) followed by live
+    /// `[R,2304]`. Queries `[S,2304]`, output `[S,R,2304]`, S=1,3 or 4.
+    /// Bypass for the initial visit. For messages pass just the later saved
+    /// block and prior final live, not the restored prelude or first core input.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_depth(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        blocks: Option<&MlxBuffer>,
+        live: &MlxBuffer,
+        queries: &MlxBuffer,
+        result: &MlxBuffer,
+    ) -> Result<()> {
+        let n = self.rows();
+        let mut p = self.p;
+        let [s @ (1 | 3 | 4), W] = *queries.shape() else {
+            return Err(error("invalid depth queries"));
+        };
+        let bank = if let Some(x) = blocks {
+            let [m @ 1..=4, _, W] = *x.shape() else {
+                return Err(error("invalid completed blocks"));
+            };
+            p.count = m as u32;
+            f(x, &[m, n, W])?
+        } else {
+            f(live, &[n, W])?
+        };
+        if s == 4 && p.count != 1 {
+            return Err(error("messages require two bank entries"));
+        }
+        let args = [
+            bank,
+            f(live, &[n, W])?,
+            f(queries, &[s, W])?,
+            out(result, &[s, n, W])?,
+        ];
+        check(e, d, &args)?;
+        encode(
+            e,
+            pipeline(r, d, DEPTH, 256, 0)?,
+            &args,
+            &p,
+            MTLSize::new(s as u64, n as u64, 1),
+            256,
+        );
+        Ok(())
+    }
+    /// Normalize depth streams for projections. F32 states `[A,R,2304]` and
+    /// BF16 gamma `[A,2304]`, A=1 or 3. With messages, compute the rank-64
+    /// gates entirely in F32 before learned RMS. A single local mix broadcasts
+    /// across three distinct gates. Output F32 `[S,R,2304]` widened from BF16;
+    /// without messages S=A. Use A=1 also for first/terminal and MLP streams.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_inputs(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        states: &MlxBuffer,
+        gamma: &MlxBuffer,
+        messages: Option<&Messages<'_>>,
+        result: &MlxBuffer,
+    ) -> Result<()> {
+        let [a @ (1 | 3), _, W] = *states.shape() else {
+            return Err(error("invalid depth streams"));
+        };
+        let n = self.rows();
+        let mut p = self.p;
+        p.count = a as u32;
+        let state = f(states, &[a, n, W])?;
+        let scale = b(gamma, &[a, W])?;
+        let Some(m) = messages else {
+            let args = [state, scale, state, state, out(result, &[a, n, W])?];
+            check(e, d, &args)?;
+            encode(
+                e,
+                pipeline(r, d, NORM, 256, 0)?,
+                &args,
+                &p,
+                MTLSize::new(a as u64, n as u64, 1),
+                256,
+            );
+            return Ok(());
+        };
+        let [s @ (1 | 3), _, W] = *m.mixed.shape() else {
+            return Err(error("invalid message streams"));
+        };
+        if s < a {
+            return Err(error("missing message gate"));
+        }
+        let msg = f(m.mixed, &[s, n, W])?;
+        let down = b(m.down, &[s, 64, 2 * W])?;
+        let up = b(m.forget_gain, &[s, 2 * W, 64])?;
+        let pair = out(m.pair, &[s, n, 2 * W])?;
+        let mid = out(m.mid, &[s, n, 64])?;
+        let dst = out(result, &[s, n, W])?;
+        check(e, d, &[state, scale, msg, down, up, pair, mid, dst])?;
+        if [down, up].iter().any(|x| x.range.0 % 8 != 0)
+            || [pair, mid].iter().any(|x| x.range.0 % 16 != 0)
+        {
+            return Err(error("unaligned message projection"));
+        }
+        let gemv = if n < 4 {
+            dense_gemv_bf16_f32
+        } else {
+            dense_gemv_bf16_f32_tiled4
+        };
+        let (name, shared) = if n < 4 {
+            ("hf2q_dense_gemv_bf16_f32_4", 256)
+        } else {
+            ("hf2q_dense_gemv_bf16_f32_r1_4", 1024)
+        };
+        pipeline(r, d, name, 128, shared)?;
+        p.stage = 1;
+        p.streams = s as u32;
+        encode(
+            e,
+            pipeline(r, d, NORM, 256, 0)?,
+            &[state, scale, msg, state, pair],
+            &p,
+            MTLSize::new((2 * s) as u64, n as u64, 1),
+            256,
+        );
+        for (weight, input, output, k, cols) in
+            [(down, pair, mid, 4608, 64), (up, mid, pair, 64, 4608)]
+        {
+            capture(
+                e,
+                &[
+                    weight,
+                    Arg {
+                        read: true,
+                        write: false,
+                        ..input
+                    },
+                    output,
+                ],
+            );
+            gemv(
+                e,
+                r,
+                d,
+                weight.buf,
+                input.buf,
+                output.buf,
+                &DenseMmBf16F32Params {
+                    m: n as u32,
+                    n: cols,
+                    k,
+                    src0_batch: s as u32,
+                    src1_batch: s as u32,
+                },
+            )?;
+            e.memory_barrier();
+        }
+        p.stage = 2;
+        encode(
+            e,
+            pipeline(r, d, NORM, 256, 0)?,
+            &[
+                state,
+                scale,
+                msg,
+                Arg {
+                    read: true,
+                    write: false,
+                    ..pair
+                },
+                dst,
+            ],
+            &p,
+            MTLSize::new(s as u64, n as u64, 1),
+            256,
+        );
+        Ok(())
+    }
+}
