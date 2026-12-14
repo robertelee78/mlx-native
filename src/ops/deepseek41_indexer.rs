@@ -589,9 +589,10 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     }
     encoder.memory_barrier();
 
-    // One radix group per query avoids sorting and merging every 1024
-    // keys. Keep the block-parallel schedule on latency-bound short rows.
-    if served && queries >= 128 {
+    // Bulk rows amortize streaming radix. For short decode, use a single
+    // register group when the complete row fits; keep the merge schedule
+    // outside the measured range. Both paths leave the original scores live.
+    if served && (queries >= 128 || (queries <= 6 && (16384..=131072).contains(&kv_len))) {
         if encoder.is_capturing() {
             encoder.set_pending_buffer_ranges(vec![buffer_range(scratch)], vec![buffer_range(output)]);
         }

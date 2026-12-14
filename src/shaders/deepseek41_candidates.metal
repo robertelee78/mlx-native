@@ -275,3 +275,129 @@ kernel void deepseek41_candidate_gathered_topk_i32(
     threadgroup uint2 shared[9];
     masked_topk<true>(p, scores, candidates, output, stride, column, row, tid, sg, lane, bins, shared);
 }
+
+// The direct top-k excludes nonfinite scores; the independent candidate
+// pass uses +inf to pin its latest block. Do not conflate the orderings.
+inline uint served_rank(uint bits) {
+    return bits == 0x7f800000u ? 0u : candidate_key(bits);
+}
+
+// One group per short decode row. Keep contiguous stripes in registers:
+// both the tie break and the final output order are original position.
+// The two passes share only a 512-word list of winning octets.
+template <uint S, bool blocks>
+inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bins,
+                            threadgroup uint2 *scan, threadgroup int *selected,
+                            device int *out, int offset, uint tid, uint sg, uint lane) {
+    uint prefix = 0, known = 0, quota = 512;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint i = tid; i < 2048; i += 1024) {
+            atomic_store_explicit(bins + i, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < S; ++i) {
+            const uint digit = (keys[i] >> shift) & 255u;
+            const uint vote = uint((keys[i] & known) == prefix);
+            const bool same = simd_all(digit == simd_broadcast_first(digit));
+            const uint votes = same ? simd_sum(vote) : vote;
+            if (votes && (!same || lane == 0)) {
+                atomic_fetch_add_explicit(bins + 256 * (sg & 7) + digit, votes, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Only the first eight SIMD groups reduce the histograms. All
+        // groups must reach the barriers before reusing either workspace.
+        const uint digit = 255 - (tid & 255);
+        uint count = 0;
+        if (tid < 256) {
+            for (uint i = 0; i < 8; ++i) {
+                count += atomic_load_explicit(bins + 256 * i + digit, memory_order_relaxed);
+            }
+        }
+        uint before = simd_prefix_exclusive_sum(count);
+        if (lane == 31) scan[sg].x = before + count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 256) {
+            for (uint i = 0; i < sg; ++i) before += scan[i].x;
+            if (before < quota && quota <= before + count) {
+                scan[32] = uint2(prefix | (digit << shift), quota - before);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = scan[32].x;
+        quota = scan[32].y;
+        known |= 255u << shift;
+    }
+    if (!prefix) quota = 0; // never let padding or -inf win
+    uint2 counts = 0;
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) counts += uint2(keys[i] > prefix, keys[i] == prefix);
+    uint2 prior = simd_prefix_exclusive_sum(counts);
+    if (lane == 31) scan[sg] = prior + counts;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 total = scan[lane];
+    prior += simd_shuffle(simd_prefix_exclusive_sum(total), ushort(sg));
+    const uint end = simd_sum(total.x) + quota;
+    if (end + tid < 512) {
+        if (blocks) selected[end + tid] = -1;
+        else out[end + tid] = -1;
+    }
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint2 here(keys[i] > prefix, keys[i] == prefix);
+        if (here.x || (here.y && prior.y < quota)) {
+            const uint rank = prior.x + min(quota, prior.y);
+            const uint pos = S * tid + i;
+            if (blocks) selected[rank] = int(pos);
+            else out[rank] = selected[pos / 8] * 8 + int(pos % 8) + offset;
+        }
+        prior += here;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <uint S>
+kernel void register_topk(constant CandidateParams &p [[buffer(0)]],
+                          device const uint *scores [[buffer(1)]],
+                          device int *out [[buffer(2)]],
+                          constant uint2 &layout [[buffer(3)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    threadgroup int selected[512];
+    const uint valid = candidate_reachable(p, row);
+    scores += ulong(row) * p.width;
+    out += ulong(row) * layout.x + layout.y;
+    // An omitted octet has 512 other octets each containing a better
+    // position (or an equal, earlier one). It cannot contain a winner.
+    // This is the unmasked result: no newest-block pin at this level.
+    uint peaks[S];
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint first = (tid * S + i) * 8;
+        uint best = 0;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            if (first + j < valid) best = max(best, served_rank(scores[first + j]));
+        }
+        peaks[i] = best;
+    }
+    register_select<S, true>(peaks, bins, scan, selected, out, 0, tid, sg, lane);
+    uint keys[4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const int block = selected[tid / 2];
+        const uint pos = uint(block) * 8 + tid % 2 * 4 + i;
+        keys[i] = block >= 0 && pos < valid ? served_rank(scores[pos]) : 0;
+    }
+    register_select<4, false>(keys, bins, scan, selected, out, p.offset, tid, sg, lane);
+}
+
+template [[host_name("deepseek41_served_register_5")]]
+kernel decltype(register_topk<5>) register_topk<5>;
+template [[host_name("deepseek41_served_register_16")]]
+kernel decltype(register_topk<16>) register_topk<16>;

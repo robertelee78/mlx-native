@@ -20,11 +20,15 @@ const SELECT: &str = "deepseek41_candidate_blocks_i32";
 const MASKED: &str = "deepseek41_candidate_masked_topk_i32";
 const GATHERED: &str = "deepseek41_candidate_gathered_topk_i32";
 const CAUSAL: &str = "deepseek41_served_index_topk_i32";
+const REGISTER_5: &str = "deepseek41_served_register_5";
+const REGISTER_16: &str = "deepseek41_served_register_16";
 const THREADS: u64 = 256;
 pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(CAUSAL, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    registry.register_source(REGISTER_5, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    registry.register_source(REGISTER_16, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     for name in DEEPSEEK41_CANDIDATE_KERNELS {
         registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
@@ -188,7 +192,15 @@ pub(super) fn select_causal(
         capacity: index.top_k,
         offset: index.offset,
     };
-    let select = pipeline(registry, device, CAUSAL)?;
+    let (kernel, threads) = match (p.queries, p.width) {
+        (1..=6, ..=40960) => (REGISTER_5, 1024),
+        (1..=6, _) => (REGISTER_16, 1024),
+        _ => (CAUSAL, THREADS),
+    };
+    let select = pipeline(registry, device, kernel)?;
+    if select.max_total_threads_per_threadgroup() < threads {
+        return Err(invalid("unsupported register selection geometry"));
+    }
     encoder.set_op_kind(CapturedOpKind::Other);
     encoder.encode_threadgroups_with_args(
         select,
@@ -199,7 +211,7 @@ pub(super) fn select_causal(
             (3, KernelArg::Bytes(as_bytes(&layout))),
         ],
         MTLSize::new(u64::from(index.batch) * u64::from(index.query_len), 1, 1),
-        MTLSize::new(THREADS, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
     Ok(())
 }

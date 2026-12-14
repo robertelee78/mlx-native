@@ -222,6 +222,49 @@ fn f32_cutoff_survives_causal_mask_and_cross_block_selection() {
 }
 
 #[test]
+fn short_register_rows_keep_causal_ties_across_octets_and_simd_groups() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    for (batch, rows, keys, start, ratio) in [
+        (2, 6, 16384, 0, 2),       // empty row, padding and batch stride
+        (1, 1, 33000, 65999, 2),
+        (1, 2, 40960, 40958, 1),
+        (1, 6, 40961, 81916, 2),
+        (1, 6, 69632, 69626, 1),
+        (1, 2, 131072, 131070, 1),
+        (1, 1, 131073, 131072, 1), // larger than a register row
+    ] {
+        let mut c = Case::new(batch, rows, keys, start, ratio);
+        for row in 0..batch * rows {
+            c.q[row * HEADS * DIM] = bf16::ONE;
+            c.weights[row * HEADS] = 1.;
+        }
+        // A score tie on the last position of each block, superseded by
+        // several adjacent keys in the last, sometimes partial, block.
+        let score = |b: usize, key: usize| {
+            if key + 5 >= keys {
+                3.
+            } else if key % 8 == 7 {
+                2.
+            } else if key % 3 == b {
+                1.
+            } else {
+                0.
+            }
+        };
+        for b in 0..batch {
+            for key in 0..keys {
+                c.kv[(b * keys + key) * DIM] = bf16::from_f32(score(b, key));
+            }
+        }
+        c.check(&device, &mut registry, |row, key| score(row / rows, key));
+    }
+}
+
+#[test]
 fn candidate_tiles_keep_exact_scores_original_positions_and_mask_failures() {
     use mlx_native::ops::deepseek41_candidates::{
         dispatch_deepseek41_masked_topk_into, DeepSeek41CandidateLayout,
