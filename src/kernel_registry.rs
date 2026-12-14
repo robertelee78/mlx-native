@@ -143,6 +143,8 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_rms_")
         || name.starts_with("deepseek41_vision_")
         || name.starts_with("grouped_delta_")
+        || name.starts_with("inkling_activation_")
+        || name.starts_with("inkling_expert_")
         || name.starts_with("inkling_state_")
         || name.starts_with("qsa_")
 }
@@ -1953,6 +1955,12 @@ impl KernelRegistry {
         sources.insert("sdpa_decode".into(), sdpa_decode_src);
         for name in crate::ops::grouped_delta::KERNELS.iter().flatten() {
             sources.insert((*name).into(), include_str!("shaders/grouped_delta.metal"));
+        }
+        for kernel in crate::ops::inkling_activation::KERNELS {
+            sources.insert((*kernel).into(), crate::ops::inkling_activation::SOURCE);
+        }
+        for kernel in crate::ops::inkling_expert::KERNELS {
+            sources.insert((*kernel).into(), crate::ops::inkling_expert::SOURCE);
         }
         for kernel in crate::ops::inkling_state::KERNELS {
             sources.insert((*kernel).into(), crate::ops::inkling_state::SOURCE);

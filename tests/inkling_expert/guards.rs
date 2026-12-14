@@ -1,0 +1,293 @@
+use super::*;
+
+// One nonzero term, or two with exact-real cancellation. Exercise decoding
+// and the final BF16 boundary independently of the activation producer.
+#[test]
+fn isolated_linear_scale_order_extremes_and_invalid_codes() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let batch = Batch::new(1, &[1]).unwrap();
+    let mut codes = alloc(&d, DType::U8, &[1, 32]);
+    let mut outer = alloc(&d, DType::F32, &[1]);
+    let mut factor = alloc(&d, DType::F32, &[1]);
+    let out = alloc(&d, DType::BF16, &[1, 1]);
+    let mut status = alloc(&d, DType::U32, &[1]);
+    for nv in [false, true] {
+        let mut scales = alloc(&d, DType::U8, &[1, if nv { 4 } else { 1 }]);
+        let mut data = alloc(&d, DType::U8, &[1, 1, if nv { 36 } else { 33 }]);
+        let cases: &[(u8, u8, u8, u8, u8, f32, f32, Option<u16>)] = if nv {
+            &[
+                // Both products before factors would exceed the F16 range.
+                (
+                    126,
+                    7,
+                    0,
+                    126,
+                    7,
+                    1. / 128.,
+                    1. / 64.,
+                    Some(bf16::from_f32(2688. * 2688. / 8192.).to_bits()),
+                ),
+                // Factoring out either outer scale would produce zero instead.
+                (
+                    40,
+                    1,
+                    11,
+                    40,
+                    0x13,
+                    13. / 71.,
+                    260. * (1. / 1536.),
+                    Some(0xaf00),
+                ),
+                (56, 2, 0, 56, 2, f32::from_bits(0x10000), 1., Some(1)),
+                (56, 2, 0, 56, 2, 1., f32::from_bits(0x10000), Some(1)),
+                (56, 2, 0, 56, 2, 0., 1., Some(0)),
+                (56, 2, 0, 56, 2, -1., 1., None),
+                (56, 2, 0, 56, 2, 1., -1., None),
+                (56, 2, 0, 56, 2, f32::NAN, 1., None),
+                (56, 2, 0, 56, 2, 1., f32::INFINITY, None),
+                (56, 2, 0, 56, 2, f32::MAX, 1., None), // finite F32, BF16 overflow
+                (126, 7, 0, 56, 0, f32::MAX, 1., None), // decode overflow even if x=0
+                (56, 0, 0, 126, 7, 1., f32::MAX, None),
+                (127, 0, 0, 56, 2, 1., 1., None),
+                (128, 0, 0, 56, 2, 1., 1., None),
+                (56, 2, 0, 255, 0, 1., 1., None),
+            ]
+        } else {
+            &[
+                (0, 56, 0, 127, 56, 0., 0., Some(0x0040)),
+                (136, 56, 0, 0, 1, 0., 0., Some(0x0040)),
+                (127, 184, 0, 127, 56, 0., 0., Some(0xbf80)),
+                (254, 56, 0, 0, 56, 0., 0., Some(0x3f80)),
+                (127, 0, 0, 127, 0, 0., 0., Some(0)),
+                (255, 56, 0, 127, 56, 0., 0., None),
+                (127, 56, 0, 255, 56, 0., 0., None),
+                (127, 127, 0, 127, 56, 0., 0., None),
+                (127, 255, 0, 127, 56, 0., 0., None),
+                (127, 56, 0, 127, 127, 0., 0., None),
+                (127, 56, 0, 127, 255, 0., 0., None),
+                (254, 64, 0, 127, 0, 0., 0., None),
+                (127, 0, 0, 254, 64, 0., 0., None),
+                (254, 56, 0, 128, 56, 0., 0., None),
+            ]
+        };
+        for &(ws, w0, w1, xs, x0, wf, xf, want) in cases {
+            let wire = data.as_mut_slice::<u8>().unwrap();
+            wire[0] = ws;
+            let start = if nv { 4 } else { 1 };
+            wire[start] = w0;
+            wire[start + 1] = w1;
+            codes.as_mut_slice::<u8>().unwrap()[0] = x0;
+            scales.as_mut_slice::<u8>().unwrap()[0] = xs;
+            fill(&mut outer, |_| xf);
+            fill(&mut factor, |_| wf);
+            fill(&mut status, |_| 0x40000000u32);
+            let packed = if nv {
+                Packed::Nvfp4 {
+                    weights: &data,
+                    factors: &factor,
+                }
+            } else {
+                Packed::Mxfp8(&data)
+            };
+            let mut e = d.command_encoder().unwrap();
+            batch
+                .dispatch_project(
+                    &mut e,
+                    &mut r,
+                    &d,
+                    Projection::Linear(packed),
+                    &[127],
+                    Routing::Single(127),
+                    Activation {
+                        codes: &codes,
+                        scales: &scales,
+                        outer: nv.then_some(&outer),
+                    },
+                    &out,
+                    &status,
+                )
+                .unwrap();
+            e.commit_and_wait().unwrap();
+            assert_eq!(u(&status)[0] & 0x40000000, 0x40000000);
+            let got = (u(&status)[0] == 0x40000000).then(|| b(&out)[0].to_bits());
+            assert_eq!(
+                got, want,
+                "nv={nv} weight=({ws},{w0},{w1},{wf}) activation=({xs},{x0},{xf})"
+            );
+        }
+    }
+}
+
+#[test]
+fn bad_ids_do_not_index_outside_the_resident_bank() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let batch = Batch::new(1, &[1]).unwrap();
+    let codes = alloc(&d, DType::U8, &[1, 32]);
+    let scales = alloc(&d, DType::U8, &[1, 1]);
+    let mut ids = alloc(&d, DType::U32, &[1, 8]);
+    let data = alloc(&d, DType::U8, &[8, 1, 33]);
+    let out = alloc(&d, DType::BF16, &[8, 1]);
+    let mut status = alloc(&d, DType::U32, &[1]);
+    for id in [0, 8, 127, 128, u32::MAX] {
+        fill(&mut ids, |j| if j == 7 { id } else { j as u32 });
+        fill(&mut status, |_| 0u32);
+        let mut e = d.command_encoder().unwrap();
+        batch
+            .dispatch_project(
+                &mut e,
+                &mut r,
+                &d,
+                Projection::Linear(Packed::Mxfp8(&data)),
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                Routing::Top8(&ids),
+                Activation {
+                    codes: &codes,
+                    scales: &scales,
+                    outer: None,
+                },
+                &out,
+                &status,
+            )
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        assert_ne!(u(&status), &[0], "id={id}");
+    }
+}
+
+#[test]
+fn malformed_metadata_and_overlaps_are_rejected_before_encoding() {
+    for (stride, valid) in [
+        (0, &[1][..]),
+        (4097, &[1][..]),
+        (1, &[][..]),
+        (1, &[0][..]),
+        (1, &[2][..]),
+        (1, &[1; 5][..]),
+    ] {
+        assert!(Batch::new(stride, valid).is_err());
+    }
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut e = d.command_encoder().unwrap();
+    let batch = Batch::new(1, &[1]).unwrap();
+    let codes = alloc(&d, DType::U8, &[1, 32]);
+    let scales = alloc(&d, DType::U8, &[1, 4]);
+    let outer = alloc(&d, DType::F32, &[1]);
+    let data = alloc(&d, DType::U8, &[1, 1, 36]);
+    let factor = alloc(&d, DType::F32, &[1]);
+    let out = alloc(&d, DType::BF16, &[1, 1]);
+    let status = alloc(&d, DType::U32, &[1]);
+    let packed = Packed::Nvfp4 {
+        weights: &data,
+        factors: &factor,
+    };
+    let projection = Projection::Linear(packed);
+    let activation = Activation {
+        codes: &codes,
+        scales: &scales,
+        outer: Some(&outer),
+    };
+    let mut project =
+        |p: Projection<'_>, ids: &[u32], a: Activation<'_>, out: &MlxBuffer, status: &MlxBuffer| {
+            batch.dispatch_project(
+                &mut e,
+                &mut r,
+                &d,
+                p,
+                ids,
+                Routing::Single(7),
+                a,
+                out,
+                status,
+            )
+        };
+    for ids in [&[][..], &[7, 7], &[128], &[6], &[7; 129]] {
+        assert!(project(projection, ids, activation, &out, &status).is_err());
+    }
+    for p in [
+        Projection::W13(packed),
+        Projection::W2(packed),
+        Projection::W13Split {
+            gate: packed,
+            up: packed,
+        },
+        Projection::Linear(Packed::Mxfp8(&data)),
+    ] {
+        assert!(project(p, &[7], activation, &out, &status).is_err());
+    }
+    let wrong = data.clone().with_shape(vec![1, 36]).unwrap();
+    assert!(project(
+        Projection::Linear(Packed::Nvfp4 {
+            weights: &wrong,
+            factors: &factor
+        }),
+        &[7],
+        activation,
+        &out,
+        &status
+    )
+    .is_err());
+    let shifted = alloc(&d, DType::F32, &[2]).slice_view(2, 1);
+    for a in [
+        Activation {
+            outer: None,
+            ..activation
+        },
+        Activation {
+            outer: Some(&shifted),
+            ..activation
+        },
+        Activation {
+            scales: &codes,
+            ..activation
+        },
+        Activation {
+            codes: &data,
+            ..activation
+        },
+    ] {
+        assert!(project(projection, &[7], a, &out, &status).is_err());
+    }
+    assert!(project(projection, &[7], activation, &out, &outer).is_err());
+    assert!(project(projection, &[7], activation, &outer, &status).is_err());
+    project(projection, &[7], activation, &out, &status).unwrap();
+    let logits = alloc(&d, DType::F32, &[1, 8]);
+    let bias = alloc(&d, DType::F32, &[8]);
+    let ids = alloc(&d, DType::U32, &[1, 8]);
+    let weights = alloc(&d, DType::F32, &[1, 8]);
+    assert!(batch
+        .dispatch_top8(&mut e, &mut r, &d, &logits, &bias, &ids, &logits, &status)
+        .is_err());
+    assert!(batch
+        .dispatch_top8(
+            &mut e,
+            &mut r,
+            &d,
+            &logits,
+            &bias,
+            &ids,
+            &weights,
+            &ids.slice_view(4, 1)
+        )
+        .is_err());
+    let gate = alloc(&d, DType::BF16, &[1, 2]);
+    let overlap = gate.slice_view(2, 1).with_shape(vec![1, 1]).unwrap();
+    assert!(batch
+        .dispatch_swiglu(&mut e, &mut r, &d, &gate, &overlap, &status)
+        .is_err());
+    let down = alloc(&d, DType::BF16, &[8, 1]);
+    let first = down.slice_view(0, 1).with_shape(vec![1, 1]).unwrap();
+    let sum = alloc(&d, DType::F32, &[1, 1]);
+    assert!(batch
+        .dispatch_reduce(&mut e, &mut r, &d, &ids, &weights, &down, &sum, &first, &status)
+        .is_err());
+    let router = alloc(&d, DType::BF16, &[8, 2]);
+    assert!(batch
+        .dispatch_router(&mut e, &mut r, &d, &gate, &router, &weights, &outer)
+        .is_err());
+    e.commit_and_wait().unwrap();
+    assert_eq!(u(&status), &[0]);
+    assert_eq!(b(&out), &[bf16::ZERO]);
+}

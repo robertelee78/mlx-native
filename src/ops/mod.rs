@@ -166,6 +166,8 @@ pub mod gated_delta_net_kkt;
 pub mod gated_delta_net_recompute_wu;
 pub mod gdn_window_fused;
 pub mod grouped_delta;
+pub mod inkling_activation;
+pub mod inkling_expert;
 pub mod inkling_state;
 pub mod outer_product;
 pub mod qdq_affine;

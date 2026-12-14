@@ -1,0 +1,524 @@
+//! Packed expert inference primitives. No weight expansion, host readback, graph
+//! policy or activation encoding. This is the per-token candidate arithmetic,
+//! not a claim of training equivalence. The ordinary packed matmuls do not
+//! consume separate activation planes or apply both F32 factors before the dot.
+//!
+//! Rows are lane-major. Invalid tails are zeroed without reading their inputs.
+//! Routes are in **score** order; slotted tensors are flattened `[R*S,N]` in
+//! increasing **logical expert id** order (S=1 or 8), independent of bank order.
+//! All buffers are contiguous, caller-owned and retained through completion.
+//! Order external producers before dispatch. Each dispatch ends with a barrier.
+//! Initialize `status: U32[1]` to zero before the chain and check it after
+//! completion. Any nonzero value invalidates the entire chain: malformed active
+//! codes, factors, routes, nonfinite arithmetic and BF16 overflow atomically OR
+//! an error bit. No dispatch clears it. Metadata errors fail before encoding.
+
+use crate::device::metal_device_registry_id;
+use crate::encoder::{CommandEncoder, KernelArg, MemRange};
+use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
+use metal::MTLSize;
+
+const ROUTER: &str = "inkling_expert_router";
+const TOP8: &str = "inkling_expert_top8";
+const NV_MV: &str = "inkling_expert_nvfp4_mv";
+const NV_MM: &str = "inkling_expert_nvfp4_mm";
+const MX_MV: &str = "inkling_expert_mxfp8_mv";
+const MX_MM: &str = "inkling_expert_mxfp8_mm";
+const SWIGLU: &str = "inkling_expert_swiglu";
+const REDUCE: &str = "inkling_expert_reduce";
+pub(crate) const KERNELS: &[&str] = &[ROUTER, TOP8, NV_MV, NV_MM, MX_MV, MX_MM, SWIGLU, REDUCE];
+pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_expert.metal");
+
+/// Activation codes are **not** GGUF rows. For A activation rows, NV uses
+/// U8 `[A,K/2]` (low nibble even), U8 `[A,K/16]`, F32 `[A]` outer; MX uses
+/// U8 `[A,K]`, U8 `[A,K/32]`, no outer. A=R for broadcast, R*S for W2.
+#[derive(Clone, Copy)]
+pub struct Activation<'a> {
+    pub codes: &'a MlxBuffer,
+    pub scales: &'a MlxBuffer,
+    pub outer: Option<&'a MlxBuffer>,
+}
+
+/// Physical bank `U8[P,N,row_bytes]`, including the expert axis when P=1.
+#[derive(Clone, Copy)]
+pub enum Packed<'a> {
+    /// Wire 40, 36 bytes per 64 values. Factors are direct binary32
+    /// `amax / denominator` in physical order, F32 `[P]`.
+    Nvfp4 {
+        weights: &'a MlxBuffer,
+        factors: &'a MlxBuffer,
+    },
+    /// Wire 43, 33 bytes per 32 values, one exponent per row block.
+    Mxfp8(&'a MlxBuffer),
+}
+
+#[derive(Clone, Copy)]
+pub enum Projection<'a> {
+    /// Whole-block K, K and N in 1..=2304. Broadcast over selected experts.
+    Linear(Packed<'a>),
+    /// K=2304, N=2304, gate and up in alternating physical rows.
+    W13(Packed<'a>),
+    /// Two K=2304, N=1152 banks. Output is still interleaved.
+    W13Split { gate: Packed<'a>, up: Packed<'a> },
+    /// K=1152, N=2304. One activation row per selected expert.
+    W2(Packed<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Routing<'a> {
+    /// One logical expert for every active input row.
+    Single(u32),
+    /// Distinct logical ids U32 `[R,8]`, as produced by [`Batch::dispatch_top8`].
+    Top8(&'a MlxBuffer),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Batch {
+    stride: u32,
+    rows: u32,
+    valid: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    valid: [u32; 4],
+    stride: u32,
+    rows: u32,
+    k: u32,
+    n: u32,
+    slots: u32,
+    experts: u32,
+    split: u32,
+    slotted: u32,
+    single: u32,
+    bank: [u8; 128],
+}
+
+fn invalid(s: &str) -> MlxError {
+    MlxError::InvalidArgument(format!("inkling_expert: {s}"))
+}
+
+#[derive(Clone, Copy)]
+struct Arg<'a> {
+    buffer: &'a MlxBuffer,
+    range: MemRange,
+    write: bool,
+}
+fn arg<'a>(x: &'a MlxBuffer, ty: DType, shape: &[usize], write: bool) -> Result<Arg<'a>> {
+    let bytes = shape
+        .iter()
+        .try_fold(ty.size_of(), |a, &b| a.checked_mul(b))
+        .ok_or_else(|| invalid("extent overflow"))?;
+    let offset = usize::try_from(x.byte_offset()).map_err(|_| invalid("offset overflow"))?;
+    let base = x.contents_ptr() as usize;
+    let start = base
+        .checked_add(offset)
+        .ok_or_else(|| invalid("address overflow"))?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("end overflow"))?;
+    if x.dtype() != ty
+        || x.shape() != shape
+        || x.data_byte_len() != bytes
+        || base == 0
+        || start % ty.size_of() != 0
+        || offset % ty.size_of() != 0
+        || offset.checked_add(bytes).is_none_or(|n| n > x.byte_len())
+        || write && (x.is_file_backed() || !x.is_cpu_writable())
+    {
+        return Err(invalid(&format!(
+            "expected aligned {} {ty} {shape:?} with exact extent, got {} {:?}",
+            if write { "writable" } else { "readable" },
+            x.dtype(),
+            x.shape()
+        )));
+    }
+    Ok(Arg {
+        buffer: x,
+        range: (start, end),
+        write,
+    })
+}
+fn matrix(x: &MlxBuffer) -> Result<(usize, usize)> {
+    match x.shape() {
+        &[m, n @ 1..=2304] => Ok((m, n)),
+        _ => Err(invalid("expected a matrix of width 1..=2304")),
+    }
+}
+
+// Slot zero is the parameter record, slot one the read-modify-write status.
+// Absent read-only shader arguments get inline aligned bytes, never unrelated
+// buffer views with a different required alignment or hidden dependencies.
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    name: &str,
+    p: &Params,
+    status: &MlxBuffer,
+    args: &[Option<Arg<'_>>],
+    grid: MTLSize,
+) -> Result<()> {
+    let status = arg(status, DType::U32, &[1], true)?;
+    let device = d.registry_id();
+    if e.device_registry_id() != device {
+        return Err(invalid("encoder device mismatch"));
+    }
+    let mut bindings: [_; 11] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[0; 4])));
+    bindings[0].1 = KernelArg::Bytes(bytemuck::bytes_of(p));
+    bindings[1].1 = KernelArg::Buffer(status.buffer);
+    let check_device = |a: &Arg<'_>| {
+        if metal_device_registry_id(a.buffer.metal_buffer().device()) == device {
+            Ok(())
+        } else {
+            Err(invalid("buffer device mismatch"))
+        }
+    };
+    check_device(&status)?;
+    for (i, a) in args.iter().enumerate() {
+        let Some(a) = a else { continue };
+        check_device(a)?;
+        for b in std::iter::once(&status).chain(args[..i].iter().flatten()) {
+            if (a.write || b.write) && a.range.0 < b.range.1 && b.range.0 < a.range.1 {
+                return Err(invalid("overlapping mutable ranges"));
+            }
+        }
+        bindings[i + 2].1 = KernelArg::Buffer(a.buffer);
+    }
+    let metal = d.metal_device();
+    let pipeline = r.get_pipeline(name, metal)?;
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < 32
+        || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
+    {
+        return Err(invalid(
+            "requires SIMD32 and sufficient threadgroup resources",
+        ));
+    }
+    if e.is_capturing() {
+        let ranges = |write| {
+            std::iter::once(status.range)
+                .chain(
+                    args.iter()
+                        .flatten()
+                        .filter(move |a| a.write == write)
+                        .map(|a| a.range),
+                )
+                .collect()
+        };
+        e.set_pending_buffer_ranges(ranges(false), ranges(true));
+    }
+    e.encode_threadgroups_with_args(
+        pipeline,
+        &bindings[..args.len() + 2],
+        grid,
+        MTLSize::new(32, 1, 1),
+    );
+    e.memory_barrier();
+    Ok(())
+}
+
+impl<'a> Packed<'a> {
+    fn planes(self, nv: bool, shape: &[usize; 3]) -> Result<(Arg<'a>, Option<Arg<'a>>)> {
+        let (data, factor) = match self {
+            Self::Nvfp4 { weights, factors } if nv => {
+                (weights, Some(arg(factors, DType::F32, &[shape[0]], false)?))
+            }
+            Self::Mxfp8(data) if !nv => (data, None),
+            _ => return Err(invalid("inconsistent bank codecs")),
+        };
+        Ok((arg(data, DType::U8, shape, false)?, factor))
+    }
+}
+
+impl Batch {
+    /// One to four lanes with nonempty combined valid prefixes; stride is the
+    /// padded row count per lane, 1..=4096. R=stride*valid.len().
+    pub fn new(stride: u32, valid: &[u32]) -> Result<Self> {
+        if !(1..=4).contains(&valid.len())
+            || !(1..=4096).contains(&stride)
+            || valid.iter().all(|&v| v == 0)
+            || valid.iter().any(|&v| v > stride)
+        {
+            return Err(invalid("invalid lane count, stride or valid prefixes"));
+        }
+        let mut batch = Self {
+            stride,
+            rows: stride * valid.len() as u32,
+            valid: [0; 4],
+        };
+        batch.valid[..valid.len()].copy_from_slice(valid);
+        Ok(batch)
+    }
+    fn params(&self, k: usize, n: usize, slots: usize) -> Params {
+        Params {
+            valid: self.valid,
+            stride: self.stride,
+            rows: self.rows,
+            k: k as u32,
+            n: n as u32,
+            slots: slots as u32,
+            experts: 0,
+            split: 0,
+            slotted: 0,
+            single: 0,
+            bank: [u8::MAX; 128],
+        }
+    }
+
+    /// BF16 `[R,K]` input and `[E,K]` router to **unrounded** F32 `[R,E]`
+    /// logits, E=8..=128. Products and reductions are F32, not BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_router(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        input: &MlxBuffer,
+        router: &MlxBuffer,
+        logits: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let (experts, k) = matrix(router)?;
+        if !(8..=128).contains(&experts) {
+            return Err(invalid("router requires 8..=128 experts"));
+        }
+        let rows = self.rows as usize;
+        encode(
+            e,
+            r,
+            d,
+            ROUTER,
+            &self.params(k, experts, 1),
+            status,
+            &[
+                Some(arg(input, DType::BF16, &[rows, k], false)?),
+                Some(arg(router, DType::BF16, &[experts, k], false)?),
+                Some(arg(logits, DType::F32, &[rows, experts], true)?),
+            ],
+            MTLSize::new(experts as u64, self.rows as u64, 1),
+        )
+    }
+
+    /// Stable top eight by sigmoid(logits) + correction (lower id wins ties).
+    /// Logits F32 `[R,E]`, correction F32 `[E]`. Writes U32 ids and normalized
+    /// **uncorrected** F32 weights times eight, both `[R,8]` in score order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_top8(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        logits: &MlxBuffer,
+        bias: &MlxBuffer,
+        ids: &MlxBuffer,
+        weights: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let (_, experts) = matrix(logits)?;
+        if !(8..=128).contains(&experts) {
+            return Err(invalid("top8 requires 8..=128 experts"));
+        }
+        let rows = self.rows as usize;
+        encode(
+            e,
+            r,
+            d,
+            TOP8,
+            &self.params(0, experts, 8),
+            status,
+            &[
+                Some(arg(logits, DType::F32, &[rows, experts], false)?),
+                Some(arg(bias, DType::F32, &[experts], false)?),
+                Some(arg(ids, DType::U32, &[rows, 8], true)?),
+                Some(arg(weights, DType::F32, &[rows, 8], true)?),
+            ],
+            MTLSize::new(self.rows as u64, 1, 1),
+        )
+    }
+
+    /// Multiply encoded activations directly by packed rows. `expert_ids[p]`
+    /// is physical bank row p's logical id (0..127); subsets and permutations
+    /// are legal. Every selected id must be present. Writes BF16 `[R*S,N]`.
+    /// One row uses matvec; longer batches use four-row tiles with masked tails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_project(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        projection: Projection<'_>,
+        expert_ids: &[u32],
+        routing: Routing<'_>,
+        activation: Activation<'_>,
+        out: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let (bank, up) = match projection {
+            Projection::Linear(x) | Projection::W13(x) | Projection::W2(x) => (x, None),
+            Projection::W13Split { gate, up } => (gate, Some(up)),
+        };
+        let nv = matches!(bank, Packed::Nvfp4 { .. });
+        let (_, width) = matrix(activation.codes)?;
+        let k = if nv { width * 2 } else { width };
+        let (_, n) = matrix(out)?;
+        let slotted = matches!(projection, Projection::W2(_));
+        let expected = match projection {
+            Projection::Linear(_) => k <= 2304,
+            Projection::W2(_) => k == 1152 && n == 2304,
+            _ => k == 2304 && n == 2304,
+        };
+        if !expected || k % if nv { 64 } else { 32 } != 0 || nv != activation.outer.is_some() {
+            return Err(invalid(
+                "invalid projection geometry, block width or outer factor presence",
+            ));
+        }
+        let rows = self.rows as usize;
+        let slots = if matches!(routing, Routing::Single(_)) {
+            1
+        } else {
+            8
+        };
+        if !(slots..=128).contains(&expert_ids.len()) {
+            return Err(invalid("invalid physical expert count"));
+        }
+        let mut p = self.params(k, n, slots);
+        p.experts = expert_ids.len() as u32;
+        p.slotted = u32::from(slotted);
+        p.split = u32::from(up.is_some());
+        for (i, &id) in expert_ids.iter().enumerate() {
+            if id >= 128 || p.bank[id as usize] != u8::MAX {
+                return Err(invalid("duplicate or invalid logical expert id"));
+            }
+            p.bank[id as usize] = i as u8;
+        }
+        let ids = match routing {
+            Routing::Single(id) => {
+                if id >= 128 || p.bank[id as usize] == u8::MAX {
+                    return Err(invalid("single expert absent from bank"));
+                }
+                p.single = id;
+                None
+            }
+            Routing::Top8(ids) => Some(arg(ids, DType::U32, &[rows, 8], false)?),
+        };
+        let a = if slotted { rows * slots } else { rows };
+        let bytes = if nv { k / 64 * 36 } else { k / 32 * 33 };
+        let shape = [
+            expert_ids.len(),
+            if up.is_some() { n / 2 } else { n },
+            bytes,
+        ];
+        let (w, factor) = bank.planes(nv, &shape)?;
+        let (w_up, factor_up) = if let Some(up) = up {
+            let (w, f) = up.planes(nv, &shape)?;
+            (Some(w), f)
+        } else {
+            (None, None)
+        };
+        let name = match (nv, rows == 1) {
+            (true, true) => NV_MV,
+            (true, false) => NV_MM,
+            (false, true) => MX_MV,
+            (false, false) => MX_MM,
+        };
+        encode(
+            e,
+            r,
+            d,
+            name,
+            &p,
+            status,
+            &[
+                Some(arg(activation.codes, DType::U8, &[a, width], false)?),
+                Some(arg(
+                    activation.scales,
+                    DType::U8,
+                    &[a, k / if nv { 16 } else { 32 }],
+                    false,
+                )?),
+                activation
+                    .outer
+                    .map(|x| arg(x, DType::F32, &[a], false))
+                    .transpose()?,
+                Some(w),
+                factor,
+                w_up,
+                factor_up,
+                ids,
+                Some(arg(out, DType::BF16, &[rows * slots, n], true)?),
+            ],
+            MTLSize::new(n as u64, rows.div_ceil(4) as u64, slots as u64),
+        )
+    }
+
+    /// Alternating BF16 gate/up `[R*S,2H]` to BF16 `[R*S,H]`. Both caps
+    /// and the sigmoid of the original (uncapped) gate are evaluated in F32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_swiglu(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        w13: &MlxBuffer,
+        mid: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let (m, h) = matrix(mid)?;
+        let rows = self.rows as usize;
+        if h > 1152 || (m != rows && m != rows * 8) {
+            return Err(invalid("invalid intermediate width or slot count"));
+        }
+        encode(
+            e,
+            r,
+            d,
+            SWIGLU,
+            &self.params(2 * h, h, m / rows),
+            status,
+            &[
+                Some(arg(w13, DType::BF16, &[m, 2 * h], false)?),
+                Some(arg(mid, DType::BF16, &[m, h], true)?),
+            ],
+            MTLSize::new(h.div_ceil(32) as u64, m as u64, 1),
+        )
+    }
+
+    /// Score-order ids and weights `[R,8]`; id-order BF16 down `[R*8,N]`.
+    /// Accumulate F32 products in increasing logical id order. Both the F32
+    /// accumulator and its BF16 rounding are exposed as `[R,N]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_reduce(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        ids: &MlxBuffer,
+        weights: &MlxBuffer,
+        down: &MlxBuffer,
+        accumulated: &MlxBuffer,
+        result: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let rows = self.rows as usize;
+        let (_, n) = matrix(result)?;
+        encode(
+            e,
+            r,
+            d,
+            REDUCE,
+            &self.params(0, n, 8),
+            status,
+            &[
+                Some(arg(ids, DType::U32, &[rows, 8], false)?),
+                Some(arg(weights, DType::F32, &[rows, 8], false)?),
+                Some(arg(down, DType::BF16, &[rows * 8, n], false)?),
+                Some(arg(accumulated, DType::F32, &[rows, n], true)?),
+                Some(arg(result, DType::BF16, &[rows, n], true)?),
+            ],
+            MTLSize::new(n.div_ceil(32) as u64, self.rows as u64, 1),
+        )
+    }
+}

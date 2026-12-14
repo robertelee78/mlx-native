@@ -1,0 +1,398 @@
+use super::*;
+use mlx_native::gguf::inkling::ExpertCodec;
+use std::time::Instant;
+
+const N: usize = 2304;
+const BANK: [u32; 9] = [127, 9, 0, 91, 57, 19, 1, 6, 35];
+
+// Host source rows are consecutive (even,odd), never read back from wire.
+// Repeat a small set of row patterns so the oracle can check every output
+// without a second copy of a production-size weight matrix.
+struct Source {
+    codes: Vec<u8>,
+    scales: Vec<u8>,
+    factor: f32,
+}
+fn e4(x: u8) -> f32 {
+    let e = i32::from(x >> 3 & 15);
+    let m = f32::from(x & 7);
+    let sign = if x & 128 == 0 { 1. } else { -1. };
+    sign * if e == 0 {
+        m / 512.
+    } else {
+        (1. + m / 8.) * 2f32.powi(e - 7)
+    }
+}
+impl Source {
+    fn new(nv: bool, k: usize, seed: usize, factor: f32) -> Self {
+        let mut x = (seed as u32 + 1) * 71;
+        let mut rand = || {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 24) as u8
+        };
+        let codes = (0..if nv { k / 2 } else { k })
+            .map(|_| {
+                let b = rand();
+                if nv {
+                    b
+                } else {
+                    (b & 128) | (25 + b % 47)
+                }
+            })
+            .collect();
+        let scales = (0..if nv { k / 16 } else { k / 32 })
+            .map(|_| {
+                if nv {
+                    38 + rand() % 25
+                } else {
+                    122 + rand() % 6
+                }
+            })
+            .collect();
+        Self {
+            codes,
+            scales,
+            factor,
+        }
+    }
+    fn value(&self, nv: bool, j: usize) -> f32 {
+        if nv {
+            let c = (self.codes[j / 2] >> (4 * (j % 2))) & 15;
+            let x = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(c & 7)];
+            (if c < 8 { x } else { -x }) * e4(self.scales[j / 16]) * self.factor
+        } else {
+            e4(self.codes[j]) * 2f32.powi(i32::from(self.scales[j / 32]) - 127)
+        }
+    }
+    fn dot(&self, nv: bool, k: usize, x: &Self) -> bf16 {
+        let mut partial = [0f32; 32];
+        for j in 0..k {
+            partial[j % 32] += self.value(nv, j) * x.value(nv, j);
+        }
+        for width in [16, 8, 4, 2, 1] {
+            for i in 0..width {
+                partial[i] += partial[i + width];
+            }
+        }
+        bf16::from_f32(partial[0])
+    }
+}
+
+const PATTERNS: usize = 13;
+struct Plane {
+    data: MlxBuffer,
+    factors: Option<MlxBuffer>,
+    source: Vec<Source>,
+}
+impl Plane {
+    fn new(d: &MlxDevice, nv: bool, k: usize, n: usize, up: bool) -> Self {
+        let bytes = if nv { k / 64 * 36 } else { k / 32 * 33 };
+        let factor = |i: usize| (3 + i + usize::from(up)) as f32 / 71.;
+        let factors = nv.then(|| {
+            let mut x = alloc(d, DType::F32, &[BANK.len()]);
+            fill(&mut x, factor);
+            x
+        });
+        let mut data = alloc(d, DType::U8, &[BANK.len(), n, bytes]);
+        let mut source = Vec::new();
+        let rows = data
+            .as_mut_slice::<u8>()
+            .unwrap()
+            .chunks_exact_mut(n * bytes);
+        for (expert, bank) in rows.enumerate() {
+            let codec = if nv {
+                ExpertCodec::nvfp4((3 + expert + usize::from(up)) as f32, 71.).unwrap()
+            } else {
+                ExpertCodec::MXFP8
+            };
+            for (j, row) in bank.chunks_exact_mut(bytes).take(PATTERNS).enumerate() {
+                let x = Source::new(
+                    nv,
+                    k,
+                    expert * PATTERNS + j + usize::from(up) * 500,
+                    factor(expert),
+                );
+                codec.pack_row(&x.codes, &x.scales, row).unwrap();
+                source.push(x);
+            }
+            let (prefix, rest) = bank.split_at_mut(PATTERNS * bytes);
+            for chunk in rest.chunks_mut(prefix.len()) {
+                chunk.copy_from_slice(&prefix[..chunk.len()]);
+            }
+        }
+        Self {
+            data,
+            factors,
+            source,
+        }
+    }
+    fn packed(&self) -> Packed<'_> {
+        if let Some(factors) = &self.factors {
+            Packed::Nvfp4 {
+                weights: &self.data,
+                factors,
+            }
+        } else {
+            Packed::Mxfp8(&self.data)
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.data.data_byte_len() + self.factors.as_ref().map_or(0, MlxBuffer::data_byte_len)
+    }
+}
+
+struct Case {
+    nv: bool,
+    k: usize,
+    first: Plane,
+    up: Option<Plane>,
+    batch: Batch,
+    live: Vec<bool>,
+    slots: usize,
+    codes: MlxBuffer,
+    scales: MlxBuffer,
+    outer: Option<MlxBuffer>,
+    inputs: Vec<Source>,
+    ids: MlxBuffer,
+    out: MlxBuffer,
+    status: MlxBuffer,
+}
+impl Case {
+    fn new(
+        d: &MlxDevice,
+        nv: bool,
+        k: usize,
+        split: bool,
+        stride: u32,
+        valid: &[u32],
+        slots: usize,
+    ) -> Self {
+        let batch = Batch::new(stride, valid).unwrap();
+        let live: Vec<_> = valid
+            .iter()
+            .flat_map(|&v| (0..stride).map(move |x| x < v))
+            .collect();
+        let rows = live.len();
+        let per = if k == N { 1 } else { slots };
+        let a = rows * per;
+        let mut codes = alloc(d, DType::U8, &[a, if nv { k / 2 } else { k }]);
+        let mut scales = alloc(d, DType::U8, &[a, if nv { k / 16 } else { k / 32 }]);
+        let inputs: Vec<_> = (0..a)
+            .map(|i| Source::new(nv, k, i + 850, (260. + i as f32) * (1. / 1536.)))
+            .collect();
+        for (i, x) in inputs.iter().enumerate() {
+            for (buf, src) in [(&mut codes, &x.codes), (&mut scales, &x.scales)] {
+                let dst = &mut buf.as_mut_slice::<u8>().unwrap()[i * src.len()..][..src.len()];
+                if live[i / per] {
+                    dst.copy_from_slice(src);
+                } else {
+                    dst.fill(255);
+                }
+            }
+        }
+        let outer = nv.then(|| {
+            let mut x = alloc(d, DType::F32, &[a]);
+            fill(&mut x, |i| {
+                if live[i / per] {
+                    inputs[i].factor
+                } else {
+                    f32::NAN
+                }
+            });
+            x
+        });
+        let mut ids = alloc(d, DType::U32, &[rows, 8]);
+        fill(&mut ids, |i| {
+            if live[i / 8] {
+                BANK[(i / 8 + (i % 8) * 5) % BANK.len()]
+            } else {
+                u32::MAX
+            }
+        });
+        let first = Plane::new(d, nv, k, if split { N / 2 } else { N }, false);
+        let up = split.then(|| Plane::new(d, nv, k, N / 2, true));
+        let mut out = alloc(d, DType::BF16, &[rows * slots, N]);
+        fill(&mut out, |_| bf16::NAN);
+        let status = alloc(d, DType::U32, &[1]);
+        Self {
+            nv,
+            k,
+            first,
+            up,
+            batch,
+            live,
+            slots,
+            codes,
+            scales,
+            outer,
+            inputs,
+            ids,
+            out,
+            status,
+        }
+    }
+    fn encode(&self, d: &MlxDevice, e: &mut CommandEncoder, r: &mut KernelRegistry) {
+        let bank = self.first.packed();
+        let projection = if let Some(up) = &self.up {
+            Projection::W13Split {
+                gate: bank,
+                up: up.packed(),
+            }
+        } else if self.k == N {
+            Projection::W13(bank)
+        } else {
+            Projection::W2(bank)
+        };
+        let route = if self.slots == 1 {
+            Routing::Single(127)
+        } else {
+            Routing::Top8(&self.ids)
+        };
+        self.batch
+            .dispatch_project(
+                e,
+                r,
+                d,
+                projection,
+                &BANK,
+                route,
+                Activation {
+                    codes: &self.codes,
+                    scales: &self.scales,
+                    outer: self.outer.as_ref(),
+                },
+                &self.out,
+                &self.status,
+            )
+            .unwrap();
+    }
+    fn check(&self, r: &KernelRegistry) {
+        let name = match (self.nv, self.live.len() == 1) {
+            (true, true) => "inkling_expert_nvfp4_mv",
+            (true, false) => "inkling_expert_nvfp4_mm",
+            (false, true) => "inkling_expert_mxfp8_mv",
+            (false, false) => "inkling_expert_mxfp8_mm",
+        };
+        origin(r, name);
+        assert_eq!(u(&self.status), &[0], "{name}");
+        for (row, &live) in self.live.iter().enumerate() {
+            let mut order = [127; 8];
+            if self.slots == 8 {
+                order.copy_from_slice(&u(&self.ids)[row * 8..][..8]);
+                order.sort_unstable();
+            }
+            for (s, &id) in order[..self.slots].iter().enumerate() {
+                let slot = row * self.slots + s;
+                let got = &b(&self.out)[slot * N..][..N];
+                if !live {
+                    assert!(got.iter().all(|v| v.to_bits() == 0));
+                    continue;
+                }
+                let p = BANK.iter().position(|&x| x == id).unwrap();
+                let input = &self.inputs[if self.k == N { row } else { slot }];
+                let dot = |plane: &Plane| {
+                    std::array::from_fn::<_, PATTERNS, _>(|j| {
+                        plane.source[p * PATTERNS + j].dot(self.nv, self.k, input)
+                    })
+                };
+                let first = dot(&self.first);
+                let up = self.up.as_ref().map(dot);
+                for (j, x) in got.iter().enumerate() {
+                    let want = if let Some(up) = up {
+                        if j % 2 == 0 {
+                            first[j / 2 % PATTERNS]
+                        } else {
+                            up[j / 2 % PATTERNS]
+                        }
+                    } else {
+                        first[j % PATTERNS]
+                    };
+                    assert_eq!(
+                        x.to_bits(),
+                        want.to_bits(),
+                        "{name} K={} row {row} expert {id} column {j}",
+                        self.k
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_matrices_decode_four_lane_verify_and_prefill() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for nv in [true, false] {
+        for k in [N, N / 2] {
+            for (stride, valid, slots, split) in [
+                (1, &[1][..], 1, false),
+                (1, &[1][..], 8, false),
+                (1, &[1, 0, 1, 1][..], 8, k == N),
+                (8, &[8][..], 1, false),
+                (17, &[17][..], 1, k == N),
+            ] {
+                let case = Case::new(&d, nv, k, split, stride, valid, slots);
+                let mut e = d.command_encoder().unwrap();
+                case.encode(&d, &mut e, &mut r);
+                e.commit_and_wait().unwrap();
+                case.check(&r);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "bounded packed-only execution evidence; use --test-threads=1 --nocapture"]
+fn projection_cost() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for nv in [true, false] {
+        for k in [N, N / 2] {
+            let begin = Instant::now();
+            let case = Case::new(&d, nv, k, false, 1, &[1], 8);
+            let prep = begin.elapsed();
+            let mut warm = d.command_encoder().unwrap();
+            case.encode(&d, &mut warm, &mut r);
+            warm.commit_and_wait().unwrap();
+            case.check(&r);
+            let weights = case.first.bytes();
+            let activations = case.codes.data_byte_len()
+                + case.scales.data_byte_len()
+                + case.outer.as_ref().map_or(0, MlxBuffer::data_byte_len);
+            eprintln!("nv={nv} k={k} n={N} slots=8 bank_bytes={weights} selected_bytes={} activation_bytes={activations} output_bytes={} route_status_bytes={} fixture_preparation_us={}",weights/BANK.len()*8,case.out.data_byte_len(),case.ids.data_byte_len()+case.status.data_byte_len(),prep.as_micros());
+            let mut wall = [0.; 7];
+            let mut gpu = [0.; 7];
+            for i in 0..wall.len() {
+                let counts = (
+                    mlx_native::dispatch_count(),
+                    mlx_native::commit_count(),
+                    mlx_native::sync_count(),
+                );
+                let start = Instant::now();
+                let mut e = d.command_encoder().unwrap();
+                case.encode(&d, &mut e, &mut r);
+                let (a, b) = e.commit_wait_with_gpu_time().unwrap();
+                wall[i] = start.elapsed().as_secs_f64() * 1e6;
+                gpu[i] = (b - a) * 1e6;
+                assert!(gpu[i] > 0.);
+                assert_eq!(u(&case.status), &[0]);
+                assert_eq!(
+                    (
+                        mlx_native::dispatch_count() - counts.0,
+                        mlx_native::commit_count() - counts.1,
+                        mlx_native::sync_count() - counts.2
+                    ),
+                    (1, 1, 1)
+                );
+            }
+            for (name, mut samples) in [("wall", wall), ("gpu", gpu)] {
+                samples.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{name} us min/median/max={}/{}/{} dispatches=1 commits=1 waits=1",
+                    samples[0], samples[3], samples[6]
+                );
+            }
+        }
+    }
+}
