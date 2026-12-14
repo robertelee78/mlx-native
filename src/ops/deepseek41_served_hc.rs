@@ -2,7 +2,9 @@
 //! F32 storage; controls, collapsed values and sublayer updates stay F32.
 use super::deepseek41_hc::{prepare, prepare_typed};
 use crate::encoder::{as_bytes, KernelArg};
-use crate::{CommandEncoder, DType, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
+use crate::{
+    CommandEncoder, DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result,
+};
 use metal::MTLSize;
 
 pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
@@ -232,6 +234,43 @@ pub fn dispatch_served_hc_decode_dot(
     );
     encoder.memory_barrier();
     Ok(())
+}
+
+/// Split a single target row, letting independent work overlap the Sinkhorn iterations.
+/// Unlike the standalone splits, the graph owns the output barrier: register later
+/// accesses with `barrier_between` or call `barrier` before untracked access.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_split_one(
+    session: &mut GraphSession<'_>,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    mixes: &MlxBuffer,
+    scale: &MlxBuffer,
+    base: &MlxBuffer,
+    pre: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    ffn: bool,
+) -> Result<()> {
+    let kernel = if ffn {
+        DECODE_SPLIT
+    } else {
+        DEEPSEEK41_SERVED_HC_KERNELS[1]
+    };
+    session.barrier_between(&[mixes, scale, base], &[pre, post, comb]);
+    super::deepseek41_hc::encode_split_unfenced(
+        kernel,
+        session.encoder_mut(),
+        registry,
+        device,
+        mixes,
+        scale,
+        base,
+        pre,
+        post,
+        comb,
+        1,
+    )
 }
 
 /// Short FFN Sinkhorn uses quad reductions across the four rows of each mix.

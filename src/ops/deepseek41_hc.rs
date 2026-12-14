@@ -149,6 +149,27 @@ pub(super) fn encode_split_sinkhorn(
     comb: &MlxBuffer,
     n_tokens: u32,
 ) -> Result<()> {
+    encode_split_unfenced(
+        kernel, encoder, registry, device, mixes, scale, base, pre, post, comb, n_tokens,
+    )?;
+    encoder.memory_barrier();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_split_unfenced(
+    kernel: &str,
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    mixes: &MlxBuffer,
+    scale: &MlxBuffer,
+    base: &MlxBuffer,
+    pre: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    n_tokens: u32,
+) -> Result<()> {
     let t = n_tokens as usize;
     let pipeline = prepare(
         encoder,
@@ -179,7 +200,6 @@ pub(super) fn encode_split_sinkhorn(
         MTLSize::new(n_tokens.into(), 1, 1),
         MTLSize::new(32, 1, 1),
     );
-    encoder.memory_barrier();
     Ok(())
 }
 
