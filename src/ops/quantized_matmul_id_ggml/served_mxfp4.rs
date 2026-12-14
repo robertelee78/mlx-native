@@ -10,10 +10,12 @@ const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
 const DIRECT_COMPACT_GATE: &str = "deepseek41_served_dense_direct_compact_gate_up";
 const DIRECT_COMPACT_DOWN: &str = "deepseek41_served_dense_direct_compact_down";
+const DIRECT_COMPACT_DOWN_BF16: &str = "deepseek41_served_dense_direct_compact_down_bf16";
 const TILED_GATE: &str = "deepseek41_served_dense_tiled_gate_up";
 const TILED_DOWN: &str = "deepseek41_served_dense_tiled_down";
 const COMPACT_GATE: &str = "deepseek41_served_dense_compact_gate_up";
 const COMPACT_DOWN: &str = "deepseek41_served_dense_compact_down";
+const COMPACT_DOWN_BF16: &str = "deepseek41_served_dense_compact_down_bf16";
 
 const GATHER_GATE: &str = "deepseek41_served_dense_gather_gate_up";
 const GATHER_DOWN: &str = "deepseek41_served_dense_gather_down";
@@ -33,10 +35,12 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DOWN,
         DIRECT_COMPACT_GATE,
         DIRECT_COMPACT_DOWN,
+        DIRECT_COMPACT_DOWN_BF16,
         TILED_GATE,
         TILED_DOWN,
         COMPACT_GATE,
         COMPACT_DOWN,
+        COMPACT_DOWN_BF16,
         GATHER_GATE,
         GATHER_DOWN,
         DECODE_GATE,
@@ -114,8 +118,9 @@ pub fn served_expert_input_dtype(tokens: usize) -> DType {
 /// (or a flat U8 view of those same bytes).
 /// `activated` holds the weighted BF16 SwiGLU in the input storage type
 /// `[tokens*k, intermediate]`, in original token/slot order.
-/// `output` holds raw F32 down products `[tokens*k, hidden]` for the served
-/// reduction. Invalid routing poisons the products. Check the reduction's
+/// `output` holds `[tokens*k, hidden]` raw F32 down products. For BF16 input,
+/// a BF16 output instead applies the served reduction's per-slot rounding at
+/// the store. Invalid routing poisons the products. Check the reduction's
 /// sticky flag before consuming its output. Order preceding writes first.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_deepseek41_served_experts(
@@ -176,10 +181,12 @@ fn dispatch<const GATE_ONLY: bool>(
     let rows = tokens * k;
     let storage = match input.dtype() {
         DType::BF16 if served_expert_input_dtype(tokens) == DType::BF16 => {
-            (plan.gate, plan.down) = if plan.tile_rows == 128 {
-                (COMPACT_GATE, COMPACT_DOWN)
-            } else {
-                (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN)
+            let rounded = output.dtype() == DType::BF16;
+            (plan.gate, plan.down) = match (plan.tile_rows == 128, rounded) {
+                (true, true) => (COMPACT_GATE, COMPACT_DOWN_BF16),
+                (true, false) => (COMPACT_GATE, COMPACT_DOWN),
+                (false, true) => (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN_BF16),
+                (false, false) => (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN),
             };
             DType::BF16
         }
@@ -189,7 +196,11 @@ fn dispatch<const GATE_ONLY: bool>(
     let id = validate(ids, DType::U32, &[tokens, k], false)?;
     let score = validate(scores, DType::F32, &[rows], false)?;
     let a = validate(activated, storage, &[rows, d], true)?;
-    let y = validate(output, DType::F32, &[rows, h], true)?;
+    let product = match output.dtype() {
+        DType::BF16 if storage == DType::BF16 => DType::BF16,
+        _ => DType::F32,
+    };
+    let y = validate(output, product, &[rows, h], true)?;
     let stride = h * d / 32 * 17;
     let g = mxfp4_bank(gate, e, d, h)?;
     let u = mxfp4_bank(up, e, d, h)?;

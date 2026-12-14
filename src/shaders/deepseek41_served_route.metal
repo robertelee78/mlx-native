@@ -218,9 +218,10 @@ kernel void deepseek41_served_route_swiglu_impl<true>(
     constant uint2 &, device const float *, device const float *, device const float *,
     device float *, device atomic_uint *, uint, uint, uint, uint);
 
-kernel void deepseek41_served_route_reduce(
+template<typename Routed>
+kernel void deepseek41_served_route_reduce_impl(
         constant uint2 &dims [[buffer(0)]],
-        device const float *routed [[buffer(1)]],
+        device const Routed *routed [[buffer(1)]],
         device const float *shared [[buffer(2)]],
         device float *output [[buffer(3)]],
         device atomic_uint *invalid [[buffer(4)]],
@@ -255,3 +256,8 @@ kernel void deepseek41_served_route_reduce(
         if (col < width) output[base + col] = reject ? 0.0f : values[part];
     }
 }
+
+template [[host_name("deepseek41_served_route_reduce")]]
+kernel decltype(deepseek41_served_route_reduce_impl<float>) deepseek41_served_route_reduce_impl<float>;
+template [[host_name("deepseek41_served_route_reduce_bf16")]]
+kernel decltype(deepseek41_served_route_reduce_impl<bfloat>) deepseek41_served_route_reduce_impl<bfloat>;

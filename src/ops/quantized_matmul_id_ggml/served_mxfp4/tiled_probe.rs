@@ -159,17 +159,19 @@ impl Case {
         }
         let mut activated = buffer(device, ty, &[m * k, self.shape.intermediate_dim()]);
         let mut down = buffer(device, DType::F32, &[m * k, h]);
+        let mut rounded = buffer(device, ty, &[m * k, h]);
         if !poison {
             activated.as_logical_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
             down.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            rounded.as_logical_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
         }
         let mut enc = device.command_encoder().unwrap();
-        let mut encode = |a: &MlxBuffer| dispatch_deepseek41_served_experts(
+        let mut encode = |a: &MlxBuffer, y: &MlxBuffer| dispatch_deepseek41_served_experts(
             &mut enc, registry, device, &input, &self.ids, &self.scores, banks.each_ref(),
-            a, &down, self.shape,
+            a, y, self.shape,
         );
-        assert!(encode(&reference[0]).is_err());
-        encode(&activated).unwrap();
+        assert!(encode(&reference[0], &down).is_err());
+        encode(&activated, &down).unwrap();
         enc.commit_and_wait().unwrap();
         for (&x, &y) in activated.as_logical_slice::<bf16>().unwrap().iter()
             .zip(reference[0].as_logical_slice::<f32>().unwrap())
@@ -177,6 +179,49 @@ impl Case {
             assert_eq!(x.to_f32().to_bits(), y.to_bits());
         }
         check_bits("compact raw down", &reference[1], &down, poison);
+
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_experts(
+            &mut enc, registry, device, &input, &self.ids, &self.scores, banks.each_ref(),
+            &activated, &rounded, self.shape,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        for (&x, &y) in rounded.as_logical_slice::<bf16>().unwrap().iter()
+            .zip(reference[1].as_logical_slice::<f32>().unwrap())
+        {
+            if poison {
+                assert!(x.is_nan());
+            } else {
+                assert_eq!(x.to_bits(), bf16::from_f32(y).to_bits());
+            }
+        }
+        let raw = self.reduce(device, registry, &down, poison);
+        let compact = self.reduce(device, registry, &rounded, poison);
+        check_bits("rounded product update", &raw, &compact, false);
+    }
+
+    fn reduce(
+        &self,
+        device: &MlxDevice,
+        registry: &mut KernelRegistry,
+        products: &MlxBuffer,
+        poison: bool,
+    ) -> MlxBuffer {
+        let (m, k, h) = (self.tokens, self.shape.top_k(), self.shape.hidden_dim());
+        let mut update = buffer(device, DType::F32, &[m, h]);
+        update.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let mut flag = buffer(device, DType::U32, &[1]);
+        flag.as_logical_mut_slice::<u32>().unwrap()[0] = 0x80;
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_reduce(
+            &mut enc, registry, device, &products.with_shape(vec![m, k, h]).unwrap(),
+            &self.input, &update, &flag, self.shape, m,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        assert_eq!(flag.as_logical_slice::<u32>().unwrap()[0], 0x80 | u32::from(poison));
+        update
     }
 
     fn compare(
@@ -193,25 +238,11 @@ impl Case {
         ];
         assert_ne!(plans[0].gate, plans[1].gate);
         let outputs = plans.map(|_| self.outputs(device, poison));
-        let (m, k, h) = (self.tokens, self.shape.top_k(), self.shape.hidden_dim());
-        let updates = plans.map(|_| {
-            let mut update = buffer(device, DType::F32, &[m, h]);
-            update.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
-            update
-        });
-        for i in 0..2 {
+        let m = self.tokens;
+        let updates = [0, 1].map(|i| {
             self.run::<false>(device, registry, banks, plans[i], &outputs[i]);
-            let mut flag = buffer(device, DType::U32, &[1]);
-            flag.as_logical_mut_slice::<u32>().unwrap()[0] = 0x80;
-            let mut enc = device.command_encoder().unwrap();
-            dispatch_deepseek41_served_reduce(
-                &mut enc, registry, device, &outputs[i][1].with_shape(vec![m, k, h]).unwrap(),
-                &self.input, &updates[i], &flag, self.shape, m,
-            )
-            .unwrap();
-            enc.commit_and_wait().unwrap();
-            assert_eq!(flag.as_logical_slice::<u32>().unwrap()[0], 0x80 | u32::from(poison));
-        }
+            self.reduce(device, registry, &outputs[i][1], poison)
+        });
         check_bits("activation", &outputs[0][0], &outputs[1][0], poison);
         check_bits("raw down", &outputs[0][1], &outputs[1][1], poison);
         check_bits("update", &updates[0], &updates[1], false);
