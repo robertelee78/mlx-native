@@ -209,6 +209,12 @@ kernel void deepseek41_served_index_topk_i32(
                      tid, sg, lane, bins, shared);
 }
 
+// Only trailing -1 padding is legal. Check before scattering winners by ID.
+inline bool bad_candidate(device const int *mask, uint i, int block, uint limit) {
+    return block != -1 && (uint(block) >= limit ||
+        (i > 0 && (mask[i - 1] < 0 || mask[i - 1] >= block)));
+}
+
 template <bool compact>
 inline void masked_topk(
         constant CandidateParams &p, device const uint *scores,
@@ -223,10 +229,7 @@ inline void masked_topk(
     // A malformed external mask must not cause duplicate destination writes.
     bool bad = false;
     for (uint i = tid; i < p.capacity; i += 256) {
-        const int block = mask[i];
-        if (block == -1) continue;
-        bad |= uint(block) >= reachable_blocks;
-        if (i > 0) bad |= mask[i - 1] < 0 || mask[i - 1] >= block;
+        bad |= bad_candidate(mask, i, mask[i], reachable_blocks);
     }
     const bool group_bad = simd_any(bad);
     if (lane == 0) shared[sg].x = uint(group_bad);
@@ -284,11 +287,13 @@ inline uint served_rank(uint bits) {
 
 // One group per short decode row. Keep contiguous stripes in registers:
 // both the tie break and the final output order are original position.
-// The two passes share only a 512-word list of winning octets.
+// Dense rows share a 512-word list of winning octets between passes.
+// Gathered rows already have an ordered octet mask and need only one pass.
 template <uint S, bool blocks>
 inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bins,
                             threadgroup uint2 *scan, threadgroup int *selected,
-                            device int *out, int offset, uint tid, uint sg, uint lane) {
+                            device int *out, int offset, uint tid, uint sg, uint lane,
+                            device const int *mask = nullptr) {
     uint prefix = 0, known = 0, quota = 512;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (uint i = tid; i < 2048; i += 1024) {
@@ -339,7 +344,7 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
     const uint2 total = scan[lane];
     prior += simd_shuffle(simd_prefix_exclusive_sum(total), ushort(sg));
     const uint end = simd_sum(total.x) + quota;
-    if (end + tid < 512) {
+    if (mask == nullptr && end + tid < 512) {
         if (blocks) selected[end + tid] = -1;
         else out[end + tid] = -1;
     }
@@ -349,8 +354,15 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
         if (here.x || (here.y && prior.y < quota)) {
             const uint rank = prior.x + min(quota, prior.y);
             const uint pos = S * tid + i;
-            if (blocks) selected[rank] = int(pos);
-            else out[rank] = selected[pos / 8] * 8 + int(pos % 8) + offset;
+            if (blocks) {
+                selected[rank] = int(pos);
+            } else if (mask != nullptr) {
+                // Match candidate_select: earliest gaps win any missing -inf ties.
+                const uint key = uint(mask[pos / 8]) * 8 + pos % 8;
+                out[min(key, rank + 512 - end)] = int(key) + offset;
+            } else {
+                out[rank] = selected[pos / 8] * 8 + int(pos % 8) + offset;
+            }
         }
         prior += here;
     }
@@ -401,3 +413,45 @@ template [[host_name("deepseek41_served_register_5")]]
 kernel decltype(register_topk<5>) register_topk<5>;
 template [[host_name("deepseek41_served_register_16")]]
 kernel decltype(register_topk<16>) register_topk<16>;
+
+// One thread owns two contiguous octets. Validate the mask before any
+// scatter, including when all causally visible positions fit in the output.
+kernel void deepseek41_gathered_register_i32(
+        constant CandidateParams &p  [[buffer(0)]],
+        device const uint *scores    [[buffer(1)]],
+        device const int *candidates [[buffer(2)]],
+        device int *output           [[buffer(3)]],
+        constant uint &stride        [[buffer(4)]],
+        constant uint &column        [[buffer(5)]],
+        uint row                     [[threadgroup_position_in_grid]],
+        uint tid                     [[thread_index_in_threadgroup]],
+        uint sg                      [[simdgroup_index_in_threadgroup]],
+        uint lane                    [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    const uint valid = candidate_reachable(p, row);
+    device const int *mask = candidates + ulong(row) * 2048;
+    scores += ulong(row) * 16384;
+    device int *out = output + ulong(row) * stride + column;
+    bool bad = false;
+    uint keys[16];
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        const uint index = tid * 2 + i;
+        const int block = mask[index];
+        bad |= bad_candidate(mask, index, block, (valid + 7) / 8);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const uint pos = uint(block) * 8 + j;
+            keys[i * 8 + j] = block >= 0 && pos < valid ? candidate_key(scores[index * 8 + j]) : 0;
+        }
+    }
+    const bool group_bad = simd_any(bad);
+    if (!lane) scan[sg].x = uint(group_bad);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool invalid = simd_any(scan[lane].x != 0);
+    if (tid < 512) out[tid] = !invalid && tid < valid ? int(tid) + p.offset : -1;
+    if (invalid || valid <= 512) return;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    register_select<16, false>(keys, bins, scan, nullptr, out, p.offset, tid, sg, lane, mask);
+}
