@@ -280,15 +280,22 @@ fn candidate_tiles_keep_exact_scores_original_positions_and_mask_failures() {
         let size = shape.iter().product::<usize>() * dtype.size_of();
         device.alloc_buffer(size, dtype, shape).unwrap()
     };
-    for (rows, keys) in [
+    for (rows, keys, start) in [
         (1, 16384),
+        (1, 66047),
+        (2, 66000),
         (3, 66000),
+        (4, 66003),
+        (5, 66004),
         (6, 32767),
         (7, 65537),
         (33, 65536),
         (256, 66000),
-    ] {
-        let start = keys - rows;
+    ]
+    .into_iter()
+    .map(|(rows, keys)| (rows, keys, keys - rows))
+    .chain([(3, 16384, 510), (1, 16384, 511)])
+    {
         let p = DeepSeek41IndexerParams {
             batch: 1,
             query_len: rows as u32,
@@ -325,10 +332,21 @@ fn candidate_tiles_keep_exact_scores_original_positions_and_mask_failures() {
             .enumerate()
         {
             let newest = (start + r) / 8;
-            for (slot, id) in ids.iter_mut().enumerate() {
-                *id = (slot * newest / 2047) as i32;
+            ids.fill(-1);
+            let last = newest.min(2047);
+            for (slot, id) in ids[..=last].iter_mut().enumerate() {
+                *id = (slot * newest / last) as i32;
             }
             match r {
+                // Even if every visible key fits, validate the final mask entry.
+                0 if start + 1 == K => ids[2047] = 0,
+                0 if rows == 2 => {
+                    // Only the last partial octet is scored: fill earlier
+                    // gaps in order without losing the high original IDs.
+                    ids.fill(-1);
+                    ids[0] = newest as i32;
+                }
+                3 if rows == 4 => ids[2047] = ids[2046],
                 1 => ids[3..].fill(-1), // reachable gaps must fill the remaining -inf ties
                 2 => ids.fill(-1),
                 3 => ids[4] = ids[3],
@@ -388,6 +406,12 @@ fn candidate_tiles_keep_exact_scores_original_positions_and_mask_failures() {
         enc.commit_and_wait().unwrap();
         let actual = actual.as_slice::<i32>().unwrap();
         assert_eq!(actual, expected.as_slice::<i32>().unwrap());
+        if start + 1 == K {
+            assert!(actual.iter().all(|&id| id == -1));
+        }
+        if rows == 4 {
+            assert!(actual[3 * K..].iter().all(|&id| id == -1));
+        }
         if rows >= 6 {
             assert!(actual[3 * K..6 * K].iter().all(|&id| id == -1));
         }

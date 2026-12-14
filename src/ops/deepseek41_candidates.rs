@@ -19,6 +19,7 @@ const MAXIMA: &str = "deepseek41_candidate_maxima_f32";
 const SELECT: &str = "deepseek41_candidate_blocks_i32";
 const MASKED: &str = "deepseek41_candidate_masked_topk_i32";
 const GATHERED: &str = "deepseek41_candidate_gathered_topk_i32";
+const GATHERED_REGISTER: &str = "deepseek41_gathered_register_i32";
 const CAUSAL: &str = "deepseek41_served_index_topk_i32";
 const REGISTER_5: &str = "deepseek41_served_register_5";
 const REGISTER_16: &str = "deepseek41_served_register_16";
@@ -30,6 +31,7 @@ pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(REGISTER_5, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_16, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    registry.register_source(GATHERED_REGISTER, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     for name in DEEPSEEK41_CANDIDATE_KERNELS {
         registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     }
@@ -337,7 +339,16 @@ pub(super) fn encode_masked(
     compact: bool,
 ) -> Result<()> {
     let p = &layout.params;
-    let masked = pipeline(registry, device, if compact { GATHERED } else { MASKED })?;
+    // Only the compact gather caller supplies exactly 2048 octets per row.
+    let (kernel, threads) = match (compact, p.queries) {
+        (true, 1..=6) => (GATHERED_REGISTER, 1024),
+        (true, _) => (GATHERED, THREADS),
+        (false, _) => (MASKED, THREADS),
+    };
+    let masked = pipeline(registry, device, kernel)?;
+    if masked.max_total_threads_per_threadgroup() < threads {
+        return Err(invalid("unsupported gathered register selection geometry"));
+    }
     encoder.encode_threadgroups_with_args(
         masked,
         &[
@@ -349,7 +360,7 @@ pub(super) fn encode_masked(
             (5, KernelArg::Bytes(as_bytes(&(column_offset as u32)))),
         ],
         MTLSize::new(layout.rows(), 1, 1),
-        MTLSize::new(THREADS, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
     Ok(())
