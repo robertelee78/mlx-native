@@ -188,6 +188,39 @@ fn ordered_linear_preserves_fma_residue_and_chunk_boundaries() {
         &[-2f32.powi(-24)],
     );
 
+    // MX products at 0,64 are 1 and 1/2 in units of the smallest F32.
+    // Separate rounding leaves 1; FMA gives 2. Add 32768 at 33 and -1 at
+    // 2 so the difference crosses the first BF16 midpoint (ties to zero).
+    let half = 2f32.powi(-75);
+    let unit = f32::from_bits(1);
+    let finish = |a: f32| bf16::from_f32((a + f32::from_bits(32768)) - unit).to_bits();
+    assert_eq!(finish(half.mul_add(half, unit)), 1);
+    assert_eq!(finish(super::projection::ordered_mac(half, half, unit)), 0);
+    let mut codes = alloc(&d, DType::U8, &[1, 96]);
+    let mut scales = alloc(&d, DType::U8, &[1, 3]);
+    fill(&mut codes, |_| 56u8);
+    fill(&mut scales, |i| [52u8, 60, 52][i]);
+    let mut data = alloc(&d, DType::U8, &[1, 1, 99]);
+    let w = data.as_mut_slice::<u8>().unwrap();
+    w.fill(0);
+    w[0] = 53;
+    w[1] = 56;
+    w[3] = 184;
+    w[33] = 60;
+    w[35] = 56;
+    w[66] = 52;
+    w[67] = 56;
+    check(
+        Packed::Mxfp8(&data),
+        Activation {
+            codes: &codes,
+            scales: &scales,
+            outer: None,
+        },
+        &[0.],
+        &[0.],
+    );
+
     // All x=1. Large terms (±2^26) absorb a unit before cancellation.
     // K=2080 leaves only the low 32 lanes populated in the last chunk.
     let mut codes = alloc(&d, DType::U8, &[1, 2080]);

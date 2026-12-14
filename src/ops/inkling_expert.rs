@@ -388,6 +388,8 @@ impl Batch {
     /// separately in F32 for a subnormal accumulator, nonzero operands with
     /// a subnormal operand or biased exponent sum below 128, or a zero or
     /// subnormal FMA result from a nonzero accumulator.
+    /// These steps may differ from a fully fused dot even after BF16 rounding.
+    /// Requires SIMD32 and whole blocks (K divisible by 64 for NV or 32 for MX).
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_ordered_project(
         &self,

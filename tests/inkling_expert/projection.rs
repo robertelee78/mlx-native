@@ -23,6 +23,23 @@ fn e4(x: u8) -> f32 {
         (1. + m / 8.) * 2f32.powi(e - 7)
     }
 }
+
+// The ordered contract rounds twice at the edges of the normal range.
+// Derive that range from the operand binades, not a rounded product.
+pub(super) fn ordered_mac(x: f32, w: f32, acc: f32) -> f32 {
+    let exponent = |v: f32| ((v.abs().to_bits() >> 23) as i32) - 127;
+    let fused = x.mul_add(w, acc);
+    if acc.is_subnormal()
+        || (x != 0. && w != 0.
+            && (x.is_subnormal() || w.is_subnormal() || exponent(x) + exponent(w) < -126))
+        || (acc != 0. && fused.abs() < f32::MIN_POSITIVE)
+    {
+        x * w + acc
+    } else {
+        fused
+    }
+}
+
 impl Source {
     fn new(nv: bool, k: usize, seed: usize, factor: f32) -> Self {
         let mut x = (seed as u32 + 1) * 71;
@@ -82,7 +99,7 @@ impl Source {
             let mut lanes = [0f32; 64];
             for j in start..k.min(start + 2048) {
                 let acc = &mut lanes[(j - start) % 64];
-                *acc = x.value(nv, j).mul_add(self.value(nv, j), *acc);
+                *acc = ordered_mac(x.value(nv, j), self.value(nv, j), *acc);
             }
             for width in [32, 16, 8, 4] {
                 for i in 0..width {
@@ -401,15 +418,22 @@ fn ordered_packed_matrices_match_logical_rows_and_masked_tiles() {
 fn projection_cost() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
+    for ordered in [false, true] {
+        eprintln!("ordered={ordered}");
+        measure_projection(&d, &mut r, ordered);
+    }
+}
+
+fn measure_projection(d: &MlxDevice, r: &mut KernelRegistry, ordered: bool) {
     for nv in [true, false] {
         for k in [N, N / 2] {
             let begin = Instant::now();
-            let case = Case::new(&d, nv, k, false, 1, &[1], 8);
+            let case = Case::new(d, nv, k, false, 1, &[1], 8);
             let prep = begin.elapsed();
             let mut warm = d.command_encoder().unwrap();
-            case.encode(&d, &mut warm, &mut r, false);
+            case.encode(d, &mut warm, r, ordered);
             warm.commit_and_wait().unwrap();
-            case.check(&r, false);
+            case.check(r, ordered);
             let weights = case.first.bytes();
             let activations = case.codes.data_byte_len()
                 + case.scales.data_byte_len()
@@ -425,7 +449,7 @@ fn projection_cost() {
                 );
                 let start = Instant::now();
                 let mut e = d.command_encoder().unwrap();
-                case.encode(&d, &mut e, &mut r, false);
+                case.encode(d, &mut e, r, ordered);
                 let (a, b) = e.commit_wait_with_gpu_time().unwrap();
                 wall[i] = start.elapsed().as_secs_f64() * 1e6;
                 gpu[i] = (b - a) * 1e6;
