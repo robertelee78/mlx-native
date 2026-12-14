@@ -6,28 +6,37 @@ use mlx_native::ops::ordered_mm::{ordered_mm, Reduction};
 use mlx_native::{DType, KernelPipelineOrigin, KernelRegistry, MlxBuffer, MlxDevice};
 use Reduction::{Four, ThirtyTwo};
 
+fn flush(x: f32) -> f32 {
+    if x.is_subnormal() {
+        0.0f32.copysign(x)
+    } else {
+        x
+    }
+}
+
 // Read each column of the reduction independently. Keep the tree explicit:
 // the last two additions in Four are not the pairwise finish in ThirtyTwo.
 fn dot(x: &[f32], y: &[f32], reduction: Reduction) -> f32 {
     let k = x.len();
+    let add = |a, b| flush(a + b);
     let lane = |first: usize, end: usize, stride: usize| {
         (first..end)
             .step_by(stride)
-            .fold(0.0f32, |sum, i| sum + x[i] * y[i])
+            .fold(0.0f32, |sum, i| add(sum, flush(flush(x[i]) * flush(y[i]))))
     };
     match reduction {
         Four => {
             let s = |i| lane(i, k, 4);
-            ((s(0) + s(1)) + s(2)) + s(3)
+            add(add(add(s(0), s(1)), s(2)), s(3))
         }
         ThirtyTwo => {
             let end = k / 32 * 32;
-            let half = |i| lane(i, end, 32) + lane(i + 16, end, 32);
-            let quarter = |i| half(i) + half(i + 8);
-            let v = |i| quarter(i) + quarter(i + 4);
-            let main = (v(0) + v(1)) + (v(2) + v(3));
+            let half = |i| add(lane(i, end, 32), lane(i + 16, end, 32));
+            let quarter = |i| add(half(i), half(i + 8));
+            let v = |i| add(quarter(i), quarter(i + 4));
+            let main = add(add(v(0), v(1)), add(v(2), v(3)));
             let t = |i: usize| lane(end + i, k, 4);
-            main + ((t(0) + t(1)) + (t(2) + t(3)))
+            add(main, add(add(t(0), t(1)), add(t(2), t(3))))
         }
     }
 }
@@ -114,6 +123,54 @@ fn witness(registry: &KernelRegistry, reduction: Reduction) {
         _ => (),
     }
     println!("{}", serde_json::to_string(&id).unwrap());
+}
+
+#[test]
+fn subnormal_operands_products_and_partial_sums() {
+    const K: usize = 72;
+    const MIN: f32 = f32::MIN_POSITIVE;
+    let tiny = f32::from_bits(0x10000);
+    let cases: &[&[(usize, f32)]] = &[
+        &[(0, tiny)],
+        &[(0, -tiny)],
+        &[(2, tiny)],  // a subnormal input scaled back into normal range
+        &[(3, 128.0)], // subnormal on the left
+        &[(1, MIN)],
+        &[(1, -MIN)],
+        &[(1, MIN), (33, MIN)],
+        &[(0, MIN), (32, -1.5 * MIN)],
+        &[(0, MIN), (32, -1.5 * MIN), (64, -MIN)],
+        &[(64, MIN), (68, -1.5 * MIN)],
+        &[(0, 0.0)],
+        &[(0, -0.0)],
+        &[(0, f32::INFINITY)],
+        &[(64, f32::NEG_INFINITY)],
+    ];
+    let device = MlxDevice::new().unwrap();
+    let mut left = alloc(&device, &[1, K]);
+    let x = left.as_mut_slice::<f32>().unwrap();
+    x.fill(1.0);
+    x[1] = 0.5;
+    x[33] = 0.5;
+    x[2] = 128.0;
+    x[3] = tiny;
+    let mut right = alloc(&device, &[cases.len(), K]);
+    let y = right.as_mut_slice::<f32>().unwrap();
+    y.fill(0.0);
+    for (row, terms) in cases.iter().enumerate() {
+        for &(i, value) in *terms {
+            y[row * K + i] = value;
+        }
+    }
+    let buffers = [left, right, alloc(&device, &[1, cases.len()])];
+    for reduction in [Four, ThirtyTwo] {
+        let mut registry = KernelRegistry::new();
+        run(&device, &mut registry, &buffers, reduction);
+        witness(&registry, reduction);
+        let values = buffers[2].as_slice::<f32>().unwrap();
+        println!("{reduction:?} underflow: {values:?}");
+        check(&buffers, reduction);
+    }
 }
 
 #[test]
@@ -259,15 +316,26 @@ fn rejects_invalid_layouts_and_overlaps_before_encoding() {
             reject(&f(&[ba, 2, 8]), &f(&[bb, 3, 8]), &f(&[bo, 2, 3]), mode);
         }
         let tiny = |shape| device.alloc_buffer(4, DType::F32, shape).unwrap();
-        reject(&tiny(vec![usize::MAX, 8]), &b, &tiny(vec![usize::MAX, 3]), mode);
+        reject(
+            &tiny(vec![usize::MAX, 8]),
+            &b,
+            &tiny(vec![usize::MAX, 3]),
+            mode,
+        );
 
         let shape = [8, 8];
         let (x, y, z) = (f(&shape), f(&shape), f(&shape));
         let root = f(&[127]);
         for bad in [
-            device.alloc_buffer(256, DType::BF16, shape.to_vec()).unwrap(),
-            device.alloc_buffer(256, DType::U32, shape.to_vec()).unwrap(),
-            device.alloc_buffer(252, DType::F32, shape.to_vec()).unwrap(),
+            device
+                .alloc_buffer(256, DType::BF16, shape.to_vec())
+                .unwrap(),
+            device
+                .alloc_buffer(256, DType::U32, shape.to_vec())
+                .unwrap(),
+            device
+                .alloc_buffer(252, DType::F32, shape.to_vec())
+                .unwrap(),
             view(&root, 2, &shape),
         ] {
             reject(&bad, &y, &z, mode);
@@ -305,7 +373,16 @@ fn representative_cost() {
             for i in 0..wall.len() {
                 let start = Instant::now();
                 let mut enc = device.command_encoder().unwrap();
-                ordered_mm(&mut enc, &mut registry, &device, left, right, dst, reduction).unwrap();
+                ordered_mm(
+                    &mut enc,
+                    &mut registry,
+                    &device,
+                    left,
+                    right,
+                    dst,
+                    reduction,
+                )
+                .unwrap();
                 enc.commit_and_wait().unwrap();
                 wall[i] = start.elapsed().as_nanos() as u64;
                 gpu[i] = enc.completed_gpu_interval_ns();

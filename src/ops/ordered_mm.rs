@@ -74,6 +74,11 @@ fn window(buf: &MlxBuffer, device_id: u64) -> Result<MemRange> {
 /// only F32 alignment. Intended for widened BF16 values; no input conversion,
 /// bias or output narrowing is performed.
 ///
+/// Ordered does not imply gradual underflow. Apple GPU F32 arithmetic
+/// flushes subnormal operands, products and partial sums to zero even
+/// with safe math. This includes host-generated subnormal probabilities.
+/// Do not use for graphs requiring preservation of denormals or NaN payloads.
+///
 /// Order preceding writes before this call and retain all bindings through
 /// completion. Invalid arguments and unsupported pipelines fail before encoding.
 pub fn ordered_mm(

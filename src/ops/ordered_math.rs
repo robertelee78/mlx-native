@@ -1,5 +1,8 @@
 //! Host arithmetic for ordered, widened BF16 graphs. A one-ulp change in a
 //! rotary coefficient or probability can change the following BF16 cast.
+//! These are the host steps between ordered products, not general-purpose
+//! libm replacements. Bitwise agreement with the arm64 vector evaluations
+//! is tested for the captured F32 inputs below, not asserted for all floats.
 //!
 //! Polynomial coefficients and range reductions adapted from SLEEF 3.9.0,
 //! `src/libm/sleefsimdsp.c` (xexpf, xsinf_u1, xcosf_u1).
@@ -8,6 +11,8 @@
 
 /// Exponential of a max-subtracted attention score. The polynomial matches
 /// the F32 FMA order of the vector evaluation; keep subnormal probabilities.
+/// Reproduce the xexpf sequence for -104 <= x <= 0; smaller inputs
+/// underflow to zero. Positive scores use platform exp without an order guarantee.
 #[inline]
 pub fn softmax_exp(x: f32) -> f32 {
     if x < -104.0 {
@@ -29,10 +34,30 @@ pub fn softmax_exp(x: f32) -> f32 {
     exp * scale(half) * scale(n as i32 - half)
 }
 
+/// GELU with a vector-style erf, widened to F32 and rounded once to BF16.
+/// The finite BF16 domain is exhaustively checked. This is not interchangeable
+/// with tanh GELU or a correctly rounded libm erf in the negative tail.
+#[inline]
+pub fn gelu_erf_bf16(value: half::bf16) -> half::bf16 {
+    let x = value.to_f32();
+    let z = x * std::f32::consts::FRAC_1_SQRT_2;
+    // Abramowitz & Stegun 7.1.26. Keep the factor t outside the polynomial
+    // and round t * exp before the final cancellation.
+    let t = 1.0 / 0.327_591_1_f32.mul_add(z.abs(), 1.0);
+    let p = 1.061_405_4_f32.mul_add(t, -1.453_152_1);
+    let p = p.mul_add(t, 1.421_413_8);
+    let p = p.mul_add(t, -0.284_496_72);
+    let p = p.mul_add(t, 0.254_829_6);
+    let erf = (-t * softmax_exp(-z * z)).mul_add(p, 1.0).copysign(z);
+    half::bf16::from_f32((0.5 * x) * (1.0 + erf))
+}
+
 /// Return `(sin, cos)` for an F32 axial rotary angle in radians. The small
 /// argument path retains the rounded square used by the vector polynomial;
 /// use the wider residual for the compensated terms. Outside its range use
 /// full-range libm reduction rather than losing bits in a large pi product.
+/// The ordered path targets xsinf_u1 and xcosf_u1 for |angle| < 125.
+/// At or beyond 125 radians, platform sin_cos is not order-reproducible.
 pub fn rotary_sin_cos(angle: f32) -> (f32, f32) {
     if angle.abs() >= 125.0 || !angle.is_finite() {
         return angle.sin_cos();
@@ -59,6 +84,64 @@ pub fn rotary_sin_cos(angle: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_gelu_all_finite_bf16() {
+        use sha2::{Digest, Sha256};
+
+        // Independent arm64 vector capture, unsigned input bits in ascending
+        // order, finite only, little-endian output bits including signed zero.
+        let mut hash = Sha256::new();
+        for bits in 0..=u16::MAX {
+            let x = half::bf16::from_bits(bits);
+            if x.is_finite() {
+                hash.update(gelu_erf_bf16(x).to_bits().to_le_bytes());
+            }
+        }
+        assert_eq!(
+            hex::encode(hash.finalize()),
+            "c25c7a33a7e927094a741e4ebd633b258c670695460f592c2543f9796a9560d7"
+        );
+    }
+
+    #[test]
+    fn vector_underflow_and_rotary_boundaries() {
+        for (x, exp) in [
+            (0xc2cfffff, 0),
+            (0xc2d00000, 0),
+            (0xc2d00001, 0),
+            (0xc2cfcccd, 1),
+            (0x80000001, 0x3f800000),
+        ] {
+            assert_eq!(softmax_exp(f32::from_bits(x)).to_bits(), exp, "{x:x}");
+        }
+        // Adjacent F32 values around the first four quadrant boundaries
+        // and the transition to platform range reduction.
+        for (x, sin, cos) in [
+            (0x3fc90fda, 0x3f800000, 0x33a22169),
+            (0x3fc90fdb, 0x3f800000, 0xb33bbd2e),
+            (0x3fc90fdc, 0x3f800000, 0xb42eef4c),
+            (0x40490fda, 0x34222169, 0xbf800000),
+            (0x40490fdb, 0xb3bbbd2e, 0xbf800000),
+            (0x40490fdc, 0xb4aeef4c, 0xbf800000),
+            (0x4096cbe3, 0xbf800000, 0xb4f9990f),
+            (0x4096cbe4, 0xbf800000, 0x324cde2e),
+            (0x4096cbe5, 0xbf800000, 0x35033379),
+            (0x40c90fda, 0xb4a22169, 0x3f800000),
+            (0x40c90fdb, 0x343bbd2e, 0x3f800000),
+            (0x40c90fdc, 0x352eef4c, 0x3f800000),
+            (0x42f9ffff, 0xbf1db539, 0x3f49a75a),
+            (0x42fa0000, 0xbf1db4d4, 0x3f49a7a8),
+            (0x42fa0001, 0xbf1db46f, 0x3f49a7f7),
+        ] {
+            let a = f32::from_bits(x);
+            let (s, c) = rotary_sin_cos(a);
+            let tolerance = u32::from(a >= 125.0);
+            assert!(s.to_bits().abs_diff(sin) <= tolerance, "sin {a}: {s:x?}");
+            assert!(c.to_bits().abs_diff(cos) <= tolerance, "cos {a}: {c:x?}");
+            assert_eq!(rotary_sin_cos(-a), (-s, c));
+        }
+    }
 
     #[test]
     fn vector_rounding_and_subnormal_scores() {
