@@ -158,7 +158,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 60] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 61] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -216,6 +216,7 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 60] = [
     crate::ops::hadamard::register,
     crate::ops::hadamard_quantize_kv::register,
     crate::ops::im2col_2d_3ch::register,
+    crate::ops::qmm_affine::register,
     crate::ops::ssm_conv::register,
     crate::ops::tq_hb_verify_tile::register,
     crate::ops::vision_2d_rope::register,
@@ -3088,6 +3089,28 @@ kernel void label_smoke_kernel(device int* out [[buffer(0)]], uint tid [[thread_
             label_v7, label_v13,
             "distinct constant values must yield distinct pipeline labels"
         );
+    }
+
+    #[test]
+    fn packed_affine_direct_bf16_preparation_resolves_without_op_registration() {
+        let device = metal::Device::system_default().expect("Metal device");
+        let mut registry = KernelRegistry::new();
+        let name = "qmm_affine_t_packed_simd4_b4_gs64_bf16_prepare_bf16";
+        let check = |registry: &mut KernelRegistry, expected| {
+            let pipeline = registry
+                .get_pipeline(name, &device)
+                .expect("BF16 preparation");
+            let label = pipeline.label().to_owned();
+            assert_eq!(registry.pipeline_identity(&label).unwrap().origin, expected);
+        };
+        let expected = if precompiled_enabled() {
+            KernelPipelineOrigin::PrecompiledMetallib
+        } else {
+            KernelPipelineOrigin::RuntimeSource
+        };
+        check(&mut registry, expected);
+        crate::ops::qmm_affine::register(&mut registry);
+        check(&mut registry, KernelPipelineOrigin::RuntimeSource);
     }
 
     /// A registration fallback resolves without the op's `register` call,
