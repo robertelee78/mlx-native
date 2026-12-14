@@ -1,0 +1,214 @@
+//! Per-token activation planes for the candidate binary32 expert arithmetic.
+//!
+//! NVFP4 compares two rounded E4M3 scales per block by a fixed adjacent-pair
+//! error tree and uses a separate per-row factor. The KV-only block quantizer
+//! has no such decision. MXFP8 has no minimum-amplitude floor; even a zero
+//! block gets exponent byte zero, not the exponent of a floored maximum.
+//! Neither contract is the GGUF storage layout or a claim of training parity.
+
+use crate::device::metal_device_registry_id;
+use crate::encoder::{CapturedOpKind, CommandEncoder, KernelArg, MemRange};
+use crate::error::{MlxError, Result};
+use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
+use metal::MTLSize;
+
+const NV: &str = "inkling_activation_nvfp4";
+const MX: &str = "inkling_activation_mxfp8";
+pub(crate) const KERNELS: &[&str] = &[
+    NV,
+    MX,
+    "inkling_activation_nvfp4_control",
+    "inkling_activation_mxfp8_control",
+];
+pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_activation.metal");
+
+/// Caller-owned, contiguous output planes. `outer` determines the contract;
+/// all shapes below refer to the physical `[R,K]` BF16 input.
+#[derive(Clone, Copy)]
+pub struct Planes<'a> {
+    /// U8 `[R,K/2]` for NVFP4 (even low, odd high), `[R,K]` for MXFP8.
+    pub codes: &'a MlxBuffer,
+    /// U8 `[R,K/16]` E4M3 for NVFP4 or `[R,K/32]` UE8M0 for MXFP8.
+    pub scales: &'a MlxBuffer,
+    /// NVFP4: F32 `[R]`, row maximum magnitude times the F32 reciprocal
+    /// of 1536. MXFP8: `None`.
+    pub outer: Option<&'a MlxBuffer>,
+}
+
+/// Lane-major decode, prefill or verification chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct Batch {
+    stride: u32,
+    tokens: u32,
+    valid: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    stride: u32,
+    width: u32,
+    rows: u32,
+    valid: [u32; 4],
+}
+
+fn invalid(s: &str) -> MlxError {
+    MlxError::InvalidArgument(format!("inkling_activation: {s}"))
+}
+
+fn range(
+    buf: &MlxBuffer,
+    ty: DType,
+    shape: &[usize],
+    write: bool,
+    device: &MlxDevice,
+) -> Result<MemRange> {
+    // Shapes come only from the bounded batch and the two physical widths.
+    let bytes = shape.iter().product::<usize>() * ty.size_of();
+    let offset = usize::try_from(buf.byte_offset()).map_err(|_| invalid("offset overflow"))?;
+    let base = buf.contents_ptr() as usize;
+    if buf.dtype() != ty
+        || buf.shape() != shape
+        || buf.data_byte_len() != bytes
+        || base == 0
+        || base % ty.size_of() != 0
+        || offset % ty.size_of() != 0
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > buf.byte_len())
+        || write && (buf.is_file_backed() || !buf.is_cpu_writable())
+        || metal_device_registry_id(buf.metal_buffer().device()) != device.registry_id()
+    {
+        return Err(invalid(&format!(
+            "expected {} {ty} {shape:?} with exact aligned device extent, got {} {:?}",
+            if write { "writable" } else { "readable" },
+            buf.dtype(),
+            buf.shape()
+        )));
+    }
+    let start = base
+        .checked_add(offset)
+        .ok_or_else(|| invalid("address overflow"))?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("end overflow"))?;
+    Ok((start, end))
+}
+
+impl Batch {
+    /// One to four lanes, each reserving `stride` tokens (1..=4096).
+    /// `valid` supplies a prefix length per lane. A lane can be inactive;
+    /// the entire batch cannot be empty.
+    pub fn new(stride: u32, valid: &[u32]) -> Result<Self> {
+        if !(1..=4).contains(&valid.len())
+            || !(1..=4096).contains(&stride)
+            || valid.iter().any(|&n| n > stride)
+            || valid.iter().all(|&n| n == 0)
+        {
+            return Err(invalid("invalid lane count, stride or valid prefix"));
+        }
+        let mut batch = Self {
+            stride,
+            tokens: stride * valid.len() as u32,
+            valid: [0; 4],
+        };
+        batch.valid[..valid.len()].copy_from_slice(valid);
+        Ok(batch)
+    }
+
+    /// Encode one BF16 `[tokens,2304]` broadcast input or `[tokens*8,1152]`
+    /// slotted input (eight consecutive rows per token). `tokens` includes
+    /// padding. Padded rows are not read; their output planes are zeroed.
+    ///
+    /// All bindings must be disjoint. `status` is a caller-zeroed U32 `[1]`;
+    /// nonfinite input or selected reconstruction atomically ORs bit 0. Check
+    /// it after checked command completion and discard results on error.
+    /// This operation only inspects metadata, encodes one dispatch and adds
+    /// its output barrier. Order producers and retain buffers until completion.
+    pub fn dispatch(
+        &self,
+        encoder: &mut CommandEncoder,
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        input: &MlxBuffer,
+        out: Planes<'_>,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        if encoder.device_registry_id() != device.registry_id() {
+            return Err(invalid("encoder device mismatch"));
+        }
+        let (slots, width) = match input.shape() {
+            [_, 2304] => (1, 2304),
+            [_, 1152] => (8, 1152),
+            _ => return Err(invalid("expected [tokens,2304] or [tokens*8,1152]")),
+        };
+        let p = Params {
+            stride: self.stride * slots,
+            width: width as u32,
+            rows: self.tokens * slots,
+            valid: self.valid.map(|n| n * slots),
+        };
+        let rows = p.rows as usize;
+        let (name, code_width, group, threads, grid) = if out.outer.is_some() {
+            (NV, width / 2, 16, 256, MTLSize::new(rows as u64, 1, 1))
+        } else {
+            (
+                MX,
+                width,
+                32,
+                32,
+                MTLSize::new((width / 32) as u64, rows as u64, 1),
+            )
+        };
+        let mut ranges = [(0, 0); 5];
+        ranges[0] = range(input, DType::BF16, &[rows, width], false, device)?;
+        ranges[1] = range(out.codes, DType::U8, &[rows, code_width], true, device)?;
+        ranges[2] = range(out.scales, DType::U8, &[rows, width / group], true, device)?;
+        ranges[3] = range(status, DType::U32, &[1], true, device)?;
+        let count = if let Some(outer) = out.outer {
+            ranges[4] = range(outer, DType::F32, &[rows], true, device)?;
+            5
+        } else {
+            4
+        };
+        for (i, &(lo, hi)) in ranges[..count].iter().enumerate() {
+            if ranges[..i].iter().any(|&(a, b)| a < hi && lo < b) {
+                return Err(invalid("overlapping activation bindings"));
+            }
+        }
+        let metal = device.metal_device();
+        let pipeline = registry.get_pipeline(name, metal)?;
+        if pipeline.thread_execution_width() != 32
+            || pipeline.max_total_threads_per_threadgroup() < threads
+            || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
+        {
+            return Err(invalid(
+                "requires SIMD32 and sufficient threadgroup resources",
+            ));
+        }
+        let mut args = [
+            (0, KernelArg::Bytes(bytemuck::bytes_of(&p))),
+            (1, KernelArg::Buffer(input)),
+            (2, KernelArg::Buffer(out.codes)),
+            (3, KernelArg::Buffer(out.scales)),
+            (4, KernelArg::Buffer(status)),
+            (5, KernelArg::Bytes(&[])),
+        ];
+        if let Some(outer) = out.outer {
+            args[5].1 = KernelArg::Buffer(outer);
+        }
+        encoder.set_op_kind(CapturedOpKind::Other);
+        if encoder.is_capturing() {
+            encoder
+                .set_pending_buffer_ranges(vec![ranges[0], ranges[3]], ranges[1..count].to_vec());
+        }
+        encoder.encode_threadgroups_with_args(
+            pipeline,
+            &args[..=count],
+            grid,
+            MTLSize::new(threads, 1, 1),
+        );
+        encoder.memory_barrier();
+        Ok(())
+    }
+}
