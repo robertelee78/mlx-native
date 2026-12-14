@@ -326,8 +326,8 @@ inline float activate(float gate, float up, float score) {
 } // namespace flash_decode_experts
 using namespace flash_decode_experts;
 
-// One SIMD per routed gate/up pair. The final group in each column
-// consumes both shared rows once for the entire verification block.
+// Each column has six routed slots per token and one shared slot for all rows.
+// A flat grid visits those slots together, without changing output order.
 template<typename W, typename Pack>
 kernel void ds41_decode_gate_up(
     device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
@@ -335,8 +335,12 @@ kernel void ds41_decode_gate_up(
     device const uchar *up [[buffer(4)]], device const W *sg [[buffer(5)]],
     device const W *su [[buffer(6)]], device float *output [[buffer(7)]],
     constant uint4 &dims [[buffer(8)]], uint2 tile [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
+    if (groups.y == 1) {
+        const uint slots = 6 * dims.w + 1;
+        tile = uint2(tile.x / slots, tile.x % slots);
+    }
     const uint col = tile.x;
     if (tile.y == 6 * dims.w) {
         float g[6] = {}, u[6] = {};

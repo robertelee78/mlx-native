@@ -422,6 +422,13 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
         }
     }
     let dims = [h as u32, d as u32, e as u32, m as u32];
+    // Spread the shared expert's multirow work across the packed gate launch.
+    let slots = (6 * m + 1) as u64;
+    let gate_grid = if dtype == DType::U8 && m > 1 {
+        MTLSize::new(d as u64 * slots, 1, 1)
+    } else {
+        MTLSize::new(d as u64, slots, 1)
+    };
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
@@ -439,7 +446,7 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
             (7, KernelArg::Buffer(activated)),
             (8, KernelArg::Bytes(as_bytes(&dims))),
         ],
-        MTLSize::new(d as u64, (6 * m + 1) as u64, 1),
+        gate_grid,
         MTLSize::new(32, 1, 1),
     );
     encoder.memory_barrier();
