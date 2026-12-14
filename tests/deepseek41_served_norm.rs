@@ -103,3 +103,90 @@ fn does_not_normalize_in_place_or_cross_an_incomplete_row() {
         .is_err());
     }
 }
+
+#[test]
+fn compact_collapse_matches_separate_strided_norm() {
+    use mlx_native::ops::deepseek41_served_hc::dispatch_served_hc_pre;
+    use mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_collapse_norm;
+
+    let d = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    const WIDTH: usize = 5120;
+    const ROWS: usize = 9;
+    let plane = || {
+        d.alloc_buffer(ROWS * WIDTH * 4, DType::F32, vec![ROWS, WIDTH])
+            .unwrap()
+    };
+    let mut x = d
+        .alloc_buffer(ROWS * WIDTH * 8, DType::BF16, vec![ROWS, 4, WIDTH])
+        .unwrap();
+    let mut pre = d
+        .alloc_buffer(ROWS * 16, DType::F32, vec![ROWS, 4])
+        .unwrap();
+    let mut w = d.alloc_buffer(WIDTH * 4, DType::F32, vec![WIDTH]).unwrap();
+    for (i, v) in w.as_mut_slice::<f32>().unwrap().iter_mut().enumerate() {
+        *v = (i % 31 + 1) as f32 / 19.0;
+    }
+    for p in pre.as_mut_slice::<f32>().unwrap().chunks_exact_mut(4) {
+        p.copy_from_slice(&[1.0, 1.0 / 256.0, 0.78125, -0.75]);
+    }
+    for (i, v) in x.as_mut_slice::<bf16>().unwrap().iter_mut().enumerate() {
+        let col = i % WIDTH;
+        *v = match i / (4 * WIDTH) {
+            0 => bf16::from_f32(-0.0),
+            1 => bf16::from_bits(1),
+            2 if i / WIDTH % 4 < 2 => bf16::ONE,
+            2 => bf16::ZERO,
+            3 if col == 5119 => bf16::INFINITY,
+            4 if col == 0 => bf16::NAN,
+            _ => bf16::from_f32(((i * 31 % 101) as f32 - 50.0) / 13.0),
+        };
+    }
+    let collapsed = plane();
+    let reference = plane();
+    let mut fused = plane();
+    fused.as_mut_slice::<f32>().unwrap().fill(-777.0);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_served_hc_pre(
+        &mut e,
+        &mut reg,
+        &d,
+        &x,
+        &pre,
+        &collapsed,
+        ROWS as u32,
+        WIDTH as u32,
+    )
+    .unwrap();
+    dispatch_deepseek41_served_norm(
+        &mut e,
+        &mut reg,
+        &d,
+        &collapsed,
+        &w,
+        &reference,
+        1e-6,
+        ServedNorm::Strided,
+    )
+    .unwrap();
+    dispatch_deepseek41_served_collapse_norm(&mut e, &mut reg, &d, &x, &pre, &w, &fused, 1e-6)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    for (i, (&got, &want)) in fused
+        .as_slice::<f32>()
+        .unwrap()
+        .iter()
+        .zip(reference.as_slice::<f32>().unwrap())
+        .enumerate()
+    {
+        assert_eq!(got.to_bits(), want.to_bits(), "element {i}");
+    }
+    let alias = fused.slice_view(0, WIDTH).with_shape(vec![WIDTH]).unwrap();
+    let mut e = d.command_encoder().unwrap();
+    for (weight, eps) in [(&alias, 1e-6), (&w, f32::NAN), (&w, 0.0)] {
+        assert!(dispatch_deepseek41_served_collapse_norm(
+            &mut e, &mut reg, &d, &x, &pre, weight, &fused, eps,
+        )
+        .is_err());
+    }
+}

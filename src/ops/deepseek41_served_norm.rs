@@ -7,11 +7,11 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice, MlxError};
 use metal::MTLSize;
 
 pub const DEEPSEEK41_SERVED_NORM_KERNELS: [&str; 1] = ["deepseek41_served_norm_f32"];
+const COLLAPSE_NORM: &str = "deepseek41_served_norm_collapse";
 pub fn register(registry: &mut KernelRegistry) {
-    registry.register_source(
-        DEEPSEEK41_SERVED_NORM_KERNELS[0],
-        include_str!("../shaders/deepseek41_served_norm.metal"),
-    );
+    for name in [DEEPSEEK41_SERVED_NORM_KERNELS[0], COLLAPSE_NORM] {
+        registry.register_source(name, include_str!("../shaders/deepseek41_served_norm.metal"));
+    }
 }
 
 /// Reduction topology is part of the producer, including when inputs are
@@ -50,6 +50,57 @@ pub fn dispatch_deepseek41_served_norm(
     norm(
         encoder, registry, device, input, weight, output, epsilon, mode, 1024,
     )
+}
+
+/// Collapse `[rows,4,5120]` BF16 residuals using the previous F32 pre-mix,
+/// then apply strided served RMSNorm without storing the intermediate.
+/// The result is widened BF16. All four operands must be disjoint.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_collapse_norm(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    residual: &MlxBuffer,
+    pre: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    epsilon: f32,
+) -> Result<()> {
+    let bad = |why: &str| MlxError::InvalidArgument(format!("served HC norm: {why}"));
+    let &[rows, 4, 5120] = residual.shape() else {
+        return Err(bad("expected residual [rows,4,5120]"));
+    };
+    if rows > u32::MAX as usize / (4 * 5120) || !epsilon.is_finite() || epsilon <= 0.0 {
+        return Err(bad("invalid row count or epsilon"));
+    }
+    let kernel = super::deepseek41_hc::prepare_typed(
+        encoder,
+        registry,
+        device,
+        COLLAPSE_NORM,
+        1024,
+        3,
+        [
+            (residual, DType::BF16, &[rows, 4, 5120]),
+            (pre, DType::F32, &[rows, 4]),
+            (weight, DType::F32, &[5120]),
+            (output, DType::F32, &[rows, 5120]),
+        ],
+    )?;
+    encoder.encode_threadgroups_with_args(
+        kernel,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&epsilon))),
+            (1, KernelArg::Buffer(residual)),
+            (2, KernelArg::Buffer(pre)),
+            (3, KernelArg::Buffer(weight)),
+            (4, KernelArg::Buffer(output)),
+        ],
+        MTLSize::new(rows as u64, 1, 1),
+        MTLSize::new(1024, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
 }
 
 /// Short target FFN consumes 1..=6 rows of width 5120, with eight SIMD
