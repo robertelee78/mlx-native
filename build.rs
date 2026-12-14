@@ -217,6 +217,7 @@ fn main() {
             || stem == "inkling_activation"
             || stem == "inkling_expert"
             || stem == "inkling_state"
+            || stem == "ordered_mm"
             || stem == "qsa"
         {
             command.args([
