@@ -1,5 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
+#ifndef MLX_DEEPSEEK41_ACTIVATION_QUANT
+#include "deepseek41_activation_quant.h"
+#endif
 
 struct DS41ServedLinearDims {
     uint rows, columns;
@@ -101,17 +104,12 @@ inline void ds41_linear_fragment(device const packed_float4 *x,
 // Q-A and KV: twenty independent 256-element sums per column. The last
 // fold is serial in ascending K, not a second SIMD reduction.
 template<typename W, bool Narrow, bool Single = false>
-kernel void ds41_linear_input(
-        constant DS41ServedLinearDims &dims [[buffer(0)]],
-        device const packed_float4 *x [[buffer(1)]],
-        device const W *w [[buffer(2)]],
-        device float *out [[buffer(3)]],
-        uint column [[threadgroup_position_in_grid]],
-        uint simd [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
+inline void ds41_input_column(DS41ServedLinearDims dims,
+                              device const packed_float4 *x, device const W *w,
+                              device float *out, uint column, uint simd, uint lane,
+                              threadgroup float (*partial)[20]) {
     constexpr uint Capacity = Single ? 1 : 6;
     const uint rows = Single ? 1 : dims.rows;
-    threadgroup float partial[Capacity][20];
     const uint tid = simd * 32 + lane;
     float acc[Capacity] = {};
     if constexpr (sizeof(W) == 1) {
@@ -137,6 +135,35 @@ kernel void ds41_linear_input(
         for (uint i = 0; i < 20; ++i) sum += partial[tid][i];
         out[tid * dims.columns + column] = Narrow ? ds41_linear_round(sum) : sum;
     }
+}
+
+template<typename W, bool Narrow, bool Single = false>
+kernel void ds41_linear_input(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const W *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint column [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[Single ? 1 : 6][20];
+    ds41_input_column<W, Narrow, Single>(dims, x, w, out, column, simd, lane, partial);
+}
+
+// Join the column grid, not the weights: each scale plane immediately
+// follows that bank's codes. Preserve the original SIMD and serial folds.
+kernel void deepseek41_served_linear_pair_one(
+        device const packed_float4 *x [[buffer(0)]],
+        device const uchar *qa [[buffer(1)]], device const uchar *kv [[buffer(2)]],
+        device float *raw [[buffer(3)]], uint col [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[1][20];
+    const bool query = col < 1280;
+    const DS41ServedLinearDims dims = {1, query ? 1280u : 512u};
+    const uint offset = query ? 0 : 1280;
+    ds41_input_column<uchar, true, true>(dims, x, query ? qa : kv, raw + offset,
+                                         col - offset, simd, lane, partial);
 }
 
 template [[host_name("deepseek41_served_linear_input")]]
@@ -276,3 +303,124 @@ kernel decltype(ds41_linear_striped<uint, 1280, 16, true, true>)
 template [[host_name("deepseek41_served_linear_output_mx_one")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, true>)
     ds41_linear_striped<uint, 8192, 32, true, true>;
+
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+// Group zero owns the complete KV window. Each other group reconstructs
+// Q-A norm locally and streams a disjoint stripe of Q-B. No inter-group
+// producer/consumer edge: only group one also publishes the indexer input.
+kernel void deepseek41_served_linear_heads_one(
+        device const float *raw [[buffer(0)]],
+        device const float *qa_norm [[buffer(1)]],
+        device const float *kv_norm [[buffer(2)]],
+        device const float *phases [[buffer(3)]],
+        device const uint4 *bank [[buffer(4)]],
+        device packed_float4 *latent [[buffer(5)]],
+        device bfloat *query [[buffer(6)]],
+        device ushort *window [[buffer(7)]],
+        device atomic_uint *invalid [[buffer(8)]],
+        constant DeepSeek41ActivationQuantParams &params [[buffer(9)]],
+        constant float &eps [[buffer(10)]],
+        uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint threads = 256;
+    const uint tid = sg * 32 + lane;
+    threadgroup float sums[16];
+    threadgroup float4 cache[320];
+    if (group == 0) {
+        // KV uses the strided norm: 16 ordered partials of 32 values.
+        const device float *kv = raw + 1280;
+        for (uint i = tid; i < 512; i += threads) {
+            const float x = kv[i];
+            const float sum = simd_sum(fma(x, x, 0.0f));
+            if (lane == 0) sums[i / 32] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float ss = 0;
+        for (uint i = 0; i < 16; ++i) ss += sums[i];
+        const float inv = precise::rsqrt(ss / 512.f + eps);
+        const uint i = tid * 2;
+        float2 v;
+        for (uint j = 0; j < 2; ++j) {
+            const bfloat unit = bfloat(kv[i + j] * inv);
+            v[j] = float(bfloat(float(unit) * float(bfloat(kv_norm[i + j]))));
+        }
+        if (i >= 448) {
+            const float c = phases[i - 448], s = phases[i - 447];
+            v = float2(fma(v.x, c, -v.y * s), fma(v.x, s, v.y * c));
+        }
+        window[i] = as_type<ushort>(bfloat(v.x));
+        window[i + 1] = as_type<ushort>(bfloat(v.y));
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        for (uint k = tid; k < 512; k += threads) {
+            aq_group<0, true>(params, window, window, nullptr, nullptr, invalid,
+                              uint2(k / 32, 0), lane);
+        }
+        return;
+    }
+    // Q-A norm: five SIMD groups of eight consecutive values per lane.
+    if (tid < 160) {
+        float ss = 0;
+        for (uint i = 0; i < 8; ++i) {
+            const float v = raw[tid * 8 + i];
+            ss = fma(v, v, ss);
+        }
+        const float sum = simd_sum(ss);
+        if (lane == 0) sums[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = 0;
+    for (uint i = 0; i < 5; ++i) ss += sums[i];
+    const float inv = precise::rsqrt(ss / 1280.f + eps);
+    for (uint i = tid; i < 320; i += threads) {
+        float4 v;
+        for (uint j = 0; j < 4; ++j) {
+            const uint k = i * 4 + j;
+            const bfloat unit = bfloat(raw[k] * inv);
+            v[j] = float(bfloat(float(unit) * float(bfloat(qa_norm[k]))));
+        }
+        cache[i] = v;
+        if (group == 1) latent[i] = packed_float4(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // One half-SIMD per column, five ordered 256-value blocks. Pair
+    // adjacent columns only after each projection has rounded to BF16.
+    const uint stripe = lane % 16;
+    const device uchar *scales = reinterpret_cast<device const uchar *>(bank + 32768 * 80);
+    for (uint col = (group - 1) * (threads / 16) + tid / 16; col < 32768;
+         col += (groups - 1) * (threads / 16)) {
+        const device uint4 *codes = bank + col * 80;
+        float acc = 0;
+        #pragma unroll
+        for (uint d = 0; d < 5; ++d) {
+            const uint t = stripe + d * 16;
+            const uint4 words = codes[t];
+            const uint scale = scales[col * 40 + t / 2];
+            float part = 0;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const float4 a = cache[t * 4 + j];
+                const float4 w = ds41_mx_unpack(as_type<uchar4>(words[j]), scale);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) part = fma(a[i], w[i], part);
+            }
+            acc += part;
+        }
+        for (ushort i = 8; i; i >>= 1) acc += simd_shuffle_xor(acc, i);
+        const float x = ds41_linear_round(acc), y = simd_shuffle_xor(x, ushort(16));
+        if (lane == 0) {
+            const uint i = col % 512;
+            if (i >= 448) {
+                const float c = phases[i - 448], s = phases[i - 447];
+                query[col] = bfloat(fma(x, c, -y * s));
+                query[col + 1] = bfloat(fma(x, s, y * c));
+            } else {
+                query[col] = bfloat(x);
+                query[col + 1] = bfloat(y);
+            }
+        }
+    }
+}

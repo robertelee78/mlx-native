@@ -7,6 +7,8 @@ use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
+pub mod query;
+
 const CONTROL: &str = "deepseek41_served_linear_control";
 const WIDE_CONTROL: &str = "deepseek41_served_linear_wide_control";
 const POOL: &str = "deepseek41_served_linear_pool";
@@ -23,10 +25,14 @@ const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
 const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
 const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
+const PAIR_ONE: &str = "deepseek41_served_linear_pair_one";
+const HEADS_ONE: &str = "deepseek41_served_linear_heads_one";
 
 pub const DEEPSEEK41_SERVED_LINEAR_KERNELS: [&str; 3] = [INPUT, QUERY, OUTPUT];
-pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str =
-    include_str!("../shaders/deepseek41_served_linear.metal");
+pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str = concat!(
+    include_str!("../shaders/deepseek41_activation_quant.h"),
+    include_str!("../shaders/deepseek41_served_linear.metal")
+);
 
 pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
@@ -43,6 +49,8 @@ pub fn register(registry: &mut KernelRegistry) {
         INPUT_ONE,
         QUERY_ONE,
         OUTPUT_ONE,
+        PAIR_ONE,
+        HEADS_ONE,
     ]) {
         registry.register_source(name, DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE);
     }
