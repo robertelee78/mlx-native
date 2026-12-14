@@ -118,6 +118,7 @@ pub(super) fn wire_type_id(kind: GgmlType) -> u32 {
         GgmlType::I32 => 26,
         GgmlType::BF16 => 30,
         GgmlType::MXFP4 => 39,
+        GgmlType::NVFP4 => 40,
         GgmlType::MXFP8 | GgmlType::F8_E4M3 => 43,
     }
 }
@@ -127,7 +128,7 @@ pub(super) fn wire_type_id(kind: GgmlType) -> u32 {
 // doubled E2M1 values: negative-zero code 8 decodes to positive zero.
 const FP4_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
-fn fp8(code: u8, preserve_nan_sign: bool) -> f32 {
+pub(super) fn fp8(code: u8, preserve_nan_sign: bool) -> f32 {
     let magnitude = code & 0x7f;
     if magnitude == 0x7f {
         return if preserve_nan_sign && code & 0x80 != 0 {

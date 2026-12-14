@@ -17,6 +17,7 @@
 //! ```
 
 mod header;
+pub mod inkling;
 mod iq;
 mod map_plan;
 mod microscaling;
@@ -100,6 +101,7 @@ const GGML_TYPE_IQ4_XS: u32 = 23;
 const GGML_TYPE_I32: u32 = 26;
 const GGML_TYPE_BF16: u32 = 30;
 const GGML_TYPE_MXFP4: u32 = 39;
+const GGML_TYPE_NVFP4: u32 = 40;
 const GGML_TYPE_COLLIDING_FP8: u32 = 43;
 
 /// IQ4_NL non-linear codebook constants. 16 signed entries selected by
@@ -438,6 +440,7 @@ fn ggml_type_from_u32(id: u32) -> Result<GgmlType> {
         GGML_TYPE_I32 => Ok(GgmlType::I32),
         GGML_TYPE_BF16 => Ok(GgmlType::BF16),
         GGML_TYPE_MXFP4 => Ok(GgmlType::MXFP4),
+        GGML_TYPE_NVFP4 => Ok(GgmlType::NVFP4),
         GGML_TYPE_COLLIDING_FP8 => Err(MlxError::GgufParseError(
             "wire 43 requires tensor extent and encoding-marker classification".into(),
         )),
@@ -1392,6 +1395,7 @@ fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Re
         GgmlType::IQ2_XS => iq::decode_iq2_xs(data, output),
         GgmlType::IQ1_S => iq::decode_iq1_s(data, output),
         GgmlType::IQ3_S => iq::decode_iq3_s(data, output),
+        GgmlType::NVFP4 => Err(MlxError::GgufParseError("NVFP4 requires per-expert outer factors".into())),
         GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => microscaling::decode(data, ggml_type, output),
     }
 }
@@ -1556,7 +1560,6 @@ impl GgufFile {
         let info = self.tensors.get(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
-        let data = self.read_tensor_bytes(info)?;
         let total_elements = info
             .shape
             .iter()
@@ -1570,6 +1573,16 @@ impl GgufFile {
                 info.name
             )));
         }
+        if self.is_packed_expert(info) {
+            let rows = self.inkling_expert_rows(name)?;
+            let mut values = Vec::new();
+            values.try_reserve_exact(total_elements)
+                .map_err(|_| MlxError::GgufParseError("expert output too large".into()))?;
+            values.resize(total_elements, 0.);
+            rows.expand(&mut values)?;
+            return Ok(values);
+        }
+        let data = self.read_tensor_bytes(info)?;
         let mut values = vec![0.0_f32; total_elements];
         dequantize_to_f32(&data, info.ggml_type, &mut values)?;
         Ok(values)
@@ -1750,6 +1763,7 @@ impl GgufFile {
             | GgmlType::Q5_1
             | GgmlType::IQ4_NL
             | GgmlType::MXFP4
+            | GgmlType::NVFP4
             | GgmlType::MXFP8
             | GgmlType::F8_E4M3
             // ADR-033 §Pi 2026-05-22 — IQ4_XS uses the same opaque-U8
@@ -1832,6 +1846,14 @@ impl GgufFile {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
 
+        if self.is_packed_expert(info) {
+            let rows = self.inkling_expert_rows(name)?;
+            let bytes = info.shape.iter().try_fold(4usize, |size, dim| size.checked_mul(*dim))
+                .ok_or_else(|| MlxError::GgufParseError("expert F32 length overflow".into()))?;
+            let mut buf = device.alloc_buffer(bytes, DType::F32, info.shape.clone())?;
+            rows.expand(buf.as_mut_slice()?)?;
+            return Ok(buf);
+        }
         let data = self.read_tensor_bytes(info)?;
         let total_elements: usize = info.shape.iter().product();
 
@@ -2016,6 +2038,7 @@ fn raw_tensor_dtype(ggml_type: GgmlType) -> DType {
         | GgmlType::Q5_1
         | GgmlType::IQ4_NL
         | GgmlType::MXFP4
+        | GgmlType::NVFP4
         | GgmlType::MXFP8
         | GgmlType::F8_E4M3
         | GgmlType::IQ4_XS

@@ -342,6 +342,20 @@ Pools registering already-resident external buffers keep only a weak residency
 identity: a long-lived registration-only pool cannot postpone the final
 buffer-owned set retirement.
 
+### Inkling expert rows
+
+Use `gguf::inkling::ExpertCodec` for per-row packing and F32 expansion, or
+`GgufFile::inkling_expert_rows` for bounded reads of a marked matrix. The
+single-file `inkling2_loop` profile requires `inkling2_loop.expert_encoding`
+equal to `nvfp4_64_amax_divisor_mxfp8_32_v1`. Wire 40 stores four E4M3 scales
+and 64 E2M1 values in 36 bytes. Each `.weight` requires F32 siblings `.amax`
+and `.scale` per expert and `.outer_scale_denominator` with one element.
+The reader checks `.scale` bitwise against the direct F32 quotient before
+decoding. Wire 43 in this profile is MXFP8 (one scale per 32 values), never
+unscaled FP8; it has no outer companions. Unmarked NVFP4 and ambiguous
+cross-profile files are unsupported. Raw buffers are storage, not a matmul
+capability. Header parsing alone does not check payload values.
+
 ### Selected CPU table rows
 
 `gguf::GgufRowDecoder` decodes selected 256-wide rows from MXFP8, F8_E4M3,

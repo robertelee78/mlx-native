@@ -148,8 +148,15 @@ pub(super) fn parse_with_encoding<R:Read+Seek>(inner:R,limits:Option<GgufHeaderL
             let key = reader.string()?;
             let value_type = read_u32(&mut reader)?;
             let value = reader.value(value_type,0)?;
+            if (key == inkling::ENCODING_KEY || (key == "general.architecture"
+                && [metadata.get(&key), Some(&value)].iter().any(|v| matches!(v, Some(MetadataValue::String(s)) if s == "inkling2_loop"))))
+                && metadata.contains_key(&key) {
+                return Err(bad("duplicate Inkling storage identity"));
+            }
             metadata.insert(key, value);
         }
+        let packed = inkling::marked(&metadata, encoding.is_some())?;
+        let inkling_arch = matches!(metadata.get("general.architecture"), Some(MetadataValue::String(s)) if s == "inkling2_loop");
 
         // --- Determine alignment ---
         let alignment = metadata
@@ -186,7 +193,15 @@ pub(super) fn parse_with_encoding<R:Read+Seek>(inner:R,limits:Option<GgufHeaderL
             let ggml_type_id = read_u32(&mut reader)?;
             // Wire 43 is provisional until every offset and EOF is known.
             let ggml_type = if ggml_type_id == GGML_TYPE_COLLIDING_FP8 {
-                GgmlType::F8_E4M3
+                if packed {
+                    GgmlType::MXFP8
+                } else if inkling_arch {
+                    return Err(bad("Inkling wire 43 requires explicit encoding"));
+                } else {
+                    GgmlType::F8_E4M3
+                }
+            } else if ggml_type_id == GGML_TYPE_NVFP4 && !packed {
+                return Err(bad("NVFP4 requires explicit companion encoding"));
             } else {
                 ggml_type_from_u32(ggml_type_id)
                     .map_err(|e| if reader.limits.is_some(){bad(&format!("bounded tensor type/shape: {e}"))}else{MlxError::GgufParseError(format!("tensor '{name}': {e}"))})?
@@ -225,7 +240,27 @@ pub(super) fn parse_with_encoding<R:Read+Seek>(inner:R,limits:Option<GgufHeaderL
         let file_len = reader.seek(SeekFrom::End(0))
             .map_err(|e| bad(&format!("seek GGUF EOF: {e}")))?;
         reader.seek(SeekFrom::Start(pos)).map_err(|e| bad(&format!("restore GGUF header cursor: {e}")))?;
-        if tensors.values().any(|info| info.ggml_type == GgmlType::F8_E4M3) {
+        if packed {
+            // Single-file profile. Never infer a scaled encoding from padding.
+            let mut ordered = reader.vector::<&TensorInfo>(tensor_count)?;
+            ordered.extend(tensors.values());
+            ordered.sort_unstable_by_key(|info| info.offset);
+            let data_len = file_len.checked_sub(tensor_data_offset).ok_or_else(|| bad("expert data past EOF"))?;
+            let mut expected = 0;
+            for info in ordered {
+                if info.offset != expected {
+                    return Err(bad("misaligned, overlapping or missing expert data"));
+                }
+                let end = info.offset.checked_add(info.byte_len as u64)
+                    .filter(|&end| end <= data_len).ok_or_else(|| bad("truncated expert data"))?;
+                expected = end.checked_add(alignment - 1).ok_or_else(|| bad("expert extent overflow"))?
+                    & !(alignment - 1);
+            }
+            if data_len > expected {
+                return Err(bad("excess expert data"));
+            }
+            inkling::check_directory(&tensors)?;
+        } else if tensors.values().any(|info| info.ggml_type == GgmlType::F8_E4M3) {
             let mut ordered = reader.vector::<&mut TensorInfo>(tensor_count)?;
             ordered.extend(tensors.values_mut());
             ordered.sort_unstable_by_key(|info| info.offset);
