@@ -23,6 +23,8 @@ const DECODE_GATE_BF16: &str = "deepseek41_served_dense_decode_gate_up_bf16";
 const DECODE_DOWN_BF16: &str = "deepseek41_served_dense_decode_down_bf16";
 const DECODE_GATE_MX: &str = "deepseek41_served_dense_decode_gate_up_mx";
 const DECODE_DOWN_MX: &str = "deepseek41_served_dense_decode_down_mx";
+const DECODE_GATE_MX_COMPACT: &str = "deepseek41_served_dense_decode_gate_up_mx_compact";
+const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
     let source = include_str!("../../shaders/deepseek41_served_experts.metal");
@@ -43,6 +45,8 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_DOWN_BF16,
         DECODE_GATE_MX,
         DECODE_DOWN_MX,
+        DECODE_GATE_MX_COMPACT,
+        DECODE_DOWN_MX_COMPACT,
     ] {
         registry.register_source(name, source);
     }
@@ -336,11 +340,13 @@ impl<'a> From<[&'a MlxBuffer; 3]> for SharedWeights<'a> {
     }
 }
 
-/// Fused text decode for 1..=6 target rows. Input, IDs, scores and packed
-/// gate/up/down banks follow [`dispatch_deepseek41_served_experts`]. Shared
+/// Fused text decode for 1..=6 target rows. IDs, scores and packed gate/up/down
+/// banks follow [`dispatch_deepseek41_served_experts`]. Shared
 /// gate/up/down weights are either dense `[out, in]` (all F32 or all
 /// BF16) or three verified MXFP8 companions, in the same order.
-/// `activated` is F32 `[tokens, 7, intermediate]`, the shared expert last.
+/// Input `[tokens, hidden]` and `activated` `[tokens, 7, intermediate]` (shared
+/// expert last) use BF16-rounded F32. With packed companions, both may instead
+/// use BF16 storage with 16-byte aligned starts. All dot products remain F32.
 /// Unlike wide prefill, combine all seven raw down products *before* BF16
 /// rounding. Returns that update in F32 `[tokens, hidden]` for HC expansion.
 /// Order input writes first. Check the sticky U32 `[1]` invalid flag before
@@ -376,12 +382,20 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
         shape.experts(),
     );
     let [gate, up, down] = banks;
-    let (shared, dtype, gate_kernel, down_kernel) = match shared.into() {
+    let shared = shared.into();
+    let compact = matches!(shared, SharedWeights::Packed(_)) && input.dtype() == DType::BF16;
+    let (shared, dtype, gate_kernel, down_kernel) = match shared {
         SharedWeights::Dense(weights) => match weights[0].dtype() {
             DType::F32 => (weights, DType::F32, DECODE_GATE, DECODE_DOWN),
             DType::BF16 => (weights, DType::BF16, DECODE_GATE_BF16, DECODE_DOWN_BF16),
             _ => return Err(error("expected F32 or BF16 shared weights")),
         },
+        SharedWeights::Packed(weights) if compact => (
+            weights.map(DeepSeek41DecodeWeights::packed),
+            DType::U8,
+            DECODE_GATE_MX_COMPACT,
+            DECODE_DOWN_MX_COMPACT,
+        ),
         SharedWeights::Packed(weights) => (
             weights.map(DeepSeek41DecodeWeights::packed),
             DType::U8,
@@ -390,7 +404,8 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
         ),
     };
     let [sg, su, sd] = shared;
-    let x = validate(input, DType::F32, &[m, h], false)?;
+    let storage = if compact { DType::BF16 } else { DType::F32 };
+    let x = validate(input, storage, &[m, h], false)?;
     let id = validate(ids, DType::U32, &[m, 6], false)?;
     let score = validate(scores, DType::F32, &[m * 6], false)?;
     let g = mxfp4_bank(gate, e, d, h)?;
@@ -400,7 +415,10 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
     let gs = validate(sg, dtype, &[d, width(h)], false)?;
     let us = validate(su, dtype, &[d, width(h)], false)?;
     let ws = validate(sd, dtype, &[h, width(d)], false)?;
-    let a = validate(activated, DType::F32, &[m, 7, d], true)?;
+    let a = validate(activated, storage, &[m, 7, d], true)?;
+    if compact && (x.0 | a.0) % 16 != 0 {
+        return Err(error("compact activations must be 16-byte aligned"));
+    }
     let y = validate(output, DType::F32, &[m, h], true)?;
     let flag = validate(invalid, DType::U32, &[1], true)?;
     let writes = [a, y, flag];
