@@ -144,6 +144,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_vision_")
         || name.starts_with("grouped_delta_")
         || name.starts_with("inkling_state_")
+        || name.starts_with("ordered_mm_")
         || name.starts_with("qsa_")
 }
 
@@ -600,6 +601,10 @@ impl KernelRegistry {
             "hf2q_dense_mm_f32_f32_tensor".into(),
             dense_mm_f32_f32_tensor_src,
         );
+
+        for name in crate::ops::ordered_mm::KERNELS {
+            sources.insert(name.into(), include_str!("shaders/ordered_mm.metal"));
+        }
 
         // Dense f16×f32 → f32 tensor-API matmul (F16-staging sibling
         // of dense_mm_bf16_tensor).  Used by hf2q's ADR-005 Phase 2c

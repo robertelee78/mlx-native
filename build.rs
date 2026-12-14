@@ -215,6 +215,7 @@ fn main() {
             || stem == "deepseek41_rms"
             || stem == "grouped_delta"
             || stem == "inkling_state"
+            || stem == "ordered_mm"
             || stem == "qsa"
         {
             command.args([
