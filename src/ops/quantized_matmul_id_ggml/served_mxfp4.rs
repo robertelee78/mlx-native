@@ -57,6 +57,7 @@ struct WidePlan {
     gate: &'static str,
     down: &'static str,
     tile_rows: usize,
+    max_tiles_per_slab: usize,
     threads: u64,
     down_cols: usize,
 }
@@ -66,6 +67,7 @@ impl WidePlan {
         gate: GATE,
         down: DOWN,
         tile_rows: 32,
+        max_tiles_per_slab: usize::MAX,
         threads: 32,
         down_cols: 32,
     };
@@ -74,12 +76,11 @@ impl WidePlan {
         // On Ultra the compact main bank already amortizes staged loads at
         // one replay window, even for nearly uniform expert routing.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
-        if average < 96
-            && !(dtype == DType::BF16
-                && matches!(shape, DeepSeek41Shape::Main)
-                && served_expert_input_dtype(tokens) == DType::BF16
-                && device.metal_device().name() == "Apple M5 Ultra")
-        {
+        let compact_ultra = dtype == DType::BF16
+            && matches!(shape, DeepSeek41Shape::Main)
+            && served_expert_input_dtype(tokens) == DType::BF16
+            && device.metal_device().name() == "Apple M5 Ultra";
+        if average < 96 && !compact_ultra {
             return Self::DIRECT;
         }
         let tile_rows = 128;
@@ -87,6 +88,8 @@ impl WidePlan {
             gate: TILED_GATE,
             down: TILED_DOWN,
             tile_rows,
+            // Finish the columns of a single compact route tile together.
+            max_tiles_per_slab: if compact_ultra { 1 } else { 16 },
             threads: (tile_rows * 2) as u64,
             down_cols: 64,
         }
@@ -265,11 +268,7 @@ fn dispatch<const GATE_ONLY: bool>(
     let tiles = rows.min(rows.div_ceil(plan.tile_rows) + e - 1);
     // Finish nearby column groups for a bounded set of routes before
     // moving to the next slab. The direct kernel uses only x and y.
-    let slab = if plan.tile_rows == 128 {
-        tiles.min(16)
-    } else {
-        tiles
-    };
+    let slab = tiles.min(plan.max_tiles_per_slab);
     let desc_bytes = (1 + 3 * tiles) * 4;
     let list_bytes = (rows + e) * 4;
     let desc = device.alloc_buffer(desc_bytes, DType::U32, vec![desc_bytes / 4])?;
