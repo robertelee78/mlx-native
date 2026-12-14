@@ -173,6 +173,55 @@ fn served_coefficients_and_lagged_expansion() {
     e.commit_and_wait().unwrap();
     assert_eq!(f(&pre)[2].to_bits(), 0x3c0c_8cc8);
     assert_eq!(f(&comb)[0].to_bits(), 0x3ba2_cd04);
+
+    let p = alloc(&[1, 4]);
+    let q = alloc(&[1, 4]);
+    let c = alloc(&[1, 4, 4]);
+    let streams = fill(&[1, 4, 32], |i| (i as f32 - 64.) / 32.);
+    let update = fill(&[1, 32], |i| (i as f32 - 16.) / 8.);
+    let expected = alloc(&[1, 4, 32]);
+    let actual = alloc(&[1, 4, 32]);
+    let exec = mlx_native::GraphExecutor::new(d);
+    let d = exec.device();
+    for ffn in [false, true] {
+        let mut e = d.command_encoder().unwrap();
+        let split = if ffn {
+            dispatch_served_hc_ffn_split
+        } else {
+            dispatch_served_hc_split_sinkhorn
+        };
+        split(
+            &mut e, &mut reg, d, &zero, &scale, &bias, &pre, &post, &comb, 1,
+        )
+        .unwrap();
+        dispatch_served_hc_post(
+            &mut e, &mut reg, d, &update, &streams, &post, &comb, &expected, 1, 32,
+        )
+        .unwrap();
+        e.commit_and_wait().unwrap();
+
+        let mut session = exec.begin().unwrap();
+        dispatch_served_hc_split_one(
+            &mut session, &mut reg, d, &zero, &scale, &bias, &p, &q, &c, ffn,
+        )
+        .unwrap();
+        session.barrier_between(&[&update, &streams, &q, &c], &[&actual]);
+        dispatch_served_hc_post(
+            session.encoder_mut(), &mut reg, d, &update, &streams, &q, &c, &actual, 1, 32,
+        )
+        .unwrap();
+        session.finish().unwrap();
+        for (a, b) in [(&pre, &p), (&post, &q), (&comb, &c), (&expected, &actual)] {
+            assert!(f(a).iter().zip(f(b)).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+    let mut session = exec.begin().unwrap();
+    for (input, output) in [(&mixes, &q), (&zero, &p)] {
+        assert!(dispatch_served_hc_split_one(
+            &mut session, &mut reg, d, input, &scale, &bias, &p, output, &c, false,
+        )
+        .is_err());
+    }
 }
 
 #[test]
