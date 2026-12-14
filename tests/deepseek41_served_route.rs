@@ -219,6 +219,106 @@ fn wide_selection_respects_f32_ties_selection_only_bias_and_rank_order_normaliza
 }
 
 #[test]
+fn paired_route_keeps_raw_rejections_and_dispatches_only_safe_ids() {
+    use mlx_native::ops::deepseek41_served_route::dispatch_deepseek41_served_route_with_safe_ids as paired;
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let shape = DeepSeek41Shape::Main;
+    let (e, k) = (shape.experts(), shape.top_k());
+    for rows in [1, 6] {
+        let mut logits = buffer(&device, DType::F32, &[rows, e]);
+        let mut bias = buffer(&device, DType::F32, &[e]);
+        let ids = buffer(&device, DType::I32, &[rows, k]);
+        let raw = buffer(&device, DType::I32, &[rows, k]);
+        let mut safe = buffer(&device, DType::U32, &[rows, k]);
+        let weights = buffer(&device, DType::F32, &[rows, k]);
+        let reference = buffer(&device, DType::F32, &[rows, k]);
+        let mut enc = device.command_encoder().unwrap();
+        let overlap = raw.view_dtype(DType::U32).unwrap();
+        assert!(paired(
+            &mut enc,
+            &mut registry,
+            &device,
+            &logits,
+            &bias,
+            &raw,
+            &weights,
+            &overlap,
+            &status(&device),
+            shape,
+            rows
+        )
+        .is_err());
+        let flag = status(&device);
+        let expected = status(&device);
+        for trial in 0..4 {
+            bias.as_mut_slice::<f32>().unwrap().fill(0.0);
+            logits.as_mut_slice::<f32>().unwrap().fill(0.0);
+            match trial {
+                0 => bias.as_mut_slice::<f32>().unwrap()[e - 1] = 8.0,
+                1 => logits.as_mut_slice::<f32>().unwrap()[e - 1] = f32::NEG_INFINITY,
+                2 => bias.as_mut_slice::<f32>().unwrap()[e - 1] = f32::NAN,
+                _ => logits.as_mut_slice::<f32>().unwrap()[e - 1] = 16.0,
+            }
+            safe.as_mut_slice::<u32>().unwrap().fill(u32::MAX);
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_served_route(
+                &mut enc,
+                &mut registry,
+                &device,
+                &logits,
+                &bias,
+                &ids,
+                &reference,
+                &expected,
+                shape,
+                rows,
+            )
+            .unwrap();
+            paired(
+                &mut enc,
+                &mut registry,
+                &device,
+                &logits,
+                &bias,
+                &raw,
+                &weights,
+                &safe,
+                &flag,
+                shape,
+                rows,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(
+                flag.as_slice::<u32>().unwrap(),
+                &[if trial == 0 { 0x80 } else { 0x81 }]
+            );
+            assert_eq!(
+                ids.as_slice::<i32>().unwrap(),
+                raw.as_slice::<i32>().unwrap()
+            );
+            assert_eq!(
+                reference.as_slice::<f32>().unwrap(),
+                weights.as_slice::<f32>().unwrap()
+            );
+            for (i, (&id, &valid)) in raw
+                .as_slice::<i32>()
+                .unwrap()
+                .iter()
+                .zip(safe.as_slice::<u32>().unwrap())
+                .enumerate()
+            {
+                let bad = trial == 2 || (trial == 1 && i < k);
+                assert_eq!(id == -1, bad);
+                assert_eq!(valid, if bad { 0 } else { id as u32 });
+                assert!(valid < e as u32);
+            }
+        }
+    }
+}
+
+#[test]
 fn activation_clamps_asymmetrically_and_rounds_after_multiplying_the_route() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();

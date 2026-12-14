@@ -16,6 +16,7 @@ const GATE_F32: &str = "deepseek41_served_route_gate_f32";
 const GATE_BF16: &str = "deepseek41_served_route_gate_bf16";
 const DECODE_GATE: &str = "deepseek41_served_route_decode_gate";
 const SELECT: &str = "deepseek41_served_route_select";
+const SELECT_SAFE: &str = "deepseek41_served_route_select_safe";
 const SWIGLU: &str = "deepseek41_served_route_swiglu";
 const SWIGLU_RAW: &str = "deepseek41_served_route_swiglu_raw";
 const REDUCE: &str = "deepseek41_served_route_reduce";
@@ -28,7 +29,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_ROUTE_KERNELS
         .into_iter()
         .chain(DEEPSEEK41_SERVED_RAW_EXPERT_KERNELS)
-        .chain([DECODE_GATE])
+        .chain([DECODE_GATE, SELECT_SAFE])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_ROUTE_SHADER_SOURCE);
     }
@@ -142,6 +143,67 @@ pub fn dispatch_deepseek41_served_route(
     shape: DeepSeek41Shape,
     rows: usize,
 ) -> Result<()> {
+    select(
+        encoder,
+        registry,
+        device,
+        logits,
+        bias,
+        out_indices,
+        out_weights,
+        invalid_status,
+        shape,
+        rows,
+        None,
+    )
+}
+
+/// Same selection, weights and raw signed IDs as [`dispatch_deepseek41_served_route`].
+/// Also emit disjoint U32 `[rows,top_k]` expert IDs for immediate dispatch:
+/// rejected rows retain raw -1 and sticky status but address expert zero.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_route_with_safe_ids(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    logits: &MlxBuffer,
+    bias: &MlxBuffer,
+    out_indices: &MlxBuffer,
+    out_weights: &MlxBuffer,
+    safe_ids: &MlxBuffer,
+    invalid_status: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+) -> Result<()> {
+    select(
+        encoder,
+        registry,
+        device,
+        logits,
+        bias,
+        out_indices,
+        out_weights,
+        invalid_status,
+        shape,
+        rows,
+        Some(safe_ids),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    logits: &MlxBuffer,
+    bias: &MlxBuffer,
+    out_indices: &MlxBuffer,
+    out_weights: &MlxBuffer,
+    invalid_status: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+    safe_ids: Option<&MlxBuffer>,
+) -> Result<()> {
     check_rows(rows)?;
     let (e, k) = (shape.experts(), shape.top_k());
     let inputs = [
@@ -149,27 +211,35 @@ pub fn dispatch_deepseek41_served_route(
         validate(bias, DType::F32, &[e], false)?,
     ];
     let status = validate(invalid_status, DType::U32, &[1], true)?;
+    let safe = safe_ids
+        .map(|buf| validate(buf, DType::U32, &[rows, k], true))
+        .transpose()?;
     let outputs = [
         validate(out_indices, DType::I32, &[rows, k], true)?,
         validate(out_weights, DType::F32, &[rows, k], true)?,
         status,
+        safe.unwrap_or(status),
     ];
+    let outputs = &outputs[..3 + usize::from(safe.is_some())];
     let threads = e.next_multiple_of(32) as u64;
-    let pass = pipeline(registry, device, SELECT, threads, &inputs, &outputs)?;
+    let kernel = if safe.is_some() { SELECT_SAFE } else { SELECT };
+    let pass = pipeline(registry, device, kernel, threads, &inputs, outputs)?;
     if encoder.is_capturing() {
         encoder.set_pending_buffer_ranges(vec![inputs[0], inputs[1], status], outputs.to_vec());
     }
     let dims = [e as u32, k as u32];
+    let args = [
+        (0, KernelArg::Bytes(as_bytes(&dims))),
+        (1, KernelArg::Buffer(logits)),
+        (2, KernelArg::Buffer(bias)),
+        (3, KernelArg::Buffer(out_indices)),
+        (4, KernelArg::Buffer(out_weights)),
+        (5, KernelArg::Buffer(invalid_status)),
+        (6, KernelArg::Buffer(safe_ids.unwrap_or(out_indices))),
+    ];
     encoder.encode_threadgroups_with_args(
         pass,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&dims))),
-            (1, KernelArg::Buffer(logits)),
-            (2, KernelArg::Buffer(bias)),
-            (3, KernelArg::Buffer(out_indices)),
-            (4, KernelArg::Buffer(out_weights)),
-            (5, KernelArg::Buffer(invalid_status)),
-        ],
+        &args[..6 + usize::from(safe.is_some())],
         MTLSize::new(rows as u64, 1, 1),
         MTLSize::new(threads, 1, 1),
     );
