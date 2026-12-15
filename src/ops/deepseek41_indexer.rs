@@ -455,6 +455,28 @@ pub fn dispatch_deepseek41_joint_publish(
     blocks: &MlxBuffer,
     params: &DeepSeek41IndexerParams,
 ) -> Result<()> {
+    dispatch_deepseek41_joint_publish_open(
+        encoder, registry, device, q, kv, weights, scratch, output, blocks, params,
+    )?;
+    encoder.memory_barrier();
+    Ok(())
+}
+
+/// Like [`dispatch_deepseek41_joint_publish`], without its final barrier.
+/// Only independent work may follow until the caller orders all outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_joint_publish_open(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    blocks: &MlxBuffer,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
     if !supports_deepseek41_joint_publish(device, params) {
         return Err(MlxError::InvalidArgument(
             "unsupported joint index publication geometry".into(),
@@ -834,7 +856,9 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
 }
 
 mod gather;
-pub use gather::dispatch_deepseek41_served_index_gather;
+pub use gather::{
+    dispatch_deepseek41_served_index_gather, dispatch_deepseek41_served_index_gather_open,
+};
 
 mod query_tiles;
 pub use query_tiles::{

@@ -202,7 +202,6 @@ pub(super) fn publish_causal(
         MTLSize::new(1, 1, 1),
         MTLSize::new(1024, 1, 1),
     );
-    encoder.memory_barrier();
     Ok(())
 }
 
@@ -353,7 +352,9 @@ pub fn dispatch_deepseek41_masked_topk_into(
     }
     encode_masked(
         encoder, registry, device, scores, candidates, output, row_stride, column_offset, layout, false,
-    )
+    )?;
+    encoder.memory_barrier();
+    Ok(())
 }
 
 /// Both callers validate the logical and physical ranges (including the
@@ -395,6 +396,5 @@ pub(super) fn encode_masked(
         MTLSize::new(layout.rows(), 1, 1),
         MTLSize::new(threads, 1, 1),
     );
-    encoder.memory_barrier();
     Ok(())
 }
