@@ -1,6 +1,7 @@
 #![cfg(target_vendor = "apple")]
 
 use half::bf16;
+use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use mlx_native::ops::deepseek41_served_qmv::*;
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -91,6 +92,26 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
             dispatch_deepseek41_served_qmv(&mut encoder, &mut registry, &device, &x, &w, &y)
                 .unwrap();
             encoder.commit_and_wait().unwrap();
+            if (m, k, n) == (1, 6144, 25600) {
+                let (_, packed) = DeepSeek41DecodeWeights::try_pack(&mut registry, &device, &w)
+                    .unwrap()
+                    .unwrap();
+                let result = matrix(&device, DType::F32, 1, n);
+                let mut encoder = device.command_encoder().unwrap();
+                let two = matrix(&device, DType::F32, 2, k);
+                let output = matrix(&device, DType::F32, 2, n);
+                assert!(packed
+                    .dispatch(&mut encoder, &mut registry, &device, &two, &output)
+                    .is_err());
+                packed
+                    .dispatch(&mut encoder, &mut registry, &device, &x, &result)
+                    .unwrap();
+                encoder.commit_and_wait().unwrap();
+                assert_eq!(
+                    y.as_slice::<u32>().unwrap(),
+                    result.as_slice::<u32>().unwrap()
+                );
+            }
             for (r, row) in y.as_slice::<f32>().unwrap().chunks_exact(n).enumerate() {
                 let unit = (1 << r) as f32;
                 for (c, value) in row.iter().enumerate() {
@@ -118,6 +139,14 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
                     );
                 }
             }
+        }
+        if (k, n) == (6144, 25600) {
+            w.as_mut_slice::<f32>().unwrap()[k * n - 1] = f32::from_bits(0x3f80_0001);
+            assert!(
+                DeepSeek41DecodeWeights::try_pack(&mut registry, &device, &w)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
     for name in DEEPSEEK41_SERVED_QMV_KERNELS {
