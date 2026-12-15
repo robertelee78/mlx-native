@@ -13,6 +13,43 @@ fn buffer(device: &MlxDevice, dtype: DType, shape: &[usize]) -> MlxBuffer {
 }
 
 #[test]
+fn ultra_ragged_projection_tiles_match_the_square_bf16_product() {
+    let device = MlxDevice::new().unwrap();
+    if device.name() != "Apple M5 Ultra" {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    // One live row in the last tile, three fully masked tiles in the Q-A band.
+    let m = 4097;
+    for (n, k) in [(1280, 5120), (2304, 5120), (5120, 8192)] {
+        let mut x = buffer(&device, DType::BF16, &[m, k]);
+        let mut w = buffer(&device, DType::BF16, &[n, k]);
+        for b in [&mut x, &mut w] {
+            for (i, v) in b.as_mut_slice::<bf16>().unwrap().iter_mut().enumerate() {
+                *v = bf16::from_f32(((i * 31 + i / k * 7) % 251) as f32 / 113. - 1.);
+            }
+        }
+        let mut wide = buffer(&device, DType::F32, &[m, n]);
+        wide.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let square = buffer(&device, DType::BF16, &[m, n]);
+        let mut enc = device.command_encoder().unwrap();
+        dispatch_deepseek41_served_dense_bf16(&mut enc, &mut registry, &device, &x, &w, &square)
+            .unwrap();
+        let project = match n {
+            1280 => dispatch_deepseek41_served_dense_slice::<1792>,
+            2304 => dispatch_deepseek41_served_dense_slice::<4608>,
+            _ => dispatch_deepseek41_served_dense,
+        };
+        project(&mut enc, &mut registry, &device, &x, &w, &wide).unwrap();
+        enc.commit_and_wait().unwrap();
+        let expected = square.as_logical_slice::<bf16>().unwrap();
+        for (a, b) in wide.as_logical_slice::<f32>().unwrap().iter().zip(expected) {
+            assert_eq!(a.to_bits(), b.to_f32().to_bits());
+        }
+    }
+}
+
+#[test]
 fn groups_offsets_and_partial_tiles_match_scalar_dots() {
     let device = MlxDevice::new().unwrap();
     if !device.name().starts_with("Apple M5") {
