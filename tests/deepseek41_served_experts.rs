@@ -6,6 +6,9 @@ use mlx_native::ops::deepseek41::DeepSeek41Shape;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_experts;
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
+#[path = "support/served_hc_expand.rs"]
+mod expand;
+
 fn upload<T: bytemuck::Pod>(
     device: &MlxDevice,
     dtype: DType,
@@ -196,6 +199,7 @@ fn check_combined_decode(dtype: DType, storage: DType) {
         let a = upload_as(storage, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);
         let y = upload(&d, DType::F32, vec![m, h], &vec![f32::NAN; m * h]);
         let fault = upload(&d, DType::U32, vec![1], &[0u32]);
+        let fused_fault = upload(&d, DType::U32, vec![1], &[0u32]);
         let mut run = |ids: &[u32], x: &MlxBuffer, a: &MlxBuffer| {
             let ids = upload(&d, DType::U32, vec![m, 6], ids);
             let mut enc = d.command_encoder().unwrap();
@@ -214,6 +218,24 @@ fn check_combined_decode(dtype: DType, storage: DType) {
                 shape,
             )?;
             enc.commit_and_wait().unwrap();
+            if storage == DType::BF16 && m == 1 {
+                use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_with_hc;
+                let fused_a = upload_as(storage, vec![1, 7, n], &vec![f32::NAN; 7 * n]);
+                expand::check(&d, &mut reg, &y, |encoder, reg, raw, hc| {
+                    dispatch_deepseek41_served_decode_with_hc(
+                        encoder, reg, &d, x, &ids, &scores, [&packed, &packed, &down], weights,
+                        &fused_a, raw, &fused_fault, shape, Some(hc),
+                    )
+                });
+                assert_eq!(
+                    a.as_logical_slice::<u16>().unwrap(),
+                    fused_a.as_logical_slice::<u16>().unwrap()
+                );
+                assert_eq!(
+                    fault.as_logical_slice::<u32>().unwrap(),
+                    fused_fault.as_logical_slice::<u32>().unwrap()
+                );
+            }
             Ok::<_, mlx_native::MlxError>(fault.as_logical_slice::<u32>().unwrap()[0])
         };
         if storage == DType::BF16 && m == 1 {

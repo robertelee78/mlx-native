@@ -3,6 +3,7 @@
 //! numbers even when they would round to zero in FP16.
 use super::*;
 use crate::ops::deepseek41::{mxfp4_bank, validate, DeepSeek41Shape};
+use crate::ops::deepseek41_served_hc::ServedHcExpand;
 use crate::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use metal::MTLSize;
 
@@ -28,9 +29,13 @@ const DECODE_DOWN_MX: &str = "deepseek41_served_dense_decode_down_mx";
 const DECODE_GATE_MX_COMPACT: &str = "deepseek41_served_dense_decode_gate_up_mx_compact";
 const DECODE_GATE_MX_COMPACT_ONE: &str = "deepseek41_served_dense_decode_gate_up_mx_compact_one";
 const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
+const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
-    let source = include_str!("../../shaders/deepseek41_served_experts.metal");
+    let source = concat!(
+        include_str!("../../shaders/deepseek41_expand_one.h"),
+        include_str!("../../shaders/deepseek41_served_experts.metal")
+    );
     for name in [
         GATE,
         DOWN,
@@ -53,6 +58,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_GATE_MX_COMPACT,
         DECODE_GATE_MX_COMPACT_ONE,
         DECODE_DOWN_MX_COMPACT,
+        DECODE_DOWN_EXPAND,
     ] {
         registry.register_source(name, source);
     }
@@ -378,6 +384,31 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
     invalid: &MlxBuffer,
     shape: DeepSeek41Shape,
 ) -> Result<()> {
+    dispatch_deepseek41_served_decode_with_hc(
+        encoder, registry, device, input, ids, scores, banks, shared, activated, output, invalid,
+        shape, None,
+    )
+}
+
+/// As [`dispatch_deepseek41_served_decode_experts`], optionally expanding
+/// the rounded update in the same dispatch. Expansion requires one compact
+/// row. A fault sets the sticky flag and contributes a zero update.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_decode_with_hc<'a>(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    ids: &MlxBuffer,
+    scores: &MlxBuffer,
+    banks: [&MlxBuffer; 3],
+    shared: impl Into<SharedWeights<'a>>,
+    activated: &MlxBuffer,
+    output: &MlxBuffer,
+    invalid: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    expansion: Option<ServedHcExpand<'_>>,
+) -> Result<()> {
     let error = |s: &str| MlxError::InvalidArgument(format!("served decode experts: {s}"));
     let m = input.shape().first().copied().unwrap_or_default();
     if !(1..=6).contains(&m)
@@ -448,6 +479,14 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
             return Err(error("overlapping output"));
         }
     }
+    let (down_kernel, ranges) = if let Some(hc) = expansion {
+        if m != 1 || !compact {
+            return Err(error("HC expansion requires one compact row"));
+        }
+        (DECODE_DOWN_EXPAND, Some(hc.ranges(h, &inputs, &writes)?))
+    } else {
+        (down_kernel, None)
+    };
     let metal = device.metal_device();
     for (name, threads) in [(gate_kernel, 32), (down_kernel, 224)] {
         let p = registry.get_pipeline(name, metal)?;
@@ -485,23 +524,38 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
     );
     encoder.memory_barrier();
     encoder.set_op_kind(CapturedOpKind::Other);
-    if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(vec![a, id, w, ws, flag], vec![y, flag]);
+    ServedHcExpand::capture(encoder, &[a, id, w, ws, flag], &[y, flag], ranges);
+    let pipeline = registry.get_pipeline(down_kernel, metal)?;
+    let args = [
+        (0, KernelArg::Buffer(activated)),
+        (1, KernelArg::Buffer(ids)),
+        (2, KernelArg::Buffer(down)),
+        (3, KernelArg::Buffer(sd)),
+        (4, KernelArg::Buffer(output)),
+        (5, KernelArg::Buffer(invalid)),
+        (6, KernelArg::Bytes(as_bytes(&dims))),
+    ];
+    let grid = MTLSize::new((h / 4) as u64, m as u64, 1);
+    let group = MTLSize::new(7 * 32, 1, 1);
+    if let Some(hc) = expansion {
+        let [a, b, c, d, e, f, g] = args;
+        let fused = [
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            (7, KernelArg::Buffer(hc.residual)),
+            (8, KernelArg::Buffer(hc.post)),
+            (9, KernelArg::Buffer(hc.comb)),
+            (10, KernelArg::Buffer(hc.stream)),
+        ];
+        encoder.encode_threadgroups_with_args(pipeline, &fused, grid, group);
+    } else {
+        encoder.encode_threadgroups_with_args(pipeline, &args, grid, group);
     }
-    encoder.encode_threadgroups_with_args(
-        registry.get_pipeline(down_kernel, metal)?,
-        &[
-            (0, KernelArg::Buffer(activated)),
-            (1, KernelArg::Buffer(ids)),
-            (2, KernelArg::Buffer(down)),
-            (3, KernelArg::Buffer(sd)),
-            (4, KernelArg::Buffer(output)),
-            (5, KernelArg::Buffer(invalid)),
-            (6, KernelArg::Bytes(as_bytes(&dims))),
-        ],
-        MTLSize::new((h / 4) as u64, m as u64, 1),
-        MTLSize::new(7 * 32, 1, 1),
-    );
     encoder.memory_barrier();
     Ok(())
 }

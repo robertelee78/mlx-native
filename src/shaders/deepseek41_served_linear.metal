@@ -3,6 +3,9 @@ using namespace metal;
 #ifndef MLX_DEEPSEEK41_ACTIVATION_QUANT
 #include "deepseek41_activation_quant.h"
 #endif
+#ifndef MLX_DEEPSEEK41_EXPAND_ONE
+#include "deepseek41_expand_one.h"
+#endif
 
 struct DS41ServedLinearDims {
     uint rows, columns;
@@ -228,15 +231,10 @@ kernel void deepseek41_served_linear_wide_control(
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
-template<typename W, uint Width, uint Lanes, bool MX = false, bool Single = false>
-kernel void ds41_linear_striped(
-        constant DS41ServedLinearDims &dims [[buffer(0)]],
-        device const packed_float4 *x [[buffer(1)]],
-        device const W *w [[buffer(2)]],
-        device float *out [[buffer(3)]],
-        uint group [[threadgroup_position_in_grid]],
-        uint simd [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
+template<typename W, uint Width, uint Lanes, bool MX, bool Single, bool Expand>
+inline void ds41_striped(constant DS41ServedLinearDims &dims,
+        device const packed_float4 *x, device const W *w, device float *out,
+        uint group, uint simd, uint lane, DS41ExpandOne hc) {
     const uint tid = group * 128 + simd * 32 + lane;
     const uint column = tid / Lanes;
     const uint stripe = lane % Lanes;
@@ -271,9 +269,41 @@ kernel void ds41_linear_striped(
             } else {
                 sum = simd_sum(sum);
             }
-            if (stripe == 0) out[r * dims.columns + column] = ds41_linear_round(sum);
+            if (stripe == 0) {
+                const float update = ds41_linear_round(sum);
+                out[r * dims.columns + column] = update;
+                if constexpr (Expand) hc.store(column, dims.columns, update);
+            }
         }
     }
+}
+
+template<typename W, uint Width, uint Lanes, bool MX = false, bool Single = false>
+kernel void ds41_linear_striped(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const W *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    ds41_striped<W, Width, Lanes, MX, Single, false>(dims, x, w, out, group, simd, lane, {});
+}
+
+kernel void deepseek41_served_linear_output_mx_one_expand(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const uint *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        device const float *residual [[buffer(4)]],
+        device const float *post [[buffer(5)]],
+        device const float *comb [[buffer(6)]],
+        device float *stream [[buffer(7)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    ds41_striped<uint, 8192, 32, true, true, true>(dims, x, w, out, group, simd, lane,
+                                                  {residual, post, comb, stream});
 }
 
 template [[host_name("deepseek41_served_linear_query")]]

@@ -3,6 +3,7 @@
 use metal::MTLSize;
 
 use super::deepseek41::validate;
+use super::deepseek41_served_hc::ServedHcExpand;
 use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -25,12 +26,14 @@ const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
 const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
 const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
+const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
 const PAIR_ONE: &str = "deepseek41_served_linear_pair_one";
 const HEADS_ONE: &str = "deepseek41_served_linear_heads_one";
 
 pub const DEEPSEEK41_SERVED_LINEAR_KERNELS: [&str; 3] = [INPUT, QUERY, OUTPUT];
 pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str = concat!(
     include_str!("../shaders/deepseek41_activation_quant.h"),
+    include_str!("../shaders/deepseek41_expand_one.h"),
     include_str!("../shaders/deepseek41_served_linear.metal")
 );
 
@@ -49,6 +52,7 @@ pub fn register(registry: &mut KernelRegistry) {
         INPUT_ONE,
         QUERY_ONE,
         OUTPUT_ONE,
+        OUTPUT_EXPAND,
         PAIR_ONE,
         HEADS_ONE,
     ]) {
@@ -171,6 +175,30 @@ impl DeepSeek41DecodeWeights {
             &self.data,
             out,
             Projection::Decode,
+            None,
+        )
+    }
+
+    /// Emit both the rounded O-B update and the resulting residual stream.
+    /// Only one row of the packed 8192 → 5120 projection is valid.
+    pub fn dispatch_expand(
+        &self,
+        encoder: &mut CommandEncoder,
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        x: &MlxBuffer,
+        out: &MlxBuffer,
+        expansion: ServedHcExpand<'_>,
+    ) -> Result<()> {
+        project(
+            encoder,
+            registry,
+            device,
+            x,
+            &self.data,
+            out,
+            Projection::Decode,
+            Some(expansion),
         )
     }
 }
@@ -199,7 +227,7 @@ pub fn dispatch_deepseek41_served_linear(
     w: &MlxBuffer,
     out: &MlxBuffer,
 ) -> Result<()> {
-    project(encoder, registry, device, x, w, out, Projection::Dense)
+    project(encoder, registry, device, x, w, out, Projection::Dense, None)
 }
 
 /// Short Flash control projections: F32 [rows,5120] by BF16 [N,5120].
@@ -223,9 +251,11 @@ pub fn dispatch_deepseek41_served_linear_bf16(
         w,
         out,
         Projection::Control(narrow),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
@@ -234,6 +264,7 @@ fn project(
     w: &MlxBuffer,
     out: &MlxBuffer,
     mode: Projection,
+    expansion: Option<ServedHcExpand<'_>>,
 ) -> Result<()> {
     use Projection::{Control, Decode, Dense};
     let (&[rows, k], &[n, _]) = (x.shape(), w.shape()) else {
@@ -273,6 +304,19 @@ fn project(
             return Err(error("matrix ranges overlap"));
         }
     }
+    let ranges = if let Some(hc) = expansion {
+        if name != OUTPUT_ONE {
+            return Err(error("HC expansion requires singleton packed O-B"));
+        }
+        Some(hc.ranges(n, &[input, weights], &[dst])?)
+    } else {
+        None
+    };
+    let name = if expansion.is_some() {
+        OUTPUT_EXPAND
+    } else {
+        name
+    };
     let pipeline = registry.get_pipeline(name, device.metal_device())?;
     if pipeline.thread_execution_width() != 32
         || pipeline.max_total_threads_per_threadgroup() < threads
@@ -282,20 +326,31 @@ fn project(
     let dims = [rows as u32, n as u32];
     let tiles = if wide_control { rows.div_ceil(5) } else { 1 };
     encoder.set_op_kind(CapturedOpKind::Other);
-    if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(vec![input, weights], vec![dst]);
+    ServedHcExpand::capture(encoder, &[input, weights], &[dst], ranges);
+    let args = [
+        (0, KernelArg::Bytes(as_bytes(&dims))),
+        (1, KernelArg::Buffer(x)),
+        (2, KernelArg::Buffer(w)),
+        (3, KernelArg::Buffer(out)),
+    ];
+    let grid = MTLSize::new((n / columns) as u64, tiles as u64, 1);
+    let group = MTLSize::new(threads, 1, 1);
+    if let Some(hc) = expansion {
+        let [a, b, c, d] = args;
+        let fused = [
+            a,
+            b,
+            c,
+            d,
+            (4, KernelArg::Buffer(hc.residual)),
+            (5, KernelArg::Buffer(hc.post)),
+            (6, KernelArg::Buffer(hc.comb)),
+            (7, KernelArg::Buffer(hc.stream)),
+        ];
+        encoder.encode_threadgroups_with_args(pipeline, &fused, grid, group);
+    } else {
+        encoder.encode_threadgroups_with_args(pipeline, &args, grid, group);
     }
-    encoder.encode_threadgroups_with_args(
-        pipeline,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&dims))),
-            (1, KernelArg::Buffer(x)),
-            (2, KernelArg::Buffer(w)),
-            (3, KernelArg::Buffer(out)),
-        ],
-        MTLSize::new((n / columns) as u64, tiles as u64, 1),
-        MTLSize::new(threads, 1, 1),
-    );
     encoder.memory_barrier();
     Ok(())
 }
