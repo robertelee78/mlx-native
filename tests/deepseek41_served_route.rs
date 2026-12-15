@@ -319,6 +319,177 @@ fn paired_route_keeps_raw_rejections_and_dispatches_only_safe_ids() {
 }
 
 #[test]
+fn arrival_router_resets_counter_and_preserves_gate_and_selection() {
+    use mlx_native::ops::deepseek41_served_hc::dispatch_served_hc_decode_input;
+    use mlx_native::ops::deepseek41_served_route::{
+        dispatch_deepseek41_served_route_with_safe_ids, dispatch_served_hc_decode_route,
+    };
+    let d = MlxDevice::new().unwrap();
+    if d.name() != "Apple M5 Ultra" {
+        return;
+    }
+    let mut reg = KernelRegistry::new();
+    let shape = DeepSeek41Shape::Main;
+    let f = |size: &[usize]| buffer(&d, DType::F32, size);
+    let mut residual = f(&[1, 4, 5120]);
+    let mut projection = f(&[24, 20480]);
+    let mut previous = f(&[1, 4]);
+    let mut norm = f(&[5120]);
+    let mut gate = buffer(&d, DType::BF16, &[384, 5120]);
+    let mut bias = f(&[384]);
+    residual.as_mut_slice::<f32>().unwrap().fill(1.);
+    projection.as_mut_slice::<f32>().unwrap().fill(0.125);
+    previous
+        .as_mut_slice::<f32>()
+        .unwrap()
+        .copy_from_slice(&[1., 0., 0., 0.]);
+    norm.as_mut_slice::<f32>().unwrap().fill(1.);
+    let raw = || buffer(&d, DType::I32, &[1, 6]);
+    let safe = || buffer(&d, DType::U32, &[1, 6]);
+    let (mix, x, z, ids, weights, valid) = (
+        f(&[1, 24]),
+        f(&[1, 5120]),
+        f(&[1, 384]),
+        raw(),
+        f(&[1, 6]),
+        safe(),
+    );
+    let (other, input, mut logits, index, scale, clean) = (
+        f(&[1, 24]),
+        f(&[1, 5120]),
+        f(&[1, 384]),
+        raw(),
+        f(&[1, 6]),
+        safe(),
+    );
+    let packed = buffer(&d, DType::BF16, &[1, 5120]);
+    let mut counter = status(&d);
+    for trial in 0..6 {
+        let w = gate.as_mut_slice::<bf16>().unwrap();
+        w.fill(bf16::ZERO);
+        bias.as_mut_slice::<f32>().unwrap().fill(0.);
+        match trial {
+            0 => bias.as_mut_slice::<f32>().unwrap()[383] = 1.,
+            1 => {
+                for (row, x) in w.chunks_exact_mut(5120).enumerate() {
+                    x[0] = bf16::from_f32([9.1875, 9.25, -9.1875, -9.25, -0., 0.][row % 6]);
+                }
+            }
+            2 => w[383 * 5120] = bf16::from_f32(f32::NEG_INFINITY),
+            3 => bias.as_mut_slice::<f32>().unwrap()[382] = f32::NAN,
+            4 => w[1] = bf16::from_f32(f32::INFINITY),
+            _ => {
+                for (i, a) in residual
+                    .as_mut_slice::<f32>()
+                    .unwrap()
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *a = ((i * 6571) % 107) as f32 / 53. - 1.;
+                }
+                for (i, a) in w.iter_mut().enumerate() {
+                    *a = bf16::from_f32(((i * 367) % 137) as f32 / 1024. - 0.0625);
+                }
+            }
+        }
+        let (expected, flag) = (status(&d), status(&d));
+        let mut e = d.command_encoder().unwrap();
+        dispatch_served_hc_decode_input(
+            &mut e,
+            &mut reg,
+            &d,
+            &residual,
+            &projection,
+            &previous,
+            &norm,
+            &mix,
+            &x,
+            1e-6,
+            true,
+        )
+        .unwrap();
+        dispatch_deepseek41_served_gate(&mut e, &mut reg, &d, &x, &gate, &z, shape, 1).unwrap();
+        e.memory_barrier();
+        dispatch_deepseek41_served_route_with_safe_ids(
+            &mut e, &mut reg, &d, &z, &bias, &ids, &weights, &valid, &expected, shape, 1,
+        )
+        .unwrap();
+        logits.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        counter.as_mut_slice::<u32>().unwrap()[0] = u32::MAX;
+        let mut run = |e: &mut mlx_native::CommandEncoder, word: &MlxBuffer, eps| {
+            dispatch_served_hc_decode_route(
+                e,
+                &mut reg,
+                &d,
+                &residual,
+                &projection,
+                &previous,
+                &norm,
+                &gate,
+                &bias,
+                &other,
+                &input,
+                &packed,
+                &logits,
+                &index,
+                &scale,
+                &clean,
+                &flag,
+                word,
+                eps,
+            )
+        };
+        assert!(run(&mut e, &flag, 1e-6).is_err());
+        assert!(run(&mut e, &counter, 0.).is_err());
+        for _ in 0..2 {
+            e.memory_barrier();
+            run(&mut e, &counter, 1e-6).unwrap();
+        }
+        e.commit_and_wait().unwrap();
+        assert_eq!(counter.as_slice::<u32>().unwrap()[0], 96);
+        for (a, b) in [
+            (&mix, &other),
+            (&x, &input),
+            (&z, &logits),
+            (&weights, &scale),
+        ] {
+            for (&a, &b) in a
+                .as_slice::<f32>()
+                .unwrap()
+                .iter()
+                .zip(b.as_slice::<f32>().unwrap())
+            {
+                assert_eq!(a.to_bits(), b.to_bits(), "trial {trial}");
+            }
+        }
+        for (&a, &b) in x
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .zip(packed.as_slice::<bf16>().unwrap())
+        {
+            assert_eq!(bf16::from_f32(a).to_bits(), b.to_bits());
+        }
+        assert_eq!(
+            ids.as_slice::<i32>().unwrap(),
+            index.as_slice::<i32>().unwrap()
+        );
+        assert_eq!(
+            valid.as_slice::<u32>().unwrap(),
+            clean.as_slice::<u32>().unwrap()
+        );
+        assert_eq!(
+            expected.as_slice::<u32>().unwrap(),
+            flag.as_slice::<u32>().unwrap()
+        );
+        assert_eq!(
+            flag.as_slice::<u32>().unwrap()[0],
+            if (2..=4).contains(&trial) { 0x81 } else { 0x80 }
+        );
+    }
+}
+
+#[test]
 fn activation_clamps_asymmetrically_and_rounds_after_multiplying_the_route() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();

@@ -15,6 +15,7 @@ pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
 ];
 const DECODE_DOT: &str = "deepseek41_served_hc_decode_dot";
 const DECODE_INPUT: &str = "deepseek41_served_hc_decode_input";
+pub(super) const DECODE_ROUTER: &str = "deepseek41_served_hc_decode_router";
 const DECODE_SPLIT: &str = "deepseek41_served_hc_decode_split";
 const BF16_DOT: &str = "deepseek41_served_hc_dot_bf16";
 const BF16_PRE: &str = "deepseek41_served_hc_collapse_bf16";
@@ -24,7 +25,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for kernel in
         DEEPSEEK41_SERVED_HC_KERNELS
             .into_iter()
-            .chain([DECODE_DOT, DECODE_INPUT, DECODE_SPLIT])
+            .chain([DECODE_DOT, DECODE_INPUT, DECODE_ROUTER, DECODE_SPLIT])
             .chain([BF16_DOT, BF16_PRE, BF16_POST])
     {
         registry.register_source(

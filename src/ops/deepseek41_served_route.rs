@@ -12,6 +12,9 @@ use crate::encoder::{as_bytes, CommandEncoder, KernelArg, MemRange};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
+mod arrival;
+pub use arrival::dispatch_served_hc_decode_route;
+
 const GATE_F32: &str = "deepseek41_served_route_gate_f32";
 const GATE_BF16: &str = "deepseek41_served_route_gate_bf16";
 const DECODE_GATE: &str = "deepseek41_served_route_decode_gate";
@@ -30,7 +33,7 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_ROUTE_KERNELS
         .into_iter()
         .chain(DEEPSEEK41_SERVED_RAW_EXPERT_KERNELS)
-        .chain([DECODE_GATE, REDUCE_BF16, SELECT_SAFE])
+        .chain([DECODE_GATE, REDUCE_BF16, SELECT_SAFE, arrival::ARRIVAL])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_ROUTE_SHADER_SOURCE);
     }

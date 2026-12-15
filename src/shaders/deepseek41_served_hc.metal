@@ -171,7 +171,8 @@ kernel void deepseek41_served_hc_decode_dot(
 
 // The last group needs only the previous pre-mix, not any projection
 // from this launch. Preserve both BF16 boundaries and the RMS fold.
-kernel void deepseek41_served_hc_decode_input(
+template<bool FeedRouter>
+kernel void served_hc_decode_input(
         constant ServedHcTile &p [[buffer(0)]],
         device const float *x [[buffer(1)]],
         device const float *w [[buffer(2)]],
@@ -179,6 +180,8 @@ kernel void deepseek41_served_hc_decode_input(
         device const float *previous [[buffer(4)]],
         device const float *weight [[buffer(5)]],
         device float *out [[buffer(6)]],
+        device bfloat *rounded [[buffer(7)]],
+        device atomic_uint *counter [[buffer(8)]],
         uint2 tile [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]],
         uint sg [[simdgroup_index_in_threadgroup]],
@@ -187,6 +190,11 @@ kernel void deepseek41_served_hc_decode_input(
     if (tile.x < 24) {
         served_decode_dot(p, x, w, mix, tile, tid, sg, lane, sums);
         return;
+    }
+    // The singleton's sole collapse group resets the counter. The router
+    // dispatch is separated by a buffer barrier; it never resets itself.
+    if constexpr (FeedRouter) {
+        if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
     }
     // Attention uses 640 lanes of eight values. FFN strides 256 lanes
     // over the same chunks, so some lanes accumulate three chunks.
@@ -218,10 +226,16 @@ kernel void deepseek41_served_hc_decode_input(
         for (uint j = 0; j < 8; ++j) {
             const uint col = chunk * 8 + j;
             const bfloat unit = bfloat(values[(chunk / threads) * 8 + j] * inv);
-            out[tile.y * 5120 + col] = float(bfloat(float(unit) * float(bfloat(weight[col]))));
+            const bfloat norm = bfloat(float(unit) * float(bfloat(weight[col])));
+            out[tile.y * 5120 + col] = float(norm);
+            if constexpr (FeedRouter) rounded[col] = norm;
         }
     }
 }
+template [[host_name("deepseek41_served_hc_decode_input")]]
+kernel decltype(served_hc_decode_input<false>) served_hc_decode_input<false>;
+template [[host_name("deepseek41_served_hc_decode_router")]]
+kernel decltype(served_hc_decode_input<true>) served_hc_decode_input<true>;
 
 // One quad per FFN matrix. Keep serial row sums, tree column sums.
 kernel void deepseek41_served_hc_decode_split(
