@@ -20,6 +20,8 @@
 //! that `reset` can bulk-recycle without requiring callers to enumerate every
 //! buffer individually.  ARC retain on `metal::Buffer` is cheap (refcount inc).
 
+#[path = "buffer_pool/carry.rs"]
+mod carry;
 #[path = "buffer_pool/growth.rs"]
 mod growth;
 #[path = "buffer_pool/telemetry.rs"]
@@ -59,6 +61,7 @@ use crate::error::{MlxError, Result};
 /// MoE dwq46 0.90× parity gap that motivated this work.
 pub struct MlxBufferPool {
     growth: Option<crate::legacy_growth::Binding>,
+    carry: Option<Box<carry::Carry>>,
     /// Free buffers keyed by their power-of-two bucket size.
     free: HashMap<usize, Vec<crate::root_authority::KnownRoot>>,
     /// Buffers handed out by [`alloc`] since the last [`reset`].  Each entry
@@ -89,6 +92,7 @@ impl MlxBufferPool {
     pub fn new() -> Self {
         Self {
             growth: None,
+            carry: None,
             free: HashMap::new(),
             in_use: Vec::new(),
             residency_set: None,
@@ -185,12 +189,17 @@ impl MlxBufferPool {
             Some(binding) => binding.select(device, byte_len, shape.len(), &mut self.free)?,
             None => {
                 let bucket = bucket_size(byte_len);
-                if let Some(root) = self.free.get(&bucket).and_then(|list| list.last()) {
-                    root.check_device(device.metal_device())?;
-                }
-                match self.free.get_mut(&bucket).and_then(|list| list.pop()) {
-                    Some(buffer) => (bucket, buffer, false),
-                    None => (bucket, device.new_shared_buffer(bucket)?, true),
+                if let Some(list) = self.free.get_mut(&bucket).filter(|v| !v.is_empty()) {
+                    list.last().unwrap().check_device(device.metal_device())?;
+                    let root = list.pop().unwrap();
+                    if let Some(carry) = &mut self.carry {
+                        let untouched = &mut carry.untouched[bucket.trailing_zeros() as usize];
+                        *untouched = (*untouched).min(list.len());
+                    }
+                    (bucket, root, false)
+                } else {
+                    self.pay_for_fresh(bucket);
+                    (bucket, device.new_shared_buffer(bucket)?, true)
                 }
             }
         };
@@ -437,6 +446,7 @@ impl MlxBufferPool {
     /// Clear all free buffers, releasing Metal memory.  Does not affect
     /// in-use tracking.
     pub fn clear(&mut self) {
+        self.carry = None;
         let mut removed_any = false;
 
         if let Some(set) = self.residency_set.as_ref() {
