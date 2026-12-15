@@ -289,12 +289,12 @@ inline uint served_rank(uint bits) {
 // both the tie break and the final output order are original position.
 // Dense rows share a 512-word list of winning octets between passes.
 // Gathered rows already have an ordered octet mask and need only one pass.
-template <uint S, bool blocks>
+template <uint S, bool blocks, uint capacity = 512>
 inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bins,
                             threadgroup uint2 *scan, threadgroup int *selected,
                             device int *out, int offset, uint tid, uint sg, uint lane,
                             device const int *mask = nullptr) {
-    uint prefix = 0, known = 0, quota = 512;
+    uint prefix = 0, known = 0, quota = capacity;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (uint i = tid; i < 2048; i += 1024) {
             atomic_store_explicit(bins + i, 0u, memory_order_relaxed);
@@ -344,9 +344,11 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
     const uint2 total = scan[lane];
     prior += simd_shuffle(simd_prefix_exclusive_sum(total), ushort(sg));
     const uint end = simd_sum(total.x) + quota;
-    if (mask == nullptr && end + tid < 512) {
-        if (blocks) selected[end + tid] = -1;
-        else out[end + tid] = -1;
+    if (mask == nullptr) {
+        for (uint j = end + tid; j < capacity; j += 1024) {
+            if (blocks) selected[j] = -1;
+            else out[j] = -1;
+        }
     }
     #pragma unroll
     for (uint i = 0; i < S; ++i) {
@@ -354,7 +356,9 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
         if (here.x || (here.y && prior.y < quota)) {
             const uint rank = prior.x + min(quota, prior.y);
             const uint pos = S * tid + i;
-            if (blocks) {
+            if constexpr (capacity == 2048) {
+                out[rank] = int(pos);
+            } else if (blocks) {
                 selected[rank] = int(pos);
             } else if (mask != nullptr) {
                 // Match candidate_select: earliest gaps win any missing -inf ties.
@@ -367,6 +371,46 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
         prior += here;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template<uint S, bool publish>
+inline void register_row(constant CandidateParams &p, device const uint *scores,
+                         device int *out, device int *candidates,
+                         threadgroup atomic_uint *bins, threadgroup uint2 *scan,
+                         threadgroup int *selected, uint valid, uint tid, uint sg, uint lane) {
+    // The direct top 512 can only come from the 512 best octets. Publication
+    // has a different rank: +inf is valid and the newest octet is pinned.
+    uint peaks[S], blocks[S];
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint first = (tid * S + i) * 8;
+        uint best = 0, block = 0;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            if (first + j < valid) {
+                const uint bits = scores[first + j];
+                best = max(best, served_rank(bits));
+                if constexpr (publish) block = max(block, candidate_key(bits));
+            }
+        }
+        peaks[i] = best;
+        if constexpr (publish) {
+            const bool newest = first < valid && first + 8 >= valid;
+            blocks[i] = newest ? candidate_key(0x7f800000u) : block;
+        }
+    }
+    if constexpr (publish) {
+        register_select<S, false, 2048>(blocks, bins, scan, nullptr, candidates, 0, tid, sg, lane);
+    }
+    register_select<S, true>(peaks, bins, scan, selected, out, 0, tid, sg, lane);
+    uint keys[4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const int block = selected[tid / 2];
+        const uint pos = uint(block) * 8 + tid % 2 * 4 + i;
+        keys[i] = block >= 0 && pos < valid ? served_rank(scores[pos]) : 0;
+    }
+    register_select<4, false>(keys, bins, scan, selected, out, p.offset, tid, sg, lane);
 }
 
 template <uint S>
@@ -384,29 +428,22 @@ kernel void register_topk(constant CandidateParams &p [[buffer(0)]],
     const uint valid = candidate_reachable(p, row);
     scores += ulong(row) * p.width;
     out += ulong(row) * layout.x + layout.y;
-    // An omitted octet has 512 other octets each containing a better
-    // position (or an equal, earlier one). It cannot contain a winner.
-    // This is the unmasked result: no newest-block pin at this level.
-    uint peaks[S];
-    #pragma unroll
-    for (uint i = 0; i < S; ++i) {
-        const uint first = (tid * S + i) * 8;
-        uint best = 0;
-        #pragma unroll
-        for (uint j = 0; j < 8; ++j) {
-            if (first + j < valid) best = max(best, served_rank(scores[first + j]));
-        }
-        peaks[i] = best;
-    }
-    register_select<S, true>(peaks, bins, scan, selected, out, 0, tid, sg, lane);
-    uint keys[4];
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        const int block = selected[tid / 2];
-        const uint pos = uint(block) * 8 + tid % 2 * 4 + i;
-        keys[i] = block >= 0 && pos < valid ? served_rank(scores[pos]) : 0;
-    }
-    register_select<4, false>(keys, bins, scan, selected, out, p.offset, tid, sg, lane);
+    register_row<S, false>(p, scores, out, nullptr, bins, scan, selected, valid, tid, sg, lane);
+}
+
+kernel void deepseek41_served_publish_9(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *scores [[buffer(1)]],
+        device int *out [[buffer(2)]],
+        device int *candidates [[buffer(3)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    threadgroup int selected[512];
+    register_row<9, true>(p, scores, out, candidates, bins, scan, selected,
+                          candidate_reachable(p, 0), tid, sg, lane);
 }
 
 template [[host_name("deepseek41_served_register_5")]]

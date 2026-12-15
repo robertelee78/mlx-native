@@ -23,6 +23,7 @@ const GATHERED_REGISTER: &str = "deepseek41_gathered_register_i32";
 const CAUSAL: &str = "deepseek41_served_index_topk_i32";
 const REGISTER_5: &str = "deepseek41_served_register_5";
 const REGISTER_16: &str = "deepseek41_served_register_16";
+const PUBLISH_9: &str = "deepseek41_served_publish_9";
 const THREADS: u64 = 256;
 pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
@@ -30,6 +31,7 @@ pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(CAUSAL, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_5, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_16, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    registry.register_source(PUBLISH_9, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(GATHERED_REGISTER, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     for name in DEEPSEEK41_CANDIDATE_KERNELS {
@@ -171,6 +173,37 @@ fn pipeline<'a>(
         return Err(invalid("unsupported threadgroup geometry"));
     }
     Ok(pipeline)
+}
+
+/// The indexer has checked the single row, output extents and all aliases.
+pub(super) fn publish_causal(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    scores: &MlxBuffer,
+    output: &MlxBuffer,
+    blocks: &MlxBuffer,
+    index: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    let layout = DeepSeek41CandidateLayout::new(index, 8, 2048)?;
+    let select = pipeline(registry, device, PUBLISH_9)?;
+    if select.max_total_threads_per_threadgroup() < 1024 {
+        return Err(invalid("unsupported joint publication geometry"));
+    }
+    encoder.set_op_kind(CapturedOpKind::Other);
+    encoder.encode_threadgroups_with_args(
+        select,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&layout.params))),
+            (1, KernelArg::Buffer(scores)),
+            (2, KernelArg::Buffer(output)),
+            (3, KernelArg::Buffer(blocks)),
+        ],
+        MTLSize::new(1, 1, 1),
+        MTLSize::new(1024, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
 }
 
 /// The served indexer has already validated both views, the causal extent,
