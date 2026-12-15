@@ -358,7 +358,7 @@ using namespace flash_decode_experts;
 
 // Each column has six routed slots per token and one shared slot for all rows.
 // A flat grid visits those slots together, without changing output order.
-template<typename W, typename Pack, typename X = float>
+template<typename W, typename Pack, typename X = float, bool Solo = false>
 kernel void ds41_decode_gate_up(
     device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
@@ -367,12 +367,14 @@ kernel void ds41_decode_gate_up(
     constant uint4 &dims [[buffer(8)]], uint2 tile [[threadgroup_position_in_grid]],
     uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
+    // Let singleton decode compile out the shared slot's multi-row loops.
+    const uint rows = Solo ? 1u : dims.w;
     if (groups.y == 1) {
-        const uint slots = 6 * dims.w + 1;
+        const uint slots = 6 * rows + 1;
         tile = uint2(tile.x / slots, tile.x % slots);
     }
     const uint col = tile.x;
-    if (tile.y == 6 * dims.w) {
+    if (tile.y == 6 * rows) {
         float g[6] = {}, u[6] = {};
         for (uint i = lane; i < h / 32; i += 32) {
             float a[6] = {}, b[6] = {};
@@ -395,7 +397,7 @@ kernel void ds41_decode_gate_up(
                     u0 = float4(wu[0]); u1 = float4(wu[1]);
                 }
 #pragma unroll
-                for (uint r = 0; r < 6; ++r) if (r < dims.w) {
+                for (uint r = 0; r < 6; ++r) if (r < rows) {
                     float4 x0, x1;
                     if constexpr (sizeof(X) == 2) {
                         auto v = reinterpret_cast<device const packed_bfloat4 *>(x + r * h + k);
@@ -415,9 +417,9 @@ kernel void ds41_decode_gate_up(
                     }
                 }
             }
-            for (uint r = 0; r < dims.w; ++r) { g[r] += a[r]; u[r] += b[r]; }
+            for (uint r = 0; r < rows; ++r) { g[r] += a[r]; u[r] += b[r]; }
         }
-        for (uint r = 0; r < dims.w; ++r) {
+        for (uint r = 0; r < rows; ++r) {
             float a = simd_sum(g[r]), b = simd_sum(u[r]);
             if (lane == 0) output[(r * 7 + 6) * d + col] = X(activate(a, b, 1.0f));
         }
@@ -448,6 +450,9 @@ template [[host_name("deepseek41_served_dense_decode_gate_up_mx")]]
 kernel decltype(ds41_decode_gate_up<uchar, uint2>) ds41_decode_gate_up<uchar, uint2>;
 template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact")]]
 kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat>) ds41_decode_gate_up<uchar, uint2, bfloat>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_one")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, true>)
+    ds41_decode_gate_up<uchar, uint2, bfloat, true>;
 
 // Eight lanes per feature, four features per group. Each SIMD owns one
 // slot; combine the seven raw products in order before the BF16 cast.

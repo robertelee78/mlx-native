@@ -26,6 +26,7 @@ const DECODE_DOWN_BF16: &str = "deepseek41_served_dense_decode_down_bf16";
 const DECODE_GATE_MX: &str = "deepseek41_served_dense_decode_gate_up_mx";
 const DECODE_DOWN_MX: &str = "deepseek41_served_dense_decode_down_mx";
 const DECODE_GATE_MX_COMPACT: &str = "deepseek41_served_dense_decode_gate_up_mx_compact";
+const DECODE_GATE_MX_COMPACT_ONE: &str = "deepseek41_served_dense_decode_gate_up_mx_compact_one";
 const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
@@ -50,6 +51,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_GATE_MX,
         DECODE_DOWN_MX,
         DECODE_GATE_MX_COMPACT,
+        DECODE_GATE_MX_COMPACT_ONE,
         DECODE_DOWN_MX_COMPACT,
     ] {
         registry.register_source(name, source);
@@ -403,7 +405,11 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
         SharedWeights::Packed(weights) if compact => (
             weights.map(DeepSeek41DecodeWeights::packed),
             DType::U8,
-            DECODE_GATE_MX_COMPACT,
+            if m == 1 && device.metal_device().name() == "Apple M5 Ultra" {
+                DECODE_GATE_MX_COMPACT_ONE
+            } else {
+                DECODE_GATE_MX_COMPACT
+            },
             DECODE_DOWN_MX_COMPACT,
         ),
         SharedWeights::Packed(weights) => (
