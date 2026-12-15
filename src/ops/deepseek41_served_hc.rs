@@ -361,3 +361,62 @@ pub fn dispatch_served_hc_post(
         n_embd,
     )
 }
+
+/// F32 four-stream update fused into a singleton Flash projection. The raw
+/// rounded projection is still written; all four views must be disjoint.
+#[derive(Clone, Copy)]
+pub struct ServedHcExpand<'a> {
+    pub residual: &'a MlxBuffer,
+    pub post: &'a MlxBuffer,
+    pub comb: &'a MlxBuffer,
+    pub stream: &'a MlxBuffer,
+}
+
+type Span = (usize, usize);
+
+impl ServedHcExpand<'_> {
+    pub(crate) fn ranges(
+        self,
+        hidden: usize,
+        inputs: &[Span],
+        outputs: &[Span],
+    ) -> Result<[Span; 4]> {
+        use super::deepseek41::validate;
+        let ranges = [
+            validate(self.residual, DType::F32, &[1, 4, hidden], false)?,
+            validate(self.post, DType::F32, &[1, 4], false)?,
+            validate(self.comb, DType::F32, &[1, 4, 4], false)?,
+            validate(self.stream, DType::F32, &[1, 4, hidden], true)?,
+        ];
+        for (i, &(a, b)) in ranges.iter().enumerate() {
+            if inputs
+                .iter()
+                .chain(outputs)
+                .chain(&ranges[..i])
+                .any(|&(c, d)| a < d && c < b)
+            {
+                return Err(MlxError::InvalidArgument("overlapping HC expansion".into()));
+            }
+        }
+        Ok(ranges)
+    }
+
+    pub(crate) fn capture(
+        encoder: &mut CommandEncoder,
+        inputs: &[Span],
+        outputs: &[Span],
+        expansion: Option<[Span; 4]>,
+    ) {
+        if encoder.is_capturing() {
+            let mut reads = Vec::with_capacity(inputs.len() + 3 * usize::from(expansion.is_some()));
+            let mut writes = Vec::with_capacity(outputs.len() + usize::from(expansion.is_some()));
+            reads.extend_from_slice(inputs);
+            writes.extend_from_slice(outputs);
+            if let Some([residual, post, comb, stream]) = expansion {
+                reads.extend([residual, post, comb]);
+                writes.push(stream);
+            }
+            encoder.set_pending_buffer_ranges(reads, writes);
+        }
+    }
+}

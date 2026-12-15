@@ -4,6 +4,9 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 #pragma clang fp contract(off)
+#ifndef MLX_DEEPSEEK41_EXPAND_ONE
+#include "deepseek41_expand_one.h"
+#endif
 
 struct ServedExpert {
     uint rows, slots, n, k;
@@ -456,13 +459,12 @@ kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, true>)
 
 // Eight lanes per feature, four features per group. Each SIMD owns one
 // slot; combine the seven raw products in order before the BF16 cast.
-template<typename W, typename X = float>
-kernel void ds41_decode_down(
-    device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
-    device const uchar *down [[buffer(2)]], device const W *shared [[buffer(3)]],
-    device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
-    constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
+template<typename W, typename X, bool Expand>
+inline void ds41_down(device const X *x, device const uint *ids,
+    device const uchar *down, device const W *shared,
+    device float *output, device atomic_uint *invalid,
+    uint4 dims, uint2 tile, uint lane, uint slot,
+    threadgroup float (*sums)[4], DS41ExpandOne hc) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
     const uint token = tile.y, col = tile.x * 4 + lane % 4;
     x += (token * 7 + slot) * d;
@@ -485,7 +487,6 @@ kernel void ds41_decode_down(
         }
     }
     for (ushort stride = 16; stride >= 4; stride >>= 1) partial += simd_shuffle_xor(partial, stride);
-    threadgroup float sums[7][4];
     if (lane < 4) sums[slot][lane] = partial;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (slot == 0 && lane < 4) {
@@ -493,8 +494,34 @@ kernel void ds41_decode_down(
         for (uint j = 0; j < 7; ++j) total += sums[j][lane];
         const float y = float(bfloat(total));
         if (!isfinite(y)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
-        output[token * h + col] = isfinite(y) ? y : 0;
+        const float update = isfinite(y) ? y : 0;
+        output[token * h + col] = update;
+        if constexpr (Expand) hc.store(col, h, update);
     }
+}
+
+template<typename W, typename X = float>
+kernel void ds41_decode_down(
+    device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
+    device const uchar *down [[buffer(2)]], device const W *shared [[buffer(3)]],
+    device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
+    constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[7][4];
+    ds41_down<W, X, false>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
+}
+
+kernel void deepseek41_served_dense_decode_down_mx_compact_expand(
+    device const bfloat *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
+    device const uchar *down [[buffer(2)]], device const uchar *shared [[buffer(3)]],
+    device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
+    constant uint4 &dims [[buffer(6)]], device const float *residual [[buffer(7)]],
+    device const float *post [[buffer(8)]], device const float *comb [[buffer(9)]],
+    device float *stream [[buffer(10)]], uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[7][4];
+    ds41_down<uchar, bfloat, true>(x, ids, down, shared, output, invalid, dims, tile, lane,
+                                  slot, sums, {residual, post, comb, stream});
 }
 
 template [[host_name("deepseek41_served_dense_decode_down")]]

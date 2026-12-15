@@ -4,6 +4,9 @@ use half::bf16;
 use mlx_native::ops::deepseek41_served_linear::*;
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
+#[path = "support/served_hc_expand.rs"]
+mod expand;
+
 fn matrix(device: &MlxDevice, rows: usize, cols: usize) -> MlxBuffer {
     let len = rows * cols;
     device
@@ -116,6 +119,17 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
         encoder.commit_and_wait().unwrap();
         if let Some(y) = decoded {
             assert_eq!(out.as_slice::<u32>().unwrap(), y.as_slice::<u32>().unwrap());
+            if k == 8192 && rows == 1 {
+                let codes = decode.as_ref().unwrap();
+                expand::check(device, registry, &y, |encoder, reg, raw, hc| {
+                    let two = matrix(device, 2, k);
+                    let output = matrix(device, 2, n);
+                    assert!(codes
+                        .dispatch_expand(encoder, reg, device, &two, &output, hc)
+                        .is_err());
+                    codes.dispatch_expand(encoder, reg, device, &x, raw, hc)
+                });
+            }
         }
         assert_eq!(
             out.as_slice::<f32>().unwrap(),
