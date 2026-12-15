@@ -199,6 +199,7 @@ fn check_combined_decode(dtype: DType, storage: DType) {
         let a = upload_as(storage, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);
         let y = upload(&d, DType::F32, vec![m, h], &vec![f32::NAN; m * h]);
         let fault = upload(&d, DType::U32, vec![1], &[0u32]);
+        let split_fault = upload(&d, DType::U32, vec![1], &[0u32]);
         let fused_fault = upload(&d, DType::U32, vec![1], &[0u32]);
         let mut run = |ids: &[u32], x: &MlxBuffer, a: &MlxBuffer| {
             let ids = upload(&d, DType::U32, vec![m, 6], ids);
@@ -234,6 +235,23 @@ fn check_combined_decode(dtype: DType, storage: DType) {
                 assert_eq!(
                     fault.as_logical_slice::<u32>().unwrap(),
                     fused_fault.as_logical_slice::<u32>().unwrap()
+                );
+                use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_split;
+                let SharedWeights::Packed(codes) = weights else { unreachable!() };
+                let split_a = upload_as(storage, vec![1, 7, n], &vec![f32::NAN; 7 * n]);
+                expand::check(&d, &mut reg, &y, |encoder, reg, raw, hc| {
+                    dispatch_deepseek41_served_decode_split(
+                        encoder, reg, &d, x, &ids, &scores, [&packed, &packed, &down], codes,
+                        &split_a, raw, &split_fault, shape, hc,
+                    )
+                });
+                assert_eq!(
+                    a.as_logical_slice::<u16>().unwrap(),
+                    split_a.as_logical_slice::<u16>().unwrap()
+                );
+                assert_eq!(
+                    fault.as_logical_slice::<u32>().unwrap(),
+                    split_fault.as_logical_slice::<u32>().unwrap()
                 );
             }
             Ok::<_, mlx_native::MlxError>(fault.as_logical_slice::<u32>().unwrap()[0])

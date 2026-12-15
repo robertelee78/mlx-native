@@ -359,6 +359,68 @@ inline float activate(float gate, float up, float score) {
 } // namespace flash_decode_experts
 using namespace flash_decode_experts;
 
+template<typename W, typename Pack, typename X>
+inline void ds41_shared_gate(device const X *x, device const W *sg, device const W *su,
+        device X *output, uint h, uint d, uint rows, uint col, uint lane) {
+    float g[6] = {}, u[6] = {};
+    for (uint i = lane; i < h / 32; i += 32) {
+        float a[6] = {}, b[6] = {};
+#pragma unroll
+        for (uint j = 0; j < 32; j += 8) {
+            uint k = i * 32 + j;
+            float4 g0, g1, u0, u1;
+            if constexpr (sizeof(W) == 1) {
+                const uint z = h * d + col * (h / 32) + i;
+                const uint2 wg = *reinterpret_cast<device const uint2 *>(sg + col * h + k);
+                const uint2 wu = *reinterpret_cast<device const uint2 *>(su + col * h + k);
+                g0 = shared_unpack(wg.x, shared_scale(sg[z]));
+                g1 = shared_unpack(wg.y, shared_scale(sg[z]));
+                u0 = shared_unpack(wu.x, shared_scale(su[z]));
+                u1 = shared_unpack(wu.y, shared_scale(su[z]));
+            } else {
+                auto wg = reinterpret_cast<device const Pack *>(sg + col * h + k);
+                auto wu = reinterpret_cast<device const Pack *>(su + col * h + k);
+                g0 = float4(wg[0]); g1 = float4(wg[1]);
+                u0 = float4(wu[0]); u1 = float4(wu[1]);
+            }
+#pragma unroll
+            for (uint r = 0; r < 6; ++r) if (r < rows) {
+                float4 x0, x1;
+                if constexpr (sizeof(X) == 2) {
+                    auto v = reinterpret_cast<device const packed_bfloat4 *>(x + r * h + k);
+                    x0 = float4(v[0]);
+                    x1 = float4(v[1]);
+                } else {
+                    auto v = reinterpret_cast<device const packed_float4 *>(x + r * h + k);
+                    x0 = v[0];
+                    x1 = v[1];
+                }
+#pragma unroll
+                for (uint n = 0; n < 4; ++n) {
+                    a[r] = fma(x0[n], g0[n], a[r]);
+                    a[r] = fma(x1[n], g1[n], a[r]);
+                    b[r] = fma(x0[n], u0[n], b[r]);
+                    b[r] = fma(x1[n], u1[n], b[r]);
+                }
+            }
+        }
+        for (uint r = 0; r < rows; ++r) { g[r] += a[r]; u[r] += b[r]; }
+    }
+    for (uint r = 0; r < rows; ++r) {
+        float a = simd_sum(g[r]), b = simd_sum(u[r]);
+        if (lane == 0) output[(r * 7 + 6) * d + col] = X(activate(a, b, 1.0f));
+    }
+}
+
+// No read of route IDs, scores or status: selection can still be in flight.
+kernel void deepseek41_served_dense_decode_shared_one(
+    device const bfloat *x [[buffer(0)]], device const uchar *sg [[buffer(1)]],
+    device const uchar *su [[buffer(2)]], device bfloat *output [[buffer(3)]],
+    constant uint4 &dims [[buffer(4)]], uint col [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ds41_shared_gate<uchar, uint2>(x, sg, su, output, dims.x, dims.y, 1, col, lane);
+}
+
 // Each column has six routed slots per token and one shared slot for all rows.
 // A flat grid visits those slots together, without changing output order.
 template<typename W, typename Pack, typename X = float, bool Solo = false>
@@ -378,54 +440,7 @@ kernel void ds41_decode_gate_up(
     }
     const uint col = tile.x;
     if (tile.y == 6 * rows) {
-        float g[6] = {}, u[6] = {};
-        for (uint i = lane; i < h / 32; i += 32) {
-            float a[6] = {}, b[6] = {};
-#pragma unroll
-            for (uint j = 0; j < 32; j += 8) {
-                uint k = i * 32 + j;
-                float4 g0, g1, u0, u1;
-                if constexpr (sizeof(W) == 1) {
-                    const uint z = h * d + col * (h / 32) + i;
-                    const uint2 wg = *reinterpret_cast<device const uint2 *>(sg + col * h + k);
-                    const uint2 wu = *reinterpret_cast<device const uint2 *>(su + col * h + k);
-                    g0 = shared_unpack(wg.x, shared_scale(sg[z]));
-                    g1 = shared_unpack(wg.y, shared_scale(sg[z]));
-                    u0 = shared_unpack(wu.x, shared_scale(su[z]));
-                    u1 = shared_unpack(wu.y, shared_scale(su[z]));
-                } else {
-                    auto wg = reinterpret_cast<device const Pack *>(sg + col * h + k);
-                    auto wu = reinterpret_cast<device const Pack *>(su + col * h + k);
-                    g0 = float4(wg[0]); g1 = float4(wg[1]);
-                    u0 = float4(wu[0]); u1 = float4(wu[1]);
-                }
-#pragma unroll
-                for (uint r = 0; r < 6; ++r) if (r < rows) {
-                    float4 x0, x1;
-                    if constexpr (sizeof(X) == 2) {
-                        auto v = reinterpret_cast<device const packed_bfloat4 *>(x + r * h + k);
-                        x0 = float4(v[0]);
-                        x1 = float4(v[1]);
-                    } else {
-                        auto v = reinterpret_cast<device const packed_float4 *>(x + r * h + k);
-                        x0 = v[0];
-                        x1 = v[1];
-                    }
-#pragma unroll
-                    for (uint n = 0; n < 4; ++n) {
-                        a[r] = fma(x0[n], g0[n], a[r]);
-                        a[r] = fma(x1[n], g1[n], a[r]);
-                        b[r] = fma(x0[n], u0[n], b[r]);
-                        b[r] = fma(x1[n], u1[n], b[r]);
-                    }
-                }
-            }
-            for (uint r = 0; r < rows; ++r) { g[r] += a[r]; u[r] += b[r]; }
-        }
-        for (uint r = 0; r < rows; ++r) {
-            float a = simd_sum(g[r]), b = simd_sum(u[r]);
-            if (lane == 0) output[(r * 7 + 6) * d + col] = X(activate(a, b, 1.0f));
-        }
+        ds41_shared_gate<W, Pack>(x, sg, su, output, h, d, rows, col, lane);
         return;
     }
     const uint token = tile.y / 6;
