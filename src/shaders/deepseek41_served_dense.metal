@@ -80,7 +80,7 @@ template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_de
 // Compact inputs are wide, single-partition BF16 products. Pair consecutive
 // K16 fragments in registers, but keep the original F32 accumulation order.
 // Every SIMD reaches the K256 rendezvous, including the last partial row tile.
-template <typename T>
+template <typename T, uint Interval = 64, uint Groups = 2, uint Stripe = 1>
 kernel void served_dense_compact(
     constant ServedDense &p [[buffer(0)]], device const packed_bfloat4 *x [[buffer(1)]],
     device const packed_bfloat4 *w [[buffer(2)]], device T *y [[buffer(3)]],
@@ -94,8 +94,13 @@ kernel void served_dense_compact(
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                     remove_addrspace_t<decltype(b)>, float>();
     float sums[32] = {};
-    const uint first = tile.y * 64 + (sg / 2) * 32;
-    const uint col = tile.z * p.n + tile.x * 64 + (sg % 2) * 32;
+    const uint block = tile.y * Stripe + tile.x % Stripe;
+    // One uniform decision per group, before the first barrier.
+    if constexpr (Stripe > 1) {
+        if (block * 64 >= p.m) return;
+    }
+    const uint first = block * 64 + (sg / Groups) * 32;
+    const uint col = tile.z * p.n + (tile.x / Stripe * Groups + sg % Groups) * 32;
     const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
     const uint pack = (lane & 1) | ((lane >> 2) & 2);
     const uint stride = p.k / 4;
@@ -104,10 +109,10 @@ kernel void served_dense_compact(
     const uint last = p.m - 1 - min(first + r, p.m - 1);
     w += ulong(col + r) * stride + pack;
 #pragma clang loop unroll(disable)
-    for (uint base = 0; base < paired; base += 64) {
+    for (uint base = 0; base < paired; base += Interval) {
         threadgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(disable)
-        for (uint k = base; k < min(base + 64, paired); k += 8) {
+        for (uint k = base; k < min(base + Interval, paired); k += 8) {
             bfloat left[2][16], right[2][16];
 #pragma unroll
             for (uint j = 0; j < 4; ++j) {
@@ -160,6 +165,12 @@ kernel void served_dense_compact(
 
 template [[host_name("deepseek41_served_dense_compact")]] kernel decltype(served_dense_compact<float>) served_dense_compact<float>;
 template [[host_name("deepseek41_served_dense_compact_bf16")]] kernel decltype(served_dense_compact<bfloat>) served_dense_compact<bfloat>;
+template [[host_name("deepseek41_served_dense_ultra_output_b")]]
+kernel decltype(served_dense_compact<float, 128, 2, 1>) served_dense_compact<float, 128, 2, 1>;
+template [[host_name("deepseek41_served_dense_ultra_shared")]]
+kernel decltype(served_dense_compact<float, 128, 4, 1>) served_dense_compact<float, 128, 4, 1>;
+template [[host_name("deepseek41_served_dense_ultra_query_a")]]
+kernel decltype(served_dense_compact<float, 128, 4, 4>) served_dense_compact<float, 128, 4, 4>;
 
 // Short quantized products distribute successive 128-channel stripes to
 // eight SIMD groups. Each K16 fragment gathers four channels from each

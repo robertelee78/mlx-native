@@ -14,12 +14,18 @@ const ROWS_F32: &str = "deepseek41_served_dense_rows_f32";
 const THIN: &str = "deepseek41_served_dense_thin";
 const COMPACT: &str = "deepseek41_served_dense_compact";
 const COMPACT_BF16: &str = "deepseek41_served_dense_compact_bf16";
+const OUTPUT_B: &str = "deepseek41_served_dense_ultra_output_b";
+const SHARED: &str = "deepseek41_served_dense_ultra_shared";
+const QUERY_A: &str = "deepseek41_served_dense_ultra_query_a";
 const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
     registry.register_source(COMPACT, SOURCE);
     registry.register_source(COMPACT_BF16, SOURCE);
+    registry.register_source(OUTPUT_B, SOURCE);
+    registry.register_source(SHARED, SOURCE);
+    registry.register_source(QUERY_A, SOURCE);
     registry.register_source(ROWS_BF16, SOURCE);
     registry.register_source(ROWS_F32, SOURCE);
     for name in DEEPSEEK41_SERVED_DENSE_KERNELS {
@@ -231,7 +237,6 @@ fn dispatch(
     };
     let striped = (6..=16).contains(&m) && logical_n >= 1024 && k >= 1024 && k % 128 == 0;
     let tile = if m >= 2048 && n % 64 == 0 { 64 } else { 32 };
-    let threads = if striped { 256 } else { (tile * tile / 32) as u64 };
     let compact_output = matches!(product, Product::Compact);
     if compact_output && (tile != 64 || weight.dtype() != DType::BF16) {
         return Err(err("BF16 output requires wide BF16 weights"));
@@ -270,6 +275,19 @@ fn dispatch(
     if !metal.name().starts_with("Apple M5") {
         return Err(err("requires M5 tensor layout"));
     }
+    // Tune only widened compact products: one K partition, ordered K16
+    // products, unchanged BF16 rounding. Each SIMD group owns 32x32.
+    let (name, cols, stripe) = if name == COMPACT && m >= 4096 && metal.name() == "Apple M5 Ultra" {
+        match (logical_n, n, k) {
+            (5120, 5120, 8192) => (OUTPUT_B, 64, 1),
+            (4608, 2304, 5120) => (SHARED, 128, 1),
+            (1792, 1280, 5120) => (QUERY_A, 128, 4),
+            _ => (name, tile, 1),
+        }
+    } else {
+        (name, tile, 1)
+    };
+    let threads = if striped { 256 } else { (tile * cols / 32) as u64 };
     let pipeline = registry.get_pipeline(name, metal)?;
     if pipeline.thread_execution_width() != 32
         || pipeline.max_total_threads_per_threadgroup() < threads
@@ -339,7 +357,7 @@ fn dispatch(
             (2, KernelArg::Buffer(weight)),
             (3, KernelArg::Buffer(output)),
         ],
-        MTLSize::new((n / tile) as u64, m.div_ceil(tile) as u64, groups as u64),
+        MTLSize::new((n / cols * stripe) as u64, m.div_ceil(tile * stripe) as u64, groups as u64),
         MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
