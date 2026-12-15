@@ -41,11 +41,11 @@ fn singleton_heads_match_separate_projections_and_window() {
     let mut x = matrix(&[1, 5120]);
     let raw = alloc(DType::F32, &[1, 1792]);
     // A logical F32 view need not be aligned to a four-float vector.
-    let qr = alloc(DType::F32, &[1281])
+    let mut qr = alloc(DType::F32, &[1281])
         .slice_view(4, 1280)
         .with_shape(vec![1, 1280])
         .unwrap();
-    let q = alloc(DType::BF16, &[1, 1, 64, 512]);
+    let mut q = alloc(DType::BF16, &[1, 1, 64, 512]);
     let mut win = alloc(DType::BF16, &[1, 1, 512]);
     let mut fault = alloc(DType::U32, &[1]);
     let a = alloc(DType::F32, &[1, 1280]);
@@ -100,16 +100,13 @@ fn singleton_heads_match_separate_projections_and_window() {
         if bad_block {
             norm.as_mut_slice::<f32>().unwrap()[32 * case - 1] = f32::NAN;
         }
-        win.as_mut_slice::<u16>().unwrap().fill(0xa3a3);
         if case == 18 {
             x.as_mut_slice::<f32>().unwrap().fill(0.);
         }
         if case == 19 {
             x.as_mut_slice::<f32>().unwrap()[0] = f32::NAN;
         }
-        for f in [&mut fault, &mut expected_fault] {
-            f.as_mut_slice::<u32>().unwrap()[0] = 2;
-        }
+        expected_fault.as_mut_slice::<u32>().unwrap()[0] = 2;
         let mut enc = device.command_encoder().unwrap();
         for (bank, norm, product, normalized, mode) in [
             (&qa, &qa_norm, &a, &expected_qr, ServedNorm::Decode),
@@ -153,43 +150,59 @@ fn singleton_heads_match_separate_projections_and_window() {
             layout,
         )
         .unwrap();
-        query::dispatch(
-            &mut enc,
-            &mut registry,
-            &device,
-            &x,
-            query::QueryWeights {
-                kv_norm: &norm,
-                ..weights()
-            },
-            &phases,
-            eps,
-            &raw,
-            &qr,
-            &q,
-            &win,
-            &fault,
-        )
-        .unwrap();
         enc.commit_and_wait().unwrap();
-        assert_eq!(
-            expected_fault.as_slice::<u32>().unwrap(),
-            &[2 | u32::from(bad_block || case == 19)]
-        );
-        for (actual, expected) in [
-            (&qr, &expected_qr),
-            (&q, &expected_q),
-            (&win, &expected_win),
-            (&fault, &expected_fault),
-        ] {
-            let same = if actual.dtype() == DType::BF16 {
-                actual.as_logical_slice::<u16>().unwrap()
-                    == expected.as_logical_slice::<u16>().unwrap()
-            } else {
-                actual.as_logical_slice::<u32>().unwrap()
-                    == expected.as_logical_slice::<u32>().unwrap()
-            };
-            assert!(same, "case {case}, {:?}", actual.shape());
+        for split in [false, true] {
+            let mut enc = device.command_encoder().unwrap();
+            fault.as_mut_slice::<u32>().unwrap()[0] = 2;
+            win.as_mut_slice::<u16>().unwrap().fill(0xa3a3);
+            qr.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            q.as_mut_slice::<u16>().unwrap().fill(0x7fc1);
+            query::dispatch_ordered(
+                &mut enc,
+                &mut registry,
+                &device,
+                &x,
+                query::QueryWeights {
+                    kv_norm: &norm,
+                    ..weights()
+                },
+                &phases,
+                eps,
+                &raw,
+                &qr,
+                &q,
+                &win,
+                &fault,
+                split,
+            )
+            .unwrap();
+            if split {
+                enc.commit_and_wait().unwrap();
+                assert!(q.as_slice::<u16>().unwrap().iter().all(|&v| v == 0x7fc1));
+                enc = device.command_encoder().unwrap();
+                query::project_after_index(&mut enc, &mut registry, &device, &qr, &phases, &qb, &q)
+                    .unwrap();
+            }
+            enc.commit_and_wait().unwrap();
+            assert_eq!(
+                expected_fault.as_slice::<u32>().unwrap(),
+                &[2 | u32::from(bad_block || case == 19)]
+            );
+            for (actual, expected) in [
+                (&qr, &expected_qr),
+                (&q, &expected_q),
+                (&win, &expected_win),
+                (&fault, &expected_fault),
+            ] {
+                let same = if actual.dtype() == DType::BF16 {
+                    actual.as_logical_slice::<u16>().unwrap()
+                        == expected.as_logical_slice::<u16>().unwrap()
+                } else {
+                    actual.as_logical_slice::<u32>().unwrap()
+                        == expected.as_logical_slice::<u32>().unwrap()
+                };
+                assert!(same, "case {case}, {:?}", actual.shape());
+            }
         }
     }
 }

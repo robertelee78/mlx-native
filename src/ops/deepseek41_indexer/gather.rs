@@ -28,6 +28,28 @@ pub fn dispatch_deepseek41_served_index_gather(
     output: &MlxBuffer,
     params: &DeepSeek41IndexerParams,
 ) -> Result<()> {
+    dispatch_deepseek41_served_index_gather_open(
+        encoder, registry, device, q, kv, weights, candidates, scratch, output, params,
+    )?;
+    encoder.memory_barrier();
+    Ok(())
+}
+
+/// Like [`dispatch_deepseek41_served_index_gather`], without its final barrier.
+/// Only independent work may follow until the caller orders all outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_index_gather_open(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    candidates: &MlxBuffer,
+    scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
     let (batch, rows, keys) = validate_params(params)?;
     let metal = device.metal_device();
     if batch != 1 || rows > 256 || keys < BLOCKS * BLOCK || !metal.name().starts_with("Apple M5") {

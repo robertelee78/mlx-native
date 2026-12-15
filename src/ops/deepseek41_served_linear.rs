@@ -29,6 +29,8 @@ const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
 const PAIR_ONE: &str = "deepseek41_served_linear_pair_one";
 const HEADS_ONE: &str = "deepseek41_served_linear_heads_one";
+const EARLY_LATENT: &str = "deepseek41_served_early_latent";
+const ROTATED_QUERY: &str = "deepseek41_served_rotated_query";
 
 pub const DEEPSEEK41_SERVED_LINEAR_KERNELS: [&str; 3] = [INPUT, QUERY, OUTPUT];
 pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str = concat!(
@@ -55,6 +57,8 @@ pub fn register(registry: &mut KernelRegistry) {
         OUTPUT_EXPAND,
         PAIR_ONE,
         HEADS_ONE,
+        EARLY_LATENT,
+        ROTATED_QUERY,
     ]) {
         registry.register_source(name, DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE);
     }
