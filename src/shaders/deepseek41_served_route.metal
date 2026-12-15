@@ -106,28 +106,17 @@ inline bool reject_row(bool bad, threadgroup uint *faults, device atomic_uint *i
 } // namespace ds41_served_route
 
 template<bool WithSafeIds>
-kernel void served_route_select(
-        constant uint2 &dims [[buffer(0)]],
-        device const float *logits [[buffer(1)]],
-        device const float *bias [[buffer(2)]],
-        device int *indices [[buffer(3)]],
-        device float *weights [[buffer(4)]],
-        device atomic_uint *invalid [[buffer(5)]],
-        device uint *safe_ids [[buffer(6)]],
-        uint token [[threadgroup_position_in_grid]],
-        uint expert [[thread_index_in_threadgroup]],
-        uint group [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]],
-        uint groups [[simdgroups_per_threadgroup]]) {
+inline void select_scored_route(
+        uint2 dims, float z, device const float *bias, device int *indices,
+        device float *weights, device atomic_uint *invalid, device uint *safe_ids,
+        uint token, uint expert, uint group, uint lane, uint groups,
+        threadgroup float *raw, threadgroup ds41_served_route::Winner *leaders,
+        threadgroup uint *picks) {
     using namespace ds41_served_route;
     const uint experts = dims.x, k = dims.y;
     const ulong base = ulong(token) * k;
-    threadgroup float raw[384];
-    threadgroup Winner leaders[12];
-    threadgroup uint picks[6];
     float rank = -INFINITY;
     if (expert < experts) {
-        const float z = logits[ulong(token) * experts + expert];
         const float s = score(z);
         raw[expert] = s;
         const float biased = s + bias[expert];
@@ -172,10 +161,87 @@ kernel void served_route_select(
         }
     }
 }
+
+template<bool WithSafeIds>
+kernel void served_route_select(
+        constant uint2 &dims [[buffer(0)]],
+        device const float *logits [[buffer(1)]],
+        device const float *bias [[buffer(2)]],
+        device int *indices [[buffer(3)]],
+        device float *weights [[buffer(4)]],
+        device atomic_uint *invalid [[buffer(5)]],
+        device uint *safe_ids [[buffer(6)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint expert [[thread_index_in_threadgroup]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint groups [[simdgroups_per_threadgroup]]) {
+    using namespace ds41_served_route;
+    const float z = expert < dims.x ? logits[ulong(token) * dims.x + expert] : 0.f;
+    threadgroup float raw[384];
+    threadgroup Winner leaders[12];
+    threadgroup uint picks[6];
+    select_scored_route<WithSafeIds>(dims, z, bias, indices, weights, invalid, safe_ids,
+                                     token, expert, group, lane, groups, raw, leaders, picks);
+}
 template [[host_name("deepseek41_served_route_select")]]
 kernel decltype(served_route_select<false>) served_route_select<false>;
 template [[host_name("deepseek41_served_route_select_safe")]]
 kernel decltype(served_route_select<true>) served_route_select<true>;
+
+// M5 Ultra, served Main, one row. Four experts per group in the same
+// two-SIMD order as the decode gate. No group waits for a peer.
+kernel void deepseek41_served_route_arrival(
+        device const float *x [[buffer(1)]],
+        device const bfloat *weight [[buffer(2)]],
+        device atomic_uint *logits [[buffer(3)]],
+        device const float *bias [[buffer(4)]],
+        device int *indices [[buffer(5)]],
+        device float *weights [[buffer(6)]],
+        device atomic_uint *invalid [[buffer(7)]],
+        device uint *safe_ids [[buffer(8)]],
+        device atomic_uint *counter [[buffer(9)]],
+        uint2 tile [[threadgroup_position_in_grid]],
+        uint group [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint Pairs = 4;
+    threadgroup float partial[12];
+    threadgroup uint last[1];
+
+    const uint row = Pairs * tile.x + group / 2;
+    const uint start = (group % 2) * 2560 + lane * 8;
+    float dot = 0;
+    if (group < Pairs * 2) for (uint block = 0; block < 2560; block += 256) {
+        for (uint i = 0; i < 8; ++i) {
+            const uint k = start + block + i;
+            dot = fma(x[tile.y * 5120 + k], float(weight[row * 5120 + k]), dot);
+        }
+    }
+    const float sum = simd_sum(dot);
+    if (lane == 0) partial[group] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // One writer per group; every score precedes its own arrival.
+    if (tid == 0) {
+        for (uint r = 0; r < Pairs; ++r) {
+            const float z = partial[2 * r] + partial[2 * r + 1];
+            atomic_store_explicit(logits + Pairs * tile.x + r, as_type<uint>(z), memory_order_relaxed);
+        }
+        // Publish before arrival. Only the last arrival may acquire all 384 logits.
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        last[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == 384 / Pairs - 1;
+        if (last[0]) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (!last[0]) return;
+    using namespace ds41_served_route;
+    threadgroup float raw[384];
+    threadgroup Winner leaders[12];
+    threadgroup uint picks[6];
+    const float z = as_type<float>(atomic_load_explicit(logits + tid, memory_order_relaxed));
+    select_scored_route<true>(uint2(384, 6), z, bias, indices, weights, invalid, safe_ids,
+                              0, tid, group, lane, 12, raw, leaders, picks);
+}
 
 template<bool Raw>
 kernel void deepseek41_served_route_swiglu_impl(
