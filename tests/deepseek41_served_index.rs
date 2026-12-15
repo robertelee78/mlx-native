@@ -139,6 +139,129 @@ impl Case {
 }
 
 #[test]
+fn joint_publication_matches_both_rankings_at_ragged_octets_and_capacity() {
+    use mlx_native::ops::deepseek41_candidates::{
+        dispatch_deepseek41_candidates, DeepSeek41CandidateLayout,
+    };
+    use mlx_native::ops::deepseek41_indexer::{
+        dispatch_deepseek41_joint_publish, supports_deepseek41_joint_publish,
+    };
+    let device = MlxDevice::new().unwrap();
+    if device.name() != "Apple M5 Ultra" {
+        return;
+    }
+    let mut reg = KernelRegistry::new();
+    let alloc = |dtype: DType, shape: Vec<usize>| {
+        device
+            .alloc_buffer(
+                shape.iter().product::<usize>() * dtype.size_of(),
+                dtype,
+                shape,
+            )
+            .unwrap()
+    };
+    let mut q = alloc(DType::BF16, vec![1, 1, HEADS, DIM]);
+    let mut w = alloc(DType::F32, vec![1, 1, HEADS]);
+    q.as_mut_slice::<bf16>().unwrap().fill(bf16::ZERO);
+    q.as_mut_slice::<bf16>().unwrap()[0] = bf16::from_f32(1.);
+    w.as_mut_slice::<f32>().unwrap().fill(0.);
+    w.as_mut_slice::<f32>().unwrap()[0] = 1.;
+    for (n, visible) in [
+        (40_961, 511),
+        (65_999, 65_997),
+        (66_000, 66_000),
+        (73_728, 73_728),
+    ] {
+        let p = DeepSeek41IndexerParams {
+            batch: 1,
+            query_len: 1,
+            kv_len: n as u32,
+            start_pos: visible - 1,
+            ratio: 1,
+            heads: HEADS as u32,
+            head_dim: DIM as u32,
+            top_k: K as u32,
+            offset: OFFSET,
+        };
+        assert!(supports_deepseek41_joint_publish(&device, &p));
+        for width in [40_960, 73_729] {
+            let outside = DeepSeek41IndexerParams {
+                kv_len: width,
+                start_pos: width - 1,
+                ..p
+            };
+            assert!(!supports_deepseek41_joint_publish(&device, &outside));
+        }
+        let mut kv = alloc(DType::BF16, vec![1, n, DIM]);
+        let values = kv.as_mut_slice::<bf16>().unwrap();
+        values.fill(bf16::ZERO);
+        for i in 0..n {
+            // Ties straddle the cutoff. The final visible block must be pinned
+            // even though it contains no finite direct winner.
+            let invalid = i / 8 == (visible as usize - 1) / 8 || (n != 66_000 && i % 29 == 0);
+            values[i * DIM] = if invalid {
+                bf16::INFINITY
+            } else if i % 23 == 0 {
+                bf16::NAN
+            } else if i % 19 == 0 {
+                bf16::NEG_INFINITY
+            } else if i % 17 == 0 {
+                bf16::from_f32(-0.0)
+            } else {
+                bf16::from_f32((i % 13) as f32)
+            };
+        }
+        let buf = |kind, count| alloc(kind, vec![1, 1, count]);
+        let scores = buf(DType::F32, n);
+        let banks = buf(
+            DType::I32,
+            deepseek41_indexer_topk_scratch_elements(1, 1, n).unwrap(),
+        );
+        let expected = buf(DType::I32, K);
+        let maxima = buf(DType::F32, n.div_ceil(8));
+        let reference = buf(DType::I32, 2048);
+        let mut produced = buf(DType::F32, n);
+        let mut actual = buf(DType::I32, K);
+        let mut blocks = buf(DType::I32, 2048);
+        produced.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        actual.as_mut_slice::<i32>().unwrap().fill(-99);
+        blocks.as_mut_slice::<i32>().unwrap().fill(-98);
+        let mut enc = device.command_encoder().unwrap();
+        let aliased = blocks.slice_view(0, K).with_shape(vec![1, 1, K]).unwrap();
+        assert!(dispatch_deepseek41_joint_publish(
+            &mut enc, &mut reg, &device, &q, &kv, &w, &scores, &aliased, &blocks, &p
+        )
+        .is_err());
+        dispatch_deepseek41_indexer_into_served(
+            &mut enc, &mut reg, &device, &q, &kv, &w, &scores, &banks, &expected, K, 0, &p,
+        )
+        .unwrap();
+        enc.memory_barrier();
+        let layout = DeepSeek41CandidateLayout::new(&p, 8, 2048).unwrap();
+        dispatch_deepseek41_candidates(
+            &mut enc, &mut reg, &device, &scores, &maxima, &reference, layout,
+        )
+        .unwrap();
+        enc.start_capture();
+        dispatch_deepseek41_joint_publish(
+            &mut enc, &mut reg, &device, &q, &kv, &w, &produced, &actual, &blocks, &p,
+        )
+        .unwrap();
+        let graph = mlx_native::ComputeGraph::from_nodes(enc.take_capture().unwrap());
+        graph.encode_sequential(&mut enc);
+        enc.commit_and_wait().unwrap();
+        assert_eq!(produced.as_slice::<f32>().unwrap(), scores.as_slice::<f32>().unwrap());
+        let ids = actual.as_slice::<i32>().unwrap();
+        let mask = blocks.as_slice::<i32>().unwrap();
+        assert_eq!(ids, expected.as_slice::<i32>().unwrap(), "direct n={n}");
+        assert_eq!(mask, reference.as_slice::<i32>().unwrap(), "blocks n={n}");
+        let last = ((visible - 1) / 8) as i32;
+        assert!(mask.contains(&last));
+        assert!(!ids.iter().any(|&id| id >= OFFSET + 8 * last));
+    }
+}
+
+#[test]
 fn dense_batched_scores_at_decode_and_prefill_edges() {
     let device = MlxDevice::new().unwrap();
     if !device.name().starts_with("Apple M5") {

@@ -257,7 +257,7 @@ pub fn dispatch_deepseek41_indexer_into(
         kv,
         weights,
         scratch,
-        Some(topk_scratch),
+        Selection::Banks(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
@@ -297,7 +297,7 @@ pub fn dispatch_deepseek41_indexer_into_bf16(
         kv,
         weights,
         scratch,
-        Some(topk_scratch),
+        Selection::Banks(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
@@ -341,7 +341,7 @@ pub fn dispatch_deepseek41_indexer_into_served(
         kv,
         weights,
         scratch,
-        Some(topk_scratch),
+        Selection::Banks(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
@@ -375,7 +375,7 @@ pub fn dispatch_deepseek41_served_index_radix(
         kv,
         weights,
         scratch,
-        None,
+        Selection::Radix,
         output,
         output_row_stride,
         output_column_offset,
@@ -413,12 +413,67 @@ pub fn dispatch_deepseek41_indexer_into_mma(
         kv,
         weights,
         scratch,
-        Some(topk_scratch),
+        Selection::Banks(topk_scratch),
         output,
         output_row_stride,
         output_column_offset,
         params,
         DEEPSEEK41_INDEXER_SCORE_MMA_KERNEL,
+    )
+}
+
+enum Selection<'a> {
+    Banks(&'a MlxBuffer),
+    Radix,
+    Publish(&'a MlxBuffer),
+}
+
+/// One octet per register, nine registers per lane. Shorter prefixes
+/// already have a five-register specialization; keep that path unchanged.
+pub fn supports_deepseek41_joint_publish(device: &MlxDevice, p: &DeepSeek41IndexerParams) -> bool {
+    p.batch == 1
+        && p.query_len == 1
+        && p.ratio == 1
+        && (40_961..=73_728).contains(&p.kv_len)
+        && device.name() == "Apple M5 Ultra"
+}
+
+/// Served singleton indexer with two ordered outputs. `output` holds the
+/// 512 direct IDs (with offset); `blocks` holds 2048 unshifted octet IDs
+/// with the newest octet pinned. Both are contiguous I32 [1, 1, count].
+/// Scores remain live. Order all inputs and destinations before dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_joint_publish(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    blocks: &MlxBuffer,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    if !supports_deepseek41_joint_publish(device, params) {
+        return Err(MlxError::InvalidArgument(
+            "unsupported joint index publication geometry".into(),
+        ));
+    }
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        Selection::Publish(blocks),
+        output,
+        DEEPSEEK41_INDEXER_TOP_K,
+        0,
+        params,
+        DEEPSEEK41_SERVED_INDEX_DECODE,
     )
 }
 
@@ -431,7 +486,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     kv: &MlxBuffer,
     weights: &MlxBuffer,
     scratch: &MlxBuffer,
-    topk_scratch: Option<&MlxBuffer>,
+    selection: Selection<'_>,
     output: &MlxBuffer,
     output_row_stride: usize,
     output_column_offset: usize,
@@ -493,6 +548,10 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         .ok_or_else(|| {
             MlxError::InvalidArgument("deepseek41_indexer: top-k row stride overflows".into())
         })?;
+    let topk_scratch = match selection {
+        Selection::Banks(buffer) => Some(buffer),
+        _ => None,
+    };
     if let Some(banks) = topk_scratch {
         validate_buffer(
             banks,
@@ -519,8 +578,12 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         query_tiles::physical_range(output)?,
         (0, 0),
     ];
-    if let Some(banks) = topk_scratch {
-        ranges[5] = query_tiles::physical_range(banks)?;
+    if let Selection::Banks(buffer) | Selection::Publish(buffer) = selection {
+        if matches!(selection, Selection::Publish(_)) {
+            validate_buffer(buffer, "blocks", DType::I32, &[1, 1, 2048])?;
+            query_tiles::validate_writable(buffer.is_file_backed(), buffer.is_cpu_writable())?;
+        }
+        ranges[5] = query_tiles::physical_range(buffer)?;
         query_tiles::no_alias(&ranges)?;
     } else {
         query_tiles::no_alias(&ranges[..5])?;
@@ -647,6 +710,17 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     // register group when the complete row fits; keep the merge schedule
     // outside the measured range. Both paths leave the original scores live.
     let Some(topk_scratch) = merge else {
+        if let Selection::Publish(blocks) = selection {
+            if encoder.is_capturing() {
+                encoder.set_pending_buffer_ranges(
+                    vec![buffer_range(scratch)],
+                    vec![buffer_range(output), buffer_range(blocks)],
+                );
+            }
+            return super::deepseek41_candidates::publish_causal(
+                encoder, registry, device, scratch, output, blocks, params,
+            );
+        }
         if encoder.is_capturing() {
             encoder.set_pending_buffer_ranges(vec![buffer_range(scratch)], vec![buffer_range(output)]);
         }
