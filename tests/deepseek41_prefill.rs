@@ -384,6 +384,34 @@ fn causal_prefix_ring_wrap_and_full_k() {
 }
 
 #[test]
+fn full_k_windows_preserve_span_edges_and_causal_pick_bounds() {
+    let device = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    // Each standalone case reconstructs the wrapped prefix, while the merged
+    // dispatch addresses those same keys directly in the incoming window.
+    // Queries and phases repeat at the span boundary; keys use absolute IDs.
+    for (start, ratio) in [(269, 1), (779, 2)] {
+        let run = |reg: &mut KernelRegistry, pos, n, fault: Option<usize>| {
+            let mut case = Case::new(&device, pos, n, 0, ratio);
+            if let Some(row) = fault {
+                let picks = case.picks.as_mut().unwrap().as_mut_slice::<i32>().unwrap();
+                picks[row * K] = ((pos + row + 1) / ratio) as i32;
+            }
+            case.run(&device, reg, Route::FlashGrouped, fault.is_some())
+        };
+        let first = run(&mut reg, start, 256, None);
+        for fault in [false, true] {
+            let full = run(&mut reg, start, 512, fault.then_some(256));
+            let tail = run(&mut reg, start + 256, 256, fault.then_some(0));
+            assert_eq!(full.len(), first.len() + tail.len());
+            for (i, (&one, &two)) in full.iter().zip(first.iter().chain(&tail)).enumerate() {
+                assert_eq!(one.to_bits(), two.to_bits(), "ratio={ratio} element={i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_prescales_before_half_conversion() {
     let device = MlxDevice::new().unwrap();
     for rows in [1, 3] {
