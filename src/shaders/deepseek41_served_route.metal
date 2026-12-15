@@ -105,13 +105,15 @@ inline bool reject_row(bool bad, threadgroup uint *faults, device atomic_uint *i
 }
 } // namespace ds41_served_route
 
-kernel void deepseek41_served_route_select(
+template<bool WithSafeIds>
+kernel void served_route_select(
         constant uint2 &dims [[buffer(0)]],
         device const float *logits [[buffer(1)]],
         device const float *bias [[buffer(2)]],
         device int *indices [[buffer(3)]],
         device float *weights [[buffer(4)]],
         device atomic_uint *invalid [[buffer(5)]],
+        device uint *safe_ids [[buffer(6)]],
         uint token [[threadgroup_position_in_grid]],
         uint expert [[thread_index_in_threadgroup]],
         uint group [[simdgroup_index_in_threadgroup]],
@@ -148,6 +150,7 @@ kernel void deepseek41_served_route_select(
         if (pick == UINT_MAX) {
             if (expert < k) {
                 indices[base + expert] = -1;
+                if constexpr (WithSafeIds) safe_ids[base + expert] = 0;
                 weights[base + expert] = 0.0f;
             }
             if (expert == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
@@ -164,10 +167,15 @@ kernel void deepseek41_served_route_select(
         for (uint slot = 0; slot < k; ++slot) {
             const uint id = picks[slot];
             indices[base + slot] = int(id);
+            if constexpr (WithSafeIds) safe_ids[base + slot] = id;
             weights[base + slot] = precise::divide(raw[id], denominator) * 1.5f;
         }
     }
 }
+template [[host_name("deepseek41_served_route_select")]]
+kernel decltype(served_route_select<false>) served_route_select<false>;
+template [[host_name("deepseek41_served_route_select_safe")]]
+kernel decltype(served_route_select<true>) served_route_select<true>;
 
 template<bool Raw>
 kernel void deepseek41_served_route_swiglu_impl(

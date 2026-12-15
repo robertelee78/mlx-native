@@ -28,6 +28,7 @@ const DECODE_GATE_MX: &str = "deepseek41_served_dense_decode_gate_up_mx";
 const DECODE_DOWN_MX: &str = "deepseek41_served_dense_decode_down_mx";
 const DECODE_GATE_MX_COMPACT: &str = "deepseek41_served_dense_decode_gate_up_mx_compact";
 const DECODE_GATE_MX_COMPACT_ONE: &str = "deepseek41_served_dense_decode_gate_up_mx_compact_one";
+const DECODE_SHARED_ONE: &str = "deepseek41_served_dense_decode_shared_one";
 const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
 
@@ -57,6 +58,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_DOWN_MX,
         DECODE_GATE_MX_COMPACT,
         DECODE_GATE_MX_COMPACT_ONE,
+        DECODE_SHARED_ONE,
         DECODE_DOWN_MX_COMPACT,
         DECODE_DOWN_EXPAND,
     ] {
@@ -409,6 +411,56 @@ pub fn dispatch_deepseek41_served_decode_with_hc<'a>(
     shape: DeepSeek41Shape,
     expansion: Option<ServedHcExpand<'_>>,
 ) -> Result<()> {
+    decode(
+        encoder, registry, device, input, ids, scores, banks, shared.into(), activated, output,
+        invalid, shape, expansion, false,
+    )
+}
+
+/// Singleton packed variant of [`dispatch_deepseek41_served_decode_with_hc`].
+/// Order the BF16 input, shared gate/up banks and activation scratch first.
+/// The shared slot runs independently while route IDs, scores and HC coefficients
+/// may still be pending on this encoder. A buffer barrier precedes the six
+/// routed slots and another follows the final reduction.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_decode_split(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    ids: &MlxBuffer,
+    scores: &MlxBuffer,
+    banks: [&MlxBuffer; 3],
+    shared: [&DeepSeek41DecodeWeights; 3],
+    activated: &MlxBuffer,
+    output: &MlxBuffer,
+    invalid: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    expansion: ServedHcExpand<'_>,
+) -> Result<()> {
+    decode(
+        encoder, registry, device, input, ids, scores, banks, SharedWeights::Packed(shared),
+        activated, output, invalid, shape, Some(expansion), true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    ids: &MlxBuffer,
+    scores: &MlxBuffer,
+    banks: [&MlxBuffer; 3],
+    shared: SharedWeights<'_>,
+    activated: &MlxBuffer,
+    output: &MlxBuffer,
+    invalid: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    expansion: Option<ServedHcExpand<'_>>,
+    split: bool,
+) -> Result<()> {
     let error = |s: &str| MlxError::InvalidArgument(format!("served decode experts: {s}"));
     let m = input.shape().first().copied().unwrap_or_default();
     if !(1..=6).contains(&m)
@@ -425,8 +477,10 @@ pub fn dispatch_deepseek41_served_decode_with_hc<'a>(
         shape.experts(),
     );
     let [gate, up, down] = banks;
-    let shared = shared.into();
     let compact = matches!(shared, SharedWeights::Packed(_)) && input.dtype() == DType::BF16;
+    if split && (m != 1 || !compact) {
+        return Err(error("split decode requires one packed BF16 row"));
+    }
     let (shared, dtype, gate_kernel, down_kernel) = match shared {
         SharedWeights::Dense(weights) => match weights[0].dtype() {
             DType::F32 => (weights, DType::F32, DECODE_GATE, DECODE_DOWN),
@@ -495,8 +549,31 @@ pub fn dispatch_deepseek41_served_decode_with_hc<'a>(
         }
     }
     let dims = [h as u32, d as u32, e as u32, m as u32];
+    if split {
+        let pass = registry.get_pipeline(DECODE_SHARED_ONE, metal)?;
+        if pass.thread_execution_width() != 32 || pass.max_total_threads_per_threadgroup() < 32 {
+            return Err(error("unsupported SIMD geometry"));
+        }
+        encoder.set_op_kind(CapturedOpKind::Other);
+        if encoder.is_capturing() {
+            encoder.set_pending_buffer_ranges(vec![x, gs, us], vec![(a.0 + 6 * d * 2, a.1)]);
+        }
+        encoder.encode_threadgroups_with_args(
+            pass,
+            &[
+                (0, KernelArg::Buffer(input)),
+                (1, KernelArg::Buffer(sg)),
+                (2, KernelArg::Buffer(su)),
+                (3, KernelArg::Buffer(activated)),
+                (4, KernelArg::Bytes(as_bytes(&dims))),
+            ],
+            MTLSize::new(d as u64, 1, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        encoder.memory_barrier();
+    }
     // Spread the shared expert's multirow work across the packed gate launch.
-    let slots = (6 * m + 1) as u64;
+    let slots = (6 * m + usize::from(!split)) as u64;
     let gate_grid = if dtype == DType::U8 && m > 1 {
         MTLSize::new(d as u64 * slots, 1, 1)
     } else {
@@ -504,7 +581,11 @@ pub fn dispatch_deepseek41_served_decode_with_hc<'a>(
     };
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
+        if split {
+            encoder.set_pending_buffer_ranges(vec![x, id, score, g, u], vec![(a.0, a.0 + 6 * d * 2)]);
+        } else {
+            encoder.set_pending_buffer_ranges(vec![x, id, score, g, u, gs, us], vec![a]);
+        }
     }
     encoder.encode_threadgroups_with_args(
         registry.get_pipeline(gate_kernel, metal)?,
