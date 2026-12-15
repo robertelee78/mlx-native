@@ -155,6 +155,18 @@ pub fn dispatch_deepseek41_prefill(
     }
     let name = match route {
         FlashGrouped if rows == 256 && logical_k == TOP_K => FLASH64,
+        // A merged grid keeps the 256-row reduction only when every
+        // constituent span, including the first, sees the full pick width.
+        FlashGrouped
+            if logical_k == TOP_K
+                && rows > 256
+                && rows.is_multiple_of(256)
+                && replay_floor == 0
+                && p.start_pos + 256 >= p.ratio * TOP_K
+                && device.name() == "Apple M5 Ultra" =>
+        {
+            FLASH64
+        }
         FlashGrouped => FLASH,
         GatherGrouped | Gather => GATHER,
         Wide => WIDE,
