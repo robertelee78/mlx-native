@@ -26,6 +26,7 @@ const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
 const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
 const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
+const ENGRAM_ONE: &str = "deepseek41_served_linear_engram_one";
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
 const PAIR_ONE: &str = "deepseek41_served_linear_pair_one";
 const HEADS_ONE: &str = "deepseek41_served_linear_heads_one";
@@ -54,6 +55,7 @@ pub fn register(registry: &mut KernelRegistry) {
         INPUT_ONE,
         QUERY_ONE,
         OUTPUT_ONE,
+        ENGRAM_ONE,
         OUTPUT_EXPAND,
         PAIR_ONE,
         HEADS_ONE,
@@ -71,7 +73,7 @@ pub struct DeepSeek41DecodeWeights {
 }
 
 impl DeepSeek41DecodeWeights {
-    /// Pack main attention or shared expert weights, also emitting wide-path BF16
+    /// Pack main attention, Engram KV or shared expert weights, emitting BF16
     /// storage. The F32 source must be ready for reading. `None` means
     /// at least one value could not be represented exactly in both forms.
     pub fn try_pack(
@@ -87,8 +89,15 @@ impl DeepSeek41DecodeWeights {
             let (h, d) = (shape.hidden_dim(), shape.intermediate_dim());
             (n, k) == (h, d) || (n, k) == (d, h)
         });
-        if !shared && !matches!((n, k), (32768, 1280) | (5120, 8192) | (1280 | 512, 5120)) {
-            return Err(error("expected main attention or shared expert weights"));
+        if !shared
+            && !matches!(
+                (n, k),
+                (32768, 1280) | (5120, 8192) | (1280 | 512, 5120) | (25600, 6144)
+            )
+        {
+            return Err(error(
+                "expected main attention, Engram KV or shared expert weights",
+            ));
         }
         validate(source, DType::F32, &[n, k], false)?;
         let dense = device.alloc_buffer(n * k * 2, DType::BF16, vec![n, k])?;
@@ -158,6 +167,7 @@ impl DeepSeek41DecodeWeights {
 
     /// Same arithmetic and ordering as the corresponding BF16 linear or
     /// grouped projection. Grouped O-A consumes all 64 heads per row.
+    /// Engram KV accepts only one row; use the wide copy for other widths.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
@@ -284,6 +294,7 @@ fn project(
         (Decode, 1280, 32768) => (if rows == 1 { QUERY_ONE } else { QUERY_MX }, 8, 128),
         (Decode, 8192, 5120) => (if rows == 1 { OUTPUT_ONE } else { OUTPUT_MX }, 4, 128),
         (Decode, 5120, 1280 | 512) => (if rows == 1 { INPUT_ONE } else { INPUT_MX }, 1, 640),
+        (Decode, 6144, 25600) if rows == 1 => (ENGRAM_ONE, 2, 64),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
         (Control(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),
         (Control(true), 5120, 32 | 512) => (CONTROL, 1, 640),
@@ -294,7 +305,7 @@ fn project(
         (Dense, 5120, 1280 | 512) => (INPUT, 1, 640),
         (Dense, 1280, 4096 | 32768) => (QUERY, 8, 128),
         (Dense, 8192, 5120) => (OUTPUT, 4, 128),
-        _ => return Err(error("unsupported attention projection geometry")),
+        _ => return Err(error("unsupported projection geometry")),
     };
     let input = validate(x, DType::F32, &[rows, k], false)?;
     let weights = match mode {

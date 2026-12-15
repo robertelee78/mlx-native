@@ -184,6 +184,31 @@ kernel void ds41_linear_input<packed_ushort4, false>(
     constant DS41ServedLinearDims &, device const packed_float4 *,
     device const packed_ushort4 *, device float *, uint, uint, uint);
 
+// Match the singleton QMV fold: eight consecutive FMAs per lane and
+// 256 elements per step. Each fragment shares one 32-weight scale.
+kernel void deepseek41_served_linear_engram_one(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_float4 *x [[buffer(1)]],
+        device const uchar *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint width = 6144;
+    const uint col = group * 2 + simd;
+    float sum[1] = {};
+    for (uint k = lane * 8; k < width; k += 256) {
+        const uint i = col * width + k;
+        const uint2 pair = *reinterpret_cast<device const uint2 *>(w + i);
+        const uint scale = w[dims.columns * width + i / 32];
+        const float4 weights[2] = {ds41_mx_unpack(as_type<uchar4>(pair.x), scale),
+                                   ds41_mx_unpack(as_type<uchar4>(pair.y), scale)};
+        ds41_linear_accumulate<2, width>(x + k / 4, weights, 1, sum);
+    }
+    const float result = simd_sum(sum[0]);
+    if (lane == 0) out[col] = float(bfloat(result));
+}
+
 // Outside the fused decode block, each lane accumulates eight dot4s
 // before adding to the running sum. The tiny index projection gets a
 // whole SIMD per head; standalone KV shares it between two columns.
