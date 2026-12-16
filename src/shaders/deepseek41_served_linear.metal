@@ -106,13 +106,13 @@ inline void ds41_linear_fragment(device const packed_float4 *x,
 
 // Q-A and KV: twenty independent 256-element sums per column. The last
 // fold is serial in ascending K, not a second SIMD reduction.
-template<typename W, bool Narrow, bool Single = false>
+template<typename W, bool Narrow, uint FixedRows = 0>
 inline void ds41_input_column(DS41ServedLinearDims dims,
                               device const packed_float4 *x, device const W *w,
                               device float *out, uint column, uint simd, uint lane,
                               threadgroup float (*partial)[20]) {
-    constexpr uint Capacity = Single ? 1 : 6;
-    const uint rows = Single ? 1 : dims.rows;
+    constexpr uint Capacity = FixedRows ? FixedRows : 6;
+    const uint rows = FixedRows ? FixedRows : dims.rows;
     const uint tid = simd * 32 + lane;
     float acc[Capacity] = {};
     if constexpr (sizeof(W) == 1) {
@@ -140,7 +140,7 @@ inline void ds41_input_column(DS41ServedLinearDims dims,
     }
 }
 
-template<typename W, bool Narrow, bool Single = false>
+template<typename W, bool Narrow, uint FixedRows = 0>
 kernel void ds41_linear_input(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
@@ -149,8 +149,8 @@ kernel void ds41_linear_input(
         uint column [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partial[Single ? 1 : 6][20];
-    ds41_input_column<W, Narrow, Single>(dims, x, w, out, column, simd, lane, partial);
+    threadgroup float partial[FixedRows ? FixedRows : 6][20];
+    ds41_input_column<W, Narrow, FixedRows>(dims, x, w, out, column, simd, lane, partial);
 }
 
 // Join the column grid, not the weights: each scale plane immediately
@@ -165,8 +165,8 @@ kernel void deepseek41_served_linear_pair_one(
     const bool query = col < 1280;
     const DS41ServedLinearDims dims = {1, query ? 1280u : 512u};
     const uint offset = query ? 0 : 1280;
-    ds41_input_column<uchar, true, true>(dims, x, query ? qa : kv, raw + offset,
-                                         col - offset, simd, lane, partial);
+    ds41_input_column<uchar, true, 1>(dims, x, query ? qa : kv, raw + offset,
+                                      col - offset, simd, lane, partial);
 }
 
 template [[host_name("deepseek41_served_linear_input")]]
@@ -360,13 +360,24 @@ kernel decltype(ds41_linear_striped<uint, 8192, 32, true>) ds41_linear_striped<u
 // Plain decode needs only one live accumulator. Keep the same ordered
 // reductions as the dynamic multirow path, including the final BF16 store.
 template [[host_name("deepseek41_served_linear_input_mx_one")]]
-kernel decltype(ds41_linear_input<uchar, true, true>) ds41_linear_input<uchar, true, true>;
+kernel decltype(ds41_linear_input<uchar, true, 1>) ds41_linear_input<uchar, true, 1>;
 template [[host_name("deepseek41_served_linear_query_mx_one")]]
 kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 1>)
     ds41_linear_striped<uint, 1280, 16, true, 1>;
 template [[host_name("deepseek41_served_linear_output_mx_one")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 1>)
     ds41_linear_striped<uint, 8192, 32, true, 1>;
+
+template [[host_name("deepseek41_served_linear_input_mx_two")]]
+kernel decltype(ds41_linear_input<uchar, true, 2>) ds41_linear_input<uchar, true, 2>;
+template [[host_name("deepseek41_served_linear_input_mx_three")]]
+kernel decltype(ds41_linear_input<uchar, true, 3>) ds41_linear_input<uchar, true, 3>;
+template [[host_name("deepseek41_served_linear_input_mx_four")]]
+kernel decltype(ds41_linear_input<uchar, true, 4>) ds41_linear_input<uchar, true, 4>;
+template [[host_name("deepseek41_served_linear_input_mx_five")]]
+kernel decltype(ds41_linear_input<uchar, true, 5>) ds41_linear_input<uchar, true, 5>;
+template [[host_name("deepseek41_served_linear_input_mx_six")]]
+kernel decltype(ds41_linear_input<uchar, true, 6>) ds41_linear_input<uchar, true, 6>;
 
 template [[host_name("deepseek41_served_linear_query_mx_two")]]
 kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 2>) ds41_linear_striped<uint, 1280, 16, true, 2>;

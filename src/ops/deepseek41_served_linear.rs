@@ -26,6 +26,13 @@ const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
 const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
 const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
+const INPUT_VERIFY: [&str; 5] = [
+    "deepseek41_served_linear_input_mx_two",
+    "deepseek41_served_linear_input_mx_three",
+    "deepseek41_served_linear_input_mx_four",
+    "deepseek41_served_linear_input_mx_five",
+    "deepseek41_served_linear_input_mx_six",
+];
 const QUERY_VERIFY: [&str; 5] = [
     "deepseek41_served_linear_query_mx_two",
     "deepseek41_served_linear_query_mx_three",
@@ -55,8 +62,11 @@ pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str = concat!(
 );
 
 pub fn register(registry: &mut KernelRegistry) {
-    let stripes = QUERY_VERIFY.into_iter().chain(OUTPUT_VERIFY);
-    let linear = DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain(stripes);
+    let linear = DEEPSEEK41_SERVED_LINEAR_KERNELS
+        .into_iter()
+        .chain(INPUT_VERIFY)
+        .chain(QUERY_VERIFY)
+        .chain(OUTPUT_VERIFY);
     for name in linear.chain([
         CONTROL,
         WIDE_CONTROL,
@@ -306,20 +316,28 @@ fn project(
             "expected 1..=6 rows or up to 15 for rounded controls",
         ));
     }
-    // At six rows, adjacent SIMD groups each compute three rows of the
-    // same columns, halving the number of columns per threadgroup.
-    let stripe = |one, general, verify: &[&'static str; 5], cols| match rows {
-        1 => (one, cols, 128),
-        2..=6 if device.metal_device().name() == "Apple M5 Ultra" => {
-            let columns = if rows == 6 { cols / 2 } else { cols };
-            (verify[rows - 2], columns, 128)
-        }
-        _ => (general, cols, 128),
+    let fixed_verify = matches!(mode, Decode)
+        && (2..=6).contains(&rows)
+        && device.metal_device().name() == "Apple M5 Ultra";
+    let fixed = |one, general, verify: &[&'static str; 5]| match rows {
+        1 => one,
+        _ if fixed_verify => verify[rows - 2],
+        _ => general,
+    };
+    // Only Q-B and O-B pair SIMD groups on six rows. Q-A/KV still use
+    // twenty SIMD groups per column, regardless of the fixed row bound.
+    let stripe = |one, general, verify: &[&'static str; 5], cols| {
+        let columns = if fixed_verify && rows == 6 {
+            cols / 2
+        } else {
+            cols
+        };
+        (fixed(one, general, verify), columns, 128)
     };
     let (name, columns, threads) = match (mode, k, n) {
         (Decode, 1280, 32768) => stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY, 8),
         (Decode, 8192, 5120) => stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY, 4),
-        (Decode, 5120, 1280 | 512) => (if rows == 1 { INPUT_ONE } else { INPUT_MX }, 1, 640),
+        (Decode, 5120, 1280 | 512) => (fixed(INPUT_ONE, INPUT_MX, &INPUT_VERIFY), 1, 640),
         (Decode, 6144, 25600) if rows == 1 => (ENGRAM_ONE, 2, 64),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
         (Control(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),

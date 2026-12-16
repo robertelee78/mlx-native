@@ -183,6 +183,11 @@ fn served_attention_reductions_and_bf16_boundaries() {
     for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
         "deepseek41_served_linear_pack",
         "deepseek41_served_linear_input_mx",
+        "deepseek41_served_linear_input_mx_two",
+        "deepseek41_served_linear_input_mx_three",
+        "deepseek41_served_linear_input_mx_four",
+        "deepseek41_served_linear_input_mx_five",
+        "deepseek41_served_linear_input_mx_six",
         "deepseek41_served_linear_query_mx",
         "deepseek41_served_linear_output_mx",
         "deepseek41_served_linear_query_mx_six",
