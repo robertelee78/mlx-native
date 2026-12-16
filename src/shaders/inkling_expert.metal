@@ -170,7 +170,14 @@ inline float ie_nv_base(uint code, uint scale) {
 }
 inline float ie_nv_normal(uint code, uint scale, float outer, thread bool &bad) {
     bad |= scale >= 127;
-    return ie_nv_base(code, scale) * outer;
+    // Shift E2M1 and E4M3 into the low exponent fields of binary16,
+    // keeping each sign. Even exponent-zero fractions map exactly: the
+    // biases leave factors 2^-14 and 2^-8 respectively. Widen both
+    // halves BEFORE multiplying; only the final outer product rounds.
+    const ushort level = ushort(((code & 7u) << 9u) | ((code & 8u) << 12u));
+    const ushort block = ushort(((scale & 127u) << 7u) | ((scale & 128u) << 8u));
+    const float2 pair = float2(as_type<half2>(ushort2(level, block)));
+    return (pair.x * pair.y) * (outer * 0x1p22f);
 }
 inline float ie_nv(uint code, uint scale, float outer, thread bool &bad) {
     const float decoded = ie_mul(ie_nv_base(code, scale), outer);
