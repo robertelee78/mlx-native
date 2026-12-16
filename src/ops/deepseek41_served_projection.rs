@@ -9,6 +9,7 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const VECTOR: &str = "deepseek41_served_projection_vector";
 const MX_VECTOR: &str = "deepseek41_served_projection_mx_vector";
+const MX_VERIFY: &str = "deepseek41_served_projection_mx_verify";
 pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 1] = [VECTOR];
 pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_projection.metal");
@@ -16,7 +17,7 @@ pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
 pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_PROJECTION_KERNELS
         .into_iter()
-        .chain([MX_VECTOR])
+        .chain([MX_VECTOR, MX_VERIFY])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE);
     }
@@ -96,7 +97,12 @@ pub(super) fn project(
     }
 
     let metal = device.metal_device();
-    let pipeline = registry.get_pipeline(if packed { MX_VECTOR } else { VECTOR }, metal)?;
+    let kernel = match (packed, rows) {
+        (true, 5 | 6) if metal.name() == "Apple M5 Ultra" => MX_VERIFY,
+        (true, _) => MX_VECTOR,
+        (false, _) => VECTOR,
+    };
+    let pipeline = registry.get_pipeline(kernel, metal)?;
     let threads = (k / DIM).min(8) as u64 * 32;
     if pipeline.thread_execution_width() != 32
         || pipeline.max_total_threads_per_threadgroup() < threads
