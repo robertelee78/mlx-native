@@ -26,6 +26,18 @@ const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
 const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
 const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
+const QUERY_VERIFY: [&str; 4] = [
+    "deepseek41_served_linear_query_mx_two",
+    "deepseek41_served_linear_query_mx_three",
+    "deepseek41_served_linear_query_mx_four",
+    "deepseek41_served_linear_query_mx_five",
+];
+const OUTPUT_VERIFY: [&str; 4] = [
+    "deepseek41_served_linear_output_mx_two",
+    "deepseek41_served_linear_output_mx_three",
+    "deepseek41_served_linear_output_mx_four",
+    "deepseek41_served_linear_output_mx_five",
+];
 const ENGRAM_ONE: &str = "deepseek41_served_linear_engram_one";
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
 const PAIR_ONE: &str = "deepseek41_served_linear_pair_one";
@@ -41,7 +53,9 @@ pub static DEEPSEEK41_SERVED_LINEAR_SHADER_SOURCE: &str = concat!(
 );
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
+    let stripes = QUERY_VERIFY.into_iter().chain(OUTPUT_VERIFY);
+    let linear = DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain(stripes);
+    for name in linear.chain([
         CONTROL,
         WIDE_CONTROL,
         POOL,
@@ -290,9 +304,16 @@ fn project(
             "expected 1..=6 rows or up to 15 for rounded controls",
         ));
     }
+    // Short verification on Ultra benefits from eliminating unused row
+    // accumulators. At six rows the general kernel already uses all of them.
+    let stripe = |one, general, verify: &[&'static str; 4]| match rows {
+        1 => one,
+        2..=5 if device.metal_device().name() == "Apple M5 Ultra" => verify[rows - 2],
+        _ => general,
+    };
     let (name, columns, threads) = match (mode, k, n) {
-        (Decode, 1280, 32768) => (if rows == 1 { QUERY_ONE } else { QUERY_MX }, 8, 128),
-        (Decode, 8192, 5120) => (if rows == 1 { OUTPUT_ONE } else { OUTPUT_MX }, 4, 128),
+        (Decode, 1280, 32768) => (stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY), 8, 128),
+        (Decode, 8192, 5120) => (stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY), 4, 128),
         (Decode, 5120, 1280 | 512) => (if rows == 1 { INPUT_ONE } else { INPUT_MX }, 1, 640),
         (Decode, 6144, 25600) if rows == 1 => (ENGRAM_ONE, 2, 64),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),

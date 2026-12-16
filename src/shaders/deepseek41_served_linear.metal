@@ -256,15 +256,15 @@ kernel void deepseek41_served_linear_wide_control(
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
-template<typename W, uint Width, uint Lanes, bool MX, bool Single, bool Expand>
+template<typename W, uint Width, uint Lanes, bool MX, uint FixedRows, bool Expand>
 inline void ds41_striped(constant DS41ServedLinearDims &dims,
         device const packed_float4 *x, device const W *w, device float *out,
         uint group, uint simd, uint lane, DS41ExpandOne hc) {
     const uint tid = group * 128 + simd * 32 + lane;
     const uint column = tid / Lanes;
     const uint stripe = lane % Lanes;
-    constexpr uint Capacity = Single ? 1 : 6;
-    const uint rows = Single ? 1 : dims.rows;
+    constexpr uint Capacity = FixedRows ? FixedRows : 6;
+    const uint rows = FixedRows ? FixedRows : dims.rows;
     float acc[Capacity] = {};
     w += column * (Width / 4);
     for (uint p = stripe * 4; p < Width / 4; p += Lanes * 4) {
@@ -303,7 +303,7 @@ inline void ds41_striped(constant DS41ServedLinearDims &dims,
     }
 }
 
-template<typename W, uint Width, uint Lanes, bool MX = false, bool Single = false>
+template<typename W, uint Width, uint Lanes, bool MX = false, uint FixedRows = 0>
 kernel void ds41_linear_striped(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
@@ -312,7 +312,7 @@ kernel void ds41_linear_striped(
         uint group [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    ds41_striped<W, Width, Lanes, MX, Single, false>(dims, x, w, out, group, simd, lane, {});
+    ds41_striped<W, Width, Lanes, MX, FixedRows, false>(dims, x, w, out, group, simd, lane, {});
 }
 
 kernel void deepseek41_served_linear_output_mx_one_expand(
@@ -327,8 +327,8 @@ kernel void deepseek41_served_linear_output_mx_one_expand(
         uint group [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    ds41_striped<uint, 8192, 32, true, true, true>(dims, x, w, out, group, simd, lane,
-                                                  {residual, post, comb, stream});
+    ds41_striped<uint, 8192, 32, true, 1, true>(dims, x, w, out, group, simd, lane,
+                                               {residual, post, comb, stream});
 }
 
 template [[host_name("deepseek41_served_linear_query")]]
@@ -353,11 +353,28 @@ kernel decltype(ds41_linear_striped<uint, 8192, 32, true>) ds41_linear_striped<u
 template [[host_name("deepseek41_served_linear_input_mx_one")]]
 kernel decltype(ds41_linear_input<uchar, true, true>) ds41_linear_input<uchar, true, true>;
 template [[host_name("deepseek41_served_linear_query_mx_one")]]
-kernel decltype(ds41_linear_striped<uint, 1280, 16, true, true>)
-    ds41_linear_striped<uint, 1280, 16, true, true>;
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 1>)
+    ds41_linear_striped<uint, 1280, 16, true, 1>;
 template [[host_name("deepseek41_served_linear_output_mx_one")]]
-kernel decltype(ds41_linear_striped<uint, 8192, 32, true, true>)
-    ds41_linear_striped<uint, 8192, 32, true, true>;
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 1>)
+    ds41_linear_striped<uint, 8192, 32, true, 1>;
+
+template [[host_name("deepseek41_served_linear_query_mx_two")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 2>) ds41_linear_striped<uint, 1280, 16, true, 2>;
+template [[host_name("deepseek41_served_linear_query_mx_three")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 3>) ds41_linear_striped<uint, 1280, 16, true, 3>;
+template [[host_name("deepseek41_served_linear_query_mx_four")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 4>) ds41_linear_striped<uint, 1280, 16, true, 4>;
+template [[host_name("deepseek41_served_linear_query_mx_five")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 5>) ds41_linear_striped<uint, 1280, 16, true, 5>;
+template [[host_name("deepseek41_served_linear_output_mx_two")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 2>) ds41_linear_striped<uint, 8192, 32, true, 2>;
+template [[host_name("deepseek41_served_linear_output_mx_three")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 3>) ds41_linear_striped<uint, 8192, 32, true, 3>;
+template [[host_name("deepseek41_served_linear_output_mx_four")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 4>) ds41_linear_striped<uint, 8192, 32, true, 4>;
+template [[host_name("deepseek41_served_linear_output_mx_five")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 5>) ds41_linear_striped<uint, 8192, 32, true, 5>;
 
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
