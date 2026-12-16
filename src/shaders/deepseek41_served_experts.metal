@@ -423,7 +423,7 @@ kernel void deepseek41_served_dense_decode_shared_one(
 
 // Each column has six routed slots per token and one shared slot for all rows.
 // A flat grid visits those slots together, without changing output order.
-template<typename W, typename Pack, typename X = float, bool Solo = false>
+template<typename W, typename Pack, typename X = float, uint FixedRows = 0>
 kernel void ds41_decode_gate_up(
     device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
@@ -432,8 +432,9 @@ kernel void ds41_decode_gate_up(
     constant uint4 &dims [[buffer(8)]], uint2 tile [[threadgroup_position_in_grid]],
     uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
-    // Let singleton decode compile out the shared slot's multi-row loops.
-    const uint rows = Solo ? 1u : dims.w;
+    // The shared slot accumulates every row. A fixed width removes inactive
+    // accumulators and loop guards without changing the order of its FMAs.
+    const uint rows = FixedRows ? FixedRows : dims.w;
     if (groups.y == 1) {
         const uint slots = 6 * rows + 1;
         tile = uint2(tile.x / slots, tile.x % slots);
@@ -469,8 +470,17 @@ kernel decltype(ds41_decode_gate_up<uchar, uint2>) ds41_decode_gate_up<uchar, ui
 template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact")]]
 kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat>) ds41_decode_gate_up<uchar, uint2, bfloat>;
 template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_one")]]
-kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, true>)
-    ds41_decode_gate_up<uchar, uint2, bfloat, true>;
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 1>) ds41_decode_gate_up<uchar, uint2, bfloat, 1>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_two")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 2>) ds41_decode_gate_up<uchar, uint2, bfloat, 2>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_three")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 3>) ds41_decode_gate_up<uchar, uint2, bfloat, 3>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_four")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 4>) ds41_decode_gate_up<uchar, uint2, bfloat, 4>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_five")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 5>) ds41_decode_gate_up<uchar, uint2, bfloat, 5>;
+template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_six")]]
+kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 6>) ds41_decode_gate_up<uchar, uint2, bfloat, 6>;
 
 // Eight lanes per feature, four features per group. Each SIMD owns one
 // slot; combine the seven raw products in order before the BF16 cast.

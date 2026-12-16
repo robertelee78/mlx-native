@@ -27,7 +27,14 @@ const DECODE_DOWN_BF16: &str = "deepseek41_served_dense_decode_down_bf16";
 const DECODE_GATE_MX: &str = "deepseek41_served_dense_decode_gate_up_mx";
 const DECODE_DOWN_MX: &str = "deepseek41_served_dense_decode_down_mx";
 const DECODE_GATE_MX_COMPACT: &str = "deepseek41_served_dense_decode_gate_up_mx_compact";
-const DECODE_GATE_MX_COMPACT_ONE: &str = "deepseek41_served_dense_decode_gate_up_mx_compact_one";
+const COMPACT_GATE_BY_ROWS: [&str; 6] = [
+    "deepseek41_served_dense_decode_gate_up_mx_compact_one",
+    "deepseek41_served_dense_decode_gate_up_mx_compact_two",
+    "deepseek41_served_dense_decode_gate_up_mx_compact_three",
+    "deepseek41_served_dense_decode_gate_up_mx_compact_four",
+    "deepseek41_served_dense_decode_gate_up_mx_compact_five",
+    "deepseek41_served_dense_decode_gate_up_mx_compact_six",
+];
 const DECODE_SHARED_ONE: &str = "deepseek41_served_dense_decode_shared_one";
 const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
@@ -57,11 +64,13 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_GATE_MX,
         DECODE_DOWN_MX,
         DECODE_GATE_MX_COMPACT,
-        DECODE_GATE_MX_COMPACT_ONE,
         DECODE_SHARED_ONE,
         DECODE_DOWN_MX_COMPACT,
         DECODE_DOWN_EXPAND,
-    ] {
+    ]
+    .into_iter()
+    .chain(COMPACT_GATE_BY_ROWS)
+    {
         registry.register_source(name, source);
     }
 }
@@ -490,8 +499,8 @@ fn decode(
         SharedWeights::Packed(weights) if compact => (
             weights.map(DeepSeek41DecodeWeights::packed),
             DType::U8,
-            if m == 1 && device.metal_device().name() == "Apple M5 Ultra" {
-                DECODE_GATE_MX_COMPACT_ONE
+            if device.metal_device().name() == "Apple M5 Ultra" {
+                COMPACT_GATE_BY_ROWS[m - 1]
             } else {
                 DECODE_GATE_MX_COMPACT
             },
