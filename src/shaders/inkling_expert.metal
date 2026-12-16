@@ -217,21 +217,24 @@ inline float ie_ordered_sum(float lo, float hi) {
     return sum;
 }
 
-// One SIMD group per output channel and sorted slot. Four-row tiles reuse
+// One SIMD group per output channel and sorted slot. Unordered tiles reuse
 // the decoded weight across equal expert hits without requiring that rows
 // agree on routing. The tile can cross lane boundaries and end in padding.
-template<bool NV, uint M, bool Ordered>
+template<bool NV, uint M, bool Ordered, bool Single>
 inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         device const uchar *codes, device const uchar *scales, device const float *outer,
         device const uchar *weights, device const float *factors, device const uchar *up,
         device const float *up_factors, device const uint *ids, device ushort *out,
         uint3 g, uint lane, threadgroup float *staged, uint tid, uint threads) {
+    const uint token = Single ? 0 : g.y;
+    const uint hit = token * p.slots + g.z;
     if (NV && Ordered && M == 1) {
-        // A one-row batch is active. All columns in this group share
+        // All columns of one row and sorted slot in this group share
         // the same activation (the sorted slot for W2, broadcast for W13).
         // Even the final partial tile participates before any lane returns.
-        const uint row = p.slotted ? g.z : 0;
-        const float factor = outer[row];
+        const uint row = p.slotted ? hit : token;
+        // Padded rows must not read or validate an inactive scale.
+        const float factor = (Single || ie_active(p, token)) ? outer[row] : 0.0f;
         if (factor >= 0x1p-24f && factor <= 0x1p24f) {
             bool invalid = false;
             for (uint k = tid; k < p.k; k += threads) {
@@ -309,7 +312,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
             result += ie_ordered_sum(lo, hi);
         }
         if (simd_any(bad) && !lane) ie_error(status);
-        if (!lane) out[g.z * p.n + g.x] = ie_round(result, status);
+        if (!lane) out[hit * p.n + g.x] = ie_round(result, status);
         return;
     }
     // In an ordinary MX block both scales are powers in [-47,47].
@@ -340,7 +343,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         }
         if (!simd_any(retry)) {
             if (simd_any(invalid) && !lane) ie_error(status);
-            if (!lane) out[g.z * p.n + g.x] = ie_round(result, status);
+            if (!lane) out[hit * p.n + g.x] = ie_round(result, status);
             return;
         }
     }
@@ -393,7 +396,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     }
 }
 
-#define IE_PROJECT(NAME, NV, M, ORDERED) \
+#define IE_PROJECT(NAME, NV, M, ORDERED, SINGLE) \
 kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
         device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
         device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]], \
@@ -403,17 +406,17 @@ kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status
         uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], \
         uint3 size [[threads_per_threadgroup]]) { \
     threadgroup float staged[(NV && M == 1 && ORDERED) ? 2304 : 1]; \
-    ie_project<NV, M, ORDERED>(p, status, codes, scales, outer, weights, factors, up, up_factors, \
+    ie_project<NV, M, ORDERED, SINGLE>(p, status, codes, scales, outer, weights, factors, up, up_factors, \
                                ids, out, g, lane, staged, tid, size.x); \
 }
-IE_PROJECT(inkling_expert_nvfp4_mv, true, 1, false)
-IE_PROJECT(inkling_expert_nvfp4_mm, true, 4, false)
-IE_PROJECT(inkling_expert_mxfp8_mv, false, 1, false)
-IE_PROJECT(inkling_expert_mxfp8_mm, false, 4, false)
-IE_PROJECT(inkling_expert_nvfp4_ordered_mv, true, 1, true)
-IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 4, true)
-IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true)
-IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 4, true)
+IE_PROJECT(inkling_expert_nvfp4_mv, true, 1, false, true)
+IE_PROJECT(inkling_expert_nvfp4_mm, true, 4, false, false)
+IE_PROJECT(inkling_expert_mxfp8_mv, false, 1, false, true)
+IE_PROJECT(inkling_expert_mxfp8_mm, false, 4, false, false)
+IE_PROJECT(inkling_expert_nvfp4_ordered_mv, true, 1, true, true)
+IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 1, true, false)
+IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true, true)
+IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 1, true, false)
 
 inline float ie_cap(float x, uint cap) {
     const uint a = ie_mag(x), e = a >> 23;

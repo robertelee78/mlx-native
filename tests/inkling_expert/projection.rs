@@ -396,14 +396,21 @@ fn ordered_packed_matrices_match_logical_rows_and_masked_tiles() {
     let mut r = KernelRegistry::new();
     for nv in [true, false] {
         for k in [N, N / 2] {
-            // Six rows cross a lane boundary and end in a partial four-row tile.
+            // Cross a lane boundary and mask the tail. A finite outer factor
+            // on the first padded row must not expose its invalid scales.
             for (stride, valid, slots, split) in [
                 (1, &[1][..], 1, false),
                 (1, &[1][..], 8, k == N),
                 (3, &[1, 2][..], 1, k == N),
                 (3, &[1, 2][..], 8, false),
             ] {
-                let case = Case::new(&d, nv, k, split, stride, valid, slots);
+                let mut case = Case::new(&d, nv, k, split, stride, valid, slots);
+                if stride == 3 {
+                    if let Some(outer) = &mut case.outer {
+                        let per = if k == N { 1 } else { slots };
+                        outer.as_mut_slice::<f32>().unwrap()[per..2 * per].fill(1.0);
+                    }
+                }
                 let mut e = d.command_encoder().unwrap();
                 case.encode(&d, &mut e, &mut r, true);
                 e.commit_and_wait().unwrap();

@@ -227,10 +227,10 @@ fn encode(
         };
         e.set_pending_buffer_ranges(ranges(false), ranges(true));
     }
-    // One ordered NV matvec group shares a decoded activation across up
+    // One ordered NV group shares a decoded row activation across up
     // to sixteen output channels. All other kernels still use one SIMD.
     let mut grid = grid;
-    let groups = if name == NV_ORDERED_MV {
+    let groups = if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM) {
         let n = grid
             .width
             .min(16)
@@ -533,7 +533,11 @@ impl Batch {
                 ids,
                 Some(arg(out, DType::BF16, &[rows * slots, n], true)?),
             ],
-            MTLSize::new(n as u64, rows.div_ceil(4) as u64, slots as u64),
+            MTLSize::new(
+                n as u64,
+                if ordered { rows } else { rows.div_ceil(4) } as u64,
+                slots as u64,
+            ),
         )
     }
 
