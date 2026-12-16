@@ -329,24 +329,30 @@ inline float4 shared_unpack(uint bits, float factor) {
 inline float shared_scale(uchar e) {
     return as_type<float>((uint(e) + 8u) << 23);
 }
-template<typename X>
-inline float shared_dot(device const uchar *w, device const X *x, float sum, uchar scale) {
+template<uint Rows, typename X>
+inline void shared_dots(device const uchar *w, device const X *x, uint stride,
+                        thread float *sums, uchar scale) {
     const float factor = shared_scale(scale);
     const uint4 c0 = *reinterpret_cast<device const uint4 *>(w);
     const uint4 c1 = *reinterpret_cast<device const uint4 *>(w + 16);
-    float group = 0;
+    float group[Rows] = {};
 #pragma unroll
     for (uint i = 0; i < 4; ++i) {
         const uint4 c = i >= 2 ? c1 : c0;
         const float4 lo = shared_unpack(c[2 * (i % 2)], factor);
         const float4 hi = shared_unpack(c[2 * (i % 2) + 1], factor);
 #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
-            group = fma(float(x[i * 8 + j]), lo[j], group);
-            group = fma(float(x[i * 8 + j + 4]), hi[j], group);
+        for (uint r = 0; r < Rows; ++r) {
+            device const X *v = x + r * stride + i * 8;
+#pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                group[r] = fma(float(v[j]), lo[j], group[r]);
+                group[r] = fma(float(v[j + 4]), hi[j], group[r]);
+            }
         }
     }
-    return sum + group;
+#pragma unroll
+    for (uint r = 0; r < Rows; ++r) sums[r] += group[r];
 }
 
 inline float activate(float gate, float up, float score) {
@@ -482,41 +488,54 @@ kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 5>) ds41_decode_gate_u
 template [[host_name("deepseek41_served_dense_decode_gate_up_mx_compact_six")]]
 kernel decltype(ds41_decode_gate_up<uchar, uint2, bfloat, 6>) ds41_decode_gate_up<uchar, uint2, bfloat, 6>;
 
-// Eight lanes per feature, four features per group. Each SIMD owns one
-// slot; combine the seven raw products in order before the BF16 cast.
-template<typename W, typename X, bool Expand>
+inline float ds41_down_fold(float partial) {
+    for (ushort stride = 16; stride >= 4; stride >>= 1) partial += simd_shuffle_xor(partial, stride);
+    return partial;
+}
+
+// Six routed SIMDs per token and one shared SIMD per complete stripe.
+// Decode each shared weight once, preserving the seven-slot fold per row.
+template<typename W, typename X, bool Expand, uint Rows = 1>
 inline void ds41_down(device const X *x, device const uint *ids,
     device const uchar *down, device const W *shared,
     device float *output, device atomic_uint *invalid,
-    uint4 dims, uint2 tile, uint lane, uint slot,
+    uint4 dims, uint2 tile, uint lane, uint simd,
     threadgroup float (*sums)[4], DS41ExpandOne hc) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
-    const uint token = tile.y, col = tile.x * 4 + lane % 4;
-    x += (token * 7 + slot) * d;
-    float partial = 0;
-    if (slot < 6) {
+    const uint first = tile.y * Rows, col = tile.x * 4 + lane % 4;
+    if (simd < 6 * Rows) {
+        const uint r = simd / 6, slot = simd % 6, token = first + r;
         const uint id = ids[token * 6 + slot];
         const ulong row = ulong(min(id, experts - 1) * h + col) * (d / 32);
+        x += (token * 7 + slot) * d;
+        float partial = 0;
         for (uint i = lane / 4; i < (d / 32); i += 8)
             partial = packed_dot(load_routed_block(down + (row + i) * 17), x + 32 * i, partial);
-        if (id >= experts) partial = NAN;
+        partial = ds41_down_fold(id >= experts ? NAN : partial);
+        if (lane < 4) sums[r * 7 + slot][lane] = partial;
     } else {
+        x += (first * 7 + 6) * d;
+        float partial[Rows] = {};
         for (uint i = lane / 4; i < (d / 32); i += 8) {
             const uint start = col * d + 32 * i;
             if constexpr (sizeof(W) == 1) {
                 const uint scale = h * d + start / 32;
-                partial = shared_dot(shared + start, x + 32 * i, partial, shared[scale]);
+                shared_dots<Rows>(shared + start, x + 32 * i, 7 * d, partial, shared[scale]);
             } else {
-                partial = shared_dot(shared + start, x + 32 * i, partial);
+                partial[0] = shared_dot(shared + start, x + 32 * i, partial[0]);
             }
         }
+#pragma unroll
+        for (uint r = 0; r < Rows; ++r) {
+            float value = ds41_down_fold(partial[r]);
+            if (lane < 4) sums[r * 7 + 6][lane] = value;
+        }
     }
-    for (ushort stride = 16; stride >= 4; stride >>= 1) partial += simd_shuffle_xor(partial, stride);
-    if (lane < 4) sums[slot][lane] = partial;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (slot == 0 && lane < 4) {
+    if (simd < Rows && lane < 4) {
+        const uint token = first + simd;
         float total = 0;
-        for (uint j = 0; j < 7; ++j) total += sums[j][lane];
+        for (uint j = 0; j < 7; ++j) total += sums[simd * 7 + j][lane];
         const float y = float(bfloat(total));
         if (!isfinite(y)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
         const float update = isfinite(y) ? y : 0;
@@ -525,15 +544,15 @@ inline void ds41_down(device const X *x, device const uint *ids,
     }
 }
 
-template<typename W, typename X = float>
+template<typename W, typename X = float, uint Rows = 1>
 kernel void ds41_decode_down(
     device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const uchar *down [[buffer(2)]], device const W *shared [[buffer(3)]],
     device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
     constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sums[7][4];
-    ds41_down<W, X, false>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
+    threadgroup float sums[7 * Rows][4];
+    ds41_down<W, X, false, Rows>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
 }
 
 kernel void deepseek41_served_dense_decode_down_mx_compact_expand(
@@ -557,6 +576,14 @@ template [[host_name("deepseek41_served_dense_decode_down_mx")]]
 kernel decltype(ds41_decode_down<uchar>) ds41_decode_down<uchar>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact")]]
 kernel decltype(ds41_decode_down<uchar, bfloat>) ds41_decode_down<uchar, bfloat>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_two")]]
+kernel decltype(ds41_decode_down<uchar, bfloat, 2>) ds41_decode_down<uchar, bfloat, 2>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_three")]]
+kernel decltype(ds41_decode_down<uchar, bfloat, 3>) ds41_decode_down<uchar, bfloat, 3>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_four")]]
+kernel decltype(ds41_decode_down<uchar, bfloat, 4>) ds41_decode_down<uchar, bfloat, 4>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_five")]]
+kernel decltype(ds41_decode_down<uchar, bfloat, 5>) ds41_decode_down<uchar, bfloat, 5>;
 
 // Unsorted Flash verification and DSpark gather. Each lane accumulates a
 // quartet at a time, applies the block exponent once per lane fragment,
