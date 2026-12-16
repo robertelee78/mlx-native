@@ -227,11 +227,24 @@ fn encode(
         };
         e.set_pending_buffer_ranges(ranges(false), ranges(true));
     }
+    // One ordered NV matvec group shares a decoded activation across up
+    // to sixteen output channels. All other kernels still use one SIMD.
+    let mut grid = grid;
+    let groups = if name == NV_ORDERED_MV {
+        let n = grid
+            .width
+            .min(16)
+            .min(pipeline.max_total_threads_per_threadgroup() / 32);
+        grid.width = grid.width.div_ceil(n);
+        n
+    } else {
+        1
+    };
     e.encode_threadgroups_with_args(
         pipeline,
         &bindings[..args.len() + 2],
         grid,
-        MTLSize::new(32, 1, 1),
+        MTLSize::new(32 * groups, 1, 1),
     );
     e.memory_barrier();
     Ok(())

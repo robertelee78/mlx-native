@@ -225,7 +225,25 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         device const uchar *codes, device const uchar *scales, device const float *outer,
         device const uchar *weights, device const float *factors, device const uchar *up,
         device const float *up_factors, device const uint *ids, device ushort *out,
-        uint3 g, uint lane) {
+        uint3 g, uint lane, threadgroup float *staged, uint tid, uint threads) {
+    if (NV && Ordered && M == 1) {
+        // A one-row batch is active. All columns in this group share
+        // the same activation (the sorted slot for W2, broadcast for W13).
+        // Even the final partial tile participates before any lane returns.
+        const uint row = p.slotted ? g.z : 0;
+        const float factor = outer[row];
+        if (factor >= 0x1p-24f && factor <= 0x1p24f) {
+            bool invalid = false;
+            for (uint k = tid; k < p.k; k += threads) {
+                const uint j = row * p.k + k;
+                const uint code = codes[j / 2] >> ((j & 1u) * 4);
+                staged[k] = ie_nv_normal(code, scales[j / 16], factor, invalid);
+            }
+            if (simd_any(invalid) && !lane) ie_error(status);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        g.x = g.x * (threads / 32) + tid / 32;
+    }
     if (g.x >= p.n || g.y * M >= p.rows || g.z >= p.slots) return;
     const bool use_up = p.split && (g.x & 1u);
     const uint column = p.split ? g.x / 2 : g.x;
@@ -273,7 +291,6 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     if (NV && Ordered && M == 1 && sf[0] >= 0x1p-24f && sf[0] <= 0x1p24f &&
             af[0] >= 0x1p-24f && af[0] <= 0x1p24f) {
         device const uchar *w = bank + (physical[0] * width + column) * bytes;
-        const uint offset = input[0] * p.k;
         const uint group = lane / 16;
         const uint shift = (lane & 8u) / 2;
         float result = 0;
@@ -284,14 +301,10 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
             for (uint k = base + lane; k < end; k += 64) {
                 device const uchar *block = w + (k / 64) * 36;
                 device const uchar *pair = block + 4 + group * 8 + (lane & 7u);
-                const uint j = offset + k;
-                const uint sx = (j & 1u) * 4;
                 const float w0 = ie_nv_normal(pair[0] >> shift, block[group], sf[0], bad);
                 const float w1 = ie_nv_normal(pair[16] >> shift, block[group + 2], sf[0], bad);
-                const float x0 = ie_nv_normal(codes[j / 2] >> sx, scales[j / 16], af[0], bad);
-                const float x1 = ie_nv_normal(codes[j / 2 + 16] >> sx, scales[j / 16 + 2], af[0], bad);
-                lo = fma(x0, w0, lo);
-                hi = fma(x1, w1, hi);
+                lo = fma(staged[k], w0, lo);
+                hi = fma(staged[k + 32], w1, hi);
             }
             result += ie_ordered_sum(lo, hi);
         }
@@ -387,8 +400,11 @@ kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status
         device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]], \
         device const float *up_factors [[buffer(8)]], device const uint *ids [[buffer(9)]], \
         device ushort *out [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]], \
-        uint lane [[thread_index_in_threadgroup]]) { \
-    ie_project<NV, M, ORDERED>(p, status, codes, scales, outer, weights, factors, up, up_factors, ids, out, g, lane); \
+        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], \
+        uint3 size [[threads_per_threadgroup]]) { \
+    threadgroup float staged[(NV && M == 1 && ORDERED) ? 2304 : 1]; \
+    ie_project<NV, M, ORDERED>(p, status, codes, scales, outer, weights, factors, up, up_factors, \
+                               ids, out, g, lane, staged, tid, size.x); \
 }
 IE_PROJECT(inkling_expert_nvfp4_mv, true, 1, false)
 IE_PROJECT(inkling_expert_nvfp4_mm, true, 4, false)
