@@ -163,10 +163,17 @@ inline float ie_e4(uint code) {
                              : as_type<uint>(float(m) * 0.001953125f);
     return as_type<float>(magnitude | ((code & 128u) << 24));
 }
-inline float ie_nv(uint code, uint scale, float outer, thread bool &bad) {
+inline float ie_nv_base(uint code, uint scale) {
     constexpr float levels[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const float value = (code & 8u) ? -levels[code & 7u] : levels[code & 7u];
-    const float decoded = ie_mul(value * ie_e4(scale), outer);
+    return value * ie_e4(scale);
+}
+inline float ie_nv_normal(uint code, uint scale, float outer, thread bool &bad) {
+    bad |= scale >= 127;
+    return ie_nv_base(code, scale) * outer;
+}
+inline float ie_nv(uint code, uint scale, float outer, thread bool &bad) {
+    const float decoded = ie_mul(ie_nv_base(code, scale), outer);
     bad |= scale >= 127 || !ie_finite(decoded);
     return decoded;
 }
@@ -250,6 +257,41 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         }
     }
     if (!any_live) return;
+    // Both factors are common to a whole dot. In this range, a nonzero
+    // E2M1 × E4M3 value (at least 2^-10) decodes to at least 2^-34.
+    // Hence both F32 operands are multiples of 2^-57, and every product,
+    // rounded partial and cancellation is a multiple of 2^-114. No tiny
+    // intermediate is possible. A fused zero means exact cancellation.
+    // Even 2304 products of the largest magnitudes sum to less than 2^84.
+    if (NV && Ordered && M == 1 && sf[0] >= 0x1p-24f && sf[0] <= 0x1p24f &&
+            af[0] >= 0x1p-24f && af[0] <= 0x1p24f) {
+        device const uchar *w = bank + (physical[0] * width + column) * bytes;
+        const uint offset = input[0] * p.k;
+        const uint group = lane / 16;
+        const uint shift = (lane & 8u) / 2;
+        float result = 0;
+        for (uint base = 0; base < p.k; base += 2048) {
+            float lo = 0, hi = 0;
+            const uint end = min(base + 2048, p.k);
+            // NV blocks always contain both halves of a 64-wide step.
+            for (uint k = base + lane; k < end; k += 64) {
+                device const uchar *block = w + (k / 64) * 36;
+                device const uchar *pair = block + 4 + group * 8 + (lane & 7u);
+                const uint j = offset + k;
+                const uint sx = (j & 1u) * 4;
+                const float w0 = ie_nv_normal(pair[0] >> shift, block[group], sf[0], bad);
+                const float w1 = ie_nv_normal(pair[16] >> shift, block[group + 2], sf[0], bad);
+                const float x0 = ie_nv_normal(codes[j / 2] >> sx, scales[j / 16], af[0], bad);
+                const float x1 = ie_nv_normal(codes[j / 2 + 16] >> sx, scales[j / 16 + 2], af[0], bad);
+                lo = fma(x0, w0, lo);
+                hi = fma(x1, w1, hi);
+            }
+            result += ie_ordered_sum(lo, hi);
+        }
+        if (simd_any(bad) && !lane) ie_error(status);
+        if (!lane) out[g.z * p.n + g.x] = ie_round(result, status);
+        return;
+    }
     // Each SIMD32 lane owns two independent chains in an ordered chunk.
     // A final 32-wide half block leaves the other chain untouched.
     const uint chunk = Ordered ? 2048u : p.k;
