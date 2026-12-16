@@ -1,7 +1,7 @@
 [package]
-name = "mlx-native"
-version = "0.29.12"
-edition = "2021"
+ name = "mlx-native"
+ version = "0.29.13"
+ edition = "2021"
 rust-version = "1.82.0"
 description = "Pure-Rust Metal GPU compute library for MLX-compatible inference on Apple Silicon"
 license = "MIT AND Apache-2.0 AND BSL-1.0"
