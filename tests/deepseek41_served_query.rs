@@ -148,20 +148,19 @@ fn check_rows(
         expected_fault.as_mut_slice::<u32>().unwrap()[0] = 2;
         let mut enc = device.command_encoder().unwrap();
         for (bank, norm, product, normalized, mode) in [
-            (&qa, &qa_norm, &a, &expected_qr, ServedNorm::Decode),
-            (&kv, &norm, &k, &norm_k, ServedNorm::Strided),
+            (
+                weights.qa,
+                weights.qa_norm,
+                &a,
+                &expected_qr,
+                ServedNorm::Decode,
+            ),
+            (weights.kv, &norm, &k, &norm_k, ServedNorm::Strided),
         ] {
             bank.dispatch(&mut enc, registry, device, &x, product)
                 .unwrap();
             dispatch_deepseek41_served_norm(
-                &mut enc,
-                &mut registry,
-                &device,
-                product,
-                norm,
-                normalized,
-                eps,
-                mode,
+                &mut enc, registry, device, product, norm, normalized, eps, mode,
             )
             .unwrap();
         }
@@ -224,8 +223,10 @@ fn check_rows(
                 enc.commit_and_wait().unwrap();
                 assert!(q.as_slice::<u16>().unwrap().iter().all(|&v| v == 0x7fc1));
                 enc = device.command_encoder().unwrap();
-                query::project_after_index(&mut enc, &mut registry, &device, &qr, &phases, &qb, &q)
-                    .unwrap();
+                query::project_after_index(
+                    &mut enc, registry, device, &qr, &phases, weights.qb, &q,
+                )
+                .unwrap();
             }
             enc.commit_and_wait().unwrap();
             assert_eq!(
