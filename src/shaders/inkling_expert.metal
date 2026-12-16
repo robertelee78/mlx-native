@@ -217,6 +217,19 @@ inline float ie_ordered_sum(float lo, float hi) {
     return sum;
 }
 
+// Bounded paths have a normal lattice even after cancellation. Keep
+// the same tree without emulating gradual underflow at each addition.
+inline float ie_normal_sum(float lo, float hi) {
+    float s = lo + hi;
+    s += simd_shuffle_xor(s, 16);
+    s += simd_shuffle_xor(s, 8);
+    s += simd_shuffle_xor(s, 4);
+    const float a = simd_shuffle(s, 1);
+    const float b = simd_shuffle(s, 2);
+    const float c = simd_shuffle(s, 3);
+    return ((s + a) + b) + c;
+}
+
 // One SIMD group per output channel and sorted slot. Unordered tiles reuse
 // the decoded weight across equal expert hits without requiring that rows
 // agree on routing. The tile can cross lane boundaries and end in padding.
@@ -309,7 +322,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
                 lo = fma(staged[k], w0, lo);
                 hi = fma(staged[k + 32], w1, hi);
             }
-            result += ie_ordered_sum(lo, hi);
+            result += ie_normal_sum(lo, hi);
         }
         if (simd_any(bad) && !lane) ie_error(status);
         if (!lane) out[hit * p.n + g.x] = ie_round(result, status);
@@ -339,7 +352,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
                 if (k & 32u) hi = fma(x, weight, hi);
                 else lo = fma(x, weight, lo);
             }
-            result += ie_ordered_sum(lo, hi);
+            result += ie_normal_sum(lo, hi);
         }
         if (!simd_any(retry)) {
             if (simd_any(invalid) && !lane) ie_error(status);
