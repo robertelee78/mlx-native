@@ -289,6 +289,15 @@ fn check_combined_decode(dtype: DType, storage: DType) {
             .all(|&x| x == 0.));
         order[0] = 0;
         assert_eq!(run(&order, &x, &a).unwrap(), 1);
+        if m > 1 && storage == DType::BF16 {
+            // A bad final route must not poison the adjacent row sharing its weights.
+            let before = y.as_logical_slice::<f32>().unwrap()[..(m - 1) * h].to_vec();
+            order[m * 6 - 1] = u32::MAX;
+            assert_eq!(run(&order, &x, &a).unwrap(), 1);
+            let after = y.as_logical_slice::<f32>().unwrap();
+            assert_eq!(&after[..(m - 1) * h], before);
+            assert!(after[(m - 1) * h..].iter().all(|&x| x == 0.));
+        }
     }
 }
 

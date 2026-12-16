@@ -37,6 +37,12 @@ const COMPACT_GATE_BY_ROWS: [&str; 6] = [
 ];
 const DECODE_SHARED_ONE: &str = "deepseek41_served_dense_decode_shared_one";
 const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
+const COMPACT_DOWN_STRIPES: [&str; 4] = [
+    "deepseek41_served_dense_decode_down_mx_compact_two",
+    "deepseek41_served_dense_decode_down_mx_compact_three",
+    "deepseek41_served_dense_decode_down_mx_compact_four",
+    "deepseek41_served_dense_decode_down_mx_compact_five",
+];
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
 
 pub(crate) fn register(registry: &mut KernelRegistry) {
@@ -70,6 +76,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
     ]
     .into_iter()
     .chain(COMPACT_GATE_BY_ROWS)
+    .chain(COMPACT_DOWN_STRIPES)
     {
         registry.register_source(name, source);
     }
@@ -490,6 +497,7 @@ fn decode(
     if split && (m != 1 || !compact) {
         return Err(error("split decode requires one packed BF16 row"));
     }
+    let compact_ultra = compact && device.metal_device().name() == "Apple M5 Ultra";
     let (shared, dtype, gate_kernel, down_kernel) = match shared {
         SharedWeights::Dense(weights) => match weights[0].dtype() {
             DType::F32 => (weights, DType::F32, DECODE_GATE, DECODE_DOWN),
@@ -499,7 +507,7 @@ fn decode(
         SharedWeights::Packed(weights) if compact => (
             weights.map(DeepSeek41DecodeWeights::packed),
             DType::U8,
-            if device.metal_device().name() == "Apple M5 Ultra" {
+            if compact_ultra {
                 COMPACT_GATE_BY_ROWS[m - 1]
             } else {
                 DECODE_GATE_MX_COMPACT
@@ -551,8 +559,25 @@ fn decode(
         (down_kernel, None)
     };
     let metal = device.metal_device();
-    for (name, threads) in [(gate_kernel, 32), (down_kernel, 224)] {
+    let p = registry.get_pipeline(gate_kernel, metal)?;
+    if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 32 {
+        return Err(error("unsupported SIMD geometry"));
+    }
+    // Six rows would need 37 SIMD groups. Use two full stripes of three;
+    // every other width fits in one group on Ultra. Never submit a ragged tile.
+    let mut schedule = (down_kernel, 1, 224);
+    if compact_ultra && m > 1 {
+        let rows = if m == 6 { 3 } else { m };
+        let name = COMPACT_DOWN_STRIPES[rows - 2];
+        let threads = (6 * rows + 1) as u64 * 32;
         let p = registry.get_pipeline(name, metal)?;
+        if p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= threads {
+            schedule = (name, rows, threads);
+        }
+    }
+    let (down_kernel, stripe, threads) = schedule;
+    if stripe == 1 {
+        let p = registry.get_pipeline(down_kernel, metal)?;
         if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < threads {
             return Err(error("unsupported SIMD geometry"));
         }
@@ -625,8 +650,8 @@ fn decode(
         (5, KernelArg::Buffer(invalid)),
         (6, KernelArg::Bytes(as_bytes(&dims))),
     ];
-    let grid = MTLSize::new((h / 4) as u64, m as u64, 1);
-    let group = MTLSize::new(7 * 32, 1, 1);
+    let grid = MTLSize::new((h / 4) as u64, (m / stripe) as u64, 1);
+    let group = MTLSize::new(threads, 1, 1);
     if let Some(hc) = expansion {
         let [a, b, c, d, e, f, g] = args;
         let fused = [
