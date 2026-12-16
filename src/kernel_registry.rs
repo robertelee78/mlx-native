@@ -129,6 +129,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_served_norm_")
         || name.starts_with("deepseek41_served_projection_")
         || name == "deepseek41_served_markov"
+        || name.starts_with("deepseek41_served_markov_")
         || name == "deepseek41_served_pool"
         || name.starts_with("deepseek41_served_phases_")
         || name.starts_with("deepseek41_served_qmv_")
