@@ -103,14 +103,14 @@ impl WidePlan {
     };
 
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape, dtype: DType, device: &MlxDevice) -> Self {
-        // On Ultra the compact main bank already amortizes staged loads at
-        // one replay window, even for nearly uniform expert routing.
+        // Ultra amortizes staged weight loads even on short tool results.
+        // Keep their F32 storage and leave the <=16-row gather path alone.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
-        let compact_ultra = dtype == DType::BF16
+        let staged_ultra = tokens > 16
             && matches!(shape, DeepSeek41Shape::Main)
-            && served_expert_input_dtype(tokens) == DType::BF16
+            && dtype == served_expert_input_dtype(tokens)
             && device.metal_device().name() == "Apple M5 Ultra";
-        if average < 96 && !compact_ultra {
+        if average < 96 && !staged_ultra {
             return Self::DIRECT;
         }
         let tile_rows = 128;
@@ -119,7 +119,7 @@ impl WidePlan {
             down: TILED_DOWN,
             tile_rows,
             // Finish the columns of a single compact route tile together.
-            max_tiles_per_slab: if compact_ultra { 1 } else { 16 },
+            max_tiles_per_slab: if staged_ultra { 1 } else { 16 },
             threads: (tile_rows * 2) as u64,
             down_cols: 64,
         }

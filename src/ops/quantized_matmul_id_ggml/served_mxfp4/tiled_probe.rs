@@ -246,7 +246,11 @@ impl Case {
         check_bits("activation", &outputs[0][0], &outputs[1][0], poison);
         check_bits("raw down", &outputs[0][1], &outputs[1][1], poison);
         check_bits("update", &updates[0], &updates[1], false);
-        self.check_compact(device, registry, banks, &outputs[0], poison);
+        if m < 128 {
+            assert_eq!(served_expert_input_dtype(m), DType::F32);
+        } else {
+            self.check_compact(device, registry, banks, &outputs[0], poison);
+        }
         if poison {
             assert!(updates[1].as_logical_slice::<f32>().unwrap().iter().all(|x| *x == 0.));
         }
@@ -350,6 +354,19 @@ fn served_mxfp4_wide_ab() {
     let shape = DeepSeek41Shape::Main;
     let weights = banks(&device, shape);
     if device.metal_device().name() == "Apple M5 Ultra" {
+        // Short F32 tool suffixes: sparse routes, a partial final tile,
+        // and an invalid route at the end of the final token.
+        for m in [17, 44, 63, 127] {
+            let rows = m * shape.top_k();
+            let mut counts = vec![0; shape.experts()];
+            for i in 0..rows {
+                counts[shape.experts() - 1 - i % shape.experts()] += 1;
+            }
+            let mut case = Case::new(&device, shape, &counts);
+            case.compare(&device, &mut registry, &weights, false, false);
+            case.ids.as_logical_mut_slice::<u32>().unwrap()[rows - 1] = shape.experts() as u32;
+            case.compare(&device, &mut registry, &weights, true, false);
+        }
         // Compare the public compact route with independent direct F32
         // products below the original crossover, including the first tile.
         for m in [128, 512, 2048, 4096] {
