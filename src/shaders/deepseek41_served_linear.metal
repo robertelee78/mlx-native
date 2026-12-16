@@ -312,7 +312,16 @@ kernel void ds41_linear_striped(
         uint group [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    ds41_striped<W, Width, Lanes, MX, FixedRows, false>(dims, x, w, out, group, simd, lane, {});
+    if constexpr (FixedRows == 6) {
+        // Two physical SIMD groups per logical stripe, with disjoint rows.
+        const uint row = (simd % 2) * 3;
+        const uint stripe = (group * 4 + simd) / 2;
+        ds41_striped<W, Width, Lanes, MX, 3, false>(
+            dims, x + row * (Width / 4), w, out + row * dims.columns,
+            stripe / 4, stripe % 4, lane, {});
+    } else {
+        ds41_striped<W, Width, Lanes, MX, FixedRows, false>(dims, x, w, out, group, simd, lane, {});
+    }
 }
 
 kernel void deepseek41_served_linear_output_mx_one_expand(
@@ -367,6 +376,8 @@ template [[host_name("deepseek41_served_linear_query_mx_four")]]
 kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 4>) ds41_linear_striped<uint, 1280, 16, true, 4>;
 template [[host_name("deepseek41_served_linear_query_mx_five")]]
 kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 5>) ds41_linear_striped<uint, 1280, 16, true, 5>;
+template [[host_name("deepseek41_served_linear_query_mx_six")]]
+kernel decltype(ds41_linear_striped<uint, 1280, 16, true, 6>) ds41_linear_striped<uint, 1280, 16, true, 6>;
 template [[host_name("deepseek41_served_linear_output_mx_two")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 2>) ds41_linear_striped<uint, 8192, 32, true, 2>;
 template [[host_name("deepseek41_served_linear_output_mx_three")]]
@@ -375,6 +386,8 @@ template [[host_name("deepseek41_served_linear_output_mx_four")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 4>) ds41_linear_striped<uint, 8192, 32, true, 4>;
 template [[host_name("deepseek41_served_linear_output_mx_five")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 5>) ds41_linear_striped<uint, 8192, 32, true, 5>;
+template [[host_name("deepseek41_served_linear_output_mx_six")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 6>) ds41_linear_striped<uint, 8192, 32, true, 6>;
 
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)

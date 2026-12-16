@@ -178,12 +178,17 @@ fn served_attention_reductions_and_bf16_boundaries() {
     ] {
         exercise(&device, &mut registry, k, n);
     }
+    // Only one of the two six-row paths is dispatched on a given device.
+    // Compile the other as well so we check precise math on both.
     for name in DEEPSEEK41_SERVED_LINEAR_KERNELS.into_iter().chain([
         "deepseek41_served_linear_pack",
         "deepseek41_served_linear_input_mx",
         "deepseek41_served_linear_query_mx",
         "deepseek41_served_linear_output_mx",
+        "deepseek41_served_linear_query_mx_six",
+        "deepseek41_served_linear_output_mx_six",
     ]) {
+        registry.get_pipeline(name, device.metal_device()).unwrap();
         assert!(registry.pipeline_identity(name).unwrap().precise_fp32_math);
     }
 }
