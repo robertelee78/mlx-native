@@ -7,10 +7,10 @@ use mlx_native::ops::deepseek41_activation_quant::{
 use mlx_native::ops::deepseek41_attention::dispatch_deepseek41_rotate;
 use mlx_native::ops::deepseek41_served_linear::{query, DeepSeek41DecodeWeights};
 use mlx_native::ops::deepseek41_served_norm::{dispatch_deepseek41_served_norm, ServedNorm};
-use mlx_native::{DType, KernelRegistry, MlxDevice};
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 #[test]
-fn singleton_heads_match_separate_projections_and_window() {
+fn packed_heads_match_separate_projections_and_window() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     let alloc = |ty: DType, shape: &[usize]| {
@@ -37,42 +37,63 @@ fn singleton_heads_match_separate_projections_and_window() {
     let qb = pack(&[32768, 1280]);
     let qa_norm = matrix(&[1280]);
     let kv_norm = matrix(&[512]);
-    let phases = matrix(&[1, 64]);
-    let mut x = matrix(&[1, 5120]);
-    let raw = alloc(DType::F32, &[1, 1792]);
+    for rows in 1..=6 {
+        check_rows(
+            &device,
+            &mut registry,
+            query::QueryWeights {
+                qa: &qa,
+                kv: &kv,
+                qb: &qb,
+                qa_norm: &qa_norm,
+                kv_norm: &kv_norm,
+            },
+            &alloc,
+            matrix(&[rows, 64]),
+            matrix(&[rows, 5120]),
+        );
+    }
+}
+
+fn check_rows(
+    device: &MlxDevice,
+    registry: &mut KernelRegistry,
+    weights: query::QueryWeights<'_>,
+    alloc: &impl Fn(DType, &[usize]) -> MlxBuffer,
+    phases: MlxBuffer,
+    mut x: MlxBuffer,
+) {
+    let rows = x.shape()[0];
+    let raw = alloc(DType::F32, &[rows, 1792]);
     // A logical F32 view need not be aligned to a four-float vector.
-    let mut qr = alloc(DType::F32, &[1281])
-        .slice_view(4, 1280)
-        .with_shape(vec![1, 1280])
+    let mut qr = alloc(DType::F32, &[rows * 1280 + 1])
+        .slice_view(4, rows * 1280)
+        .with_shape(vec![rows, 1280])
         .unwrap();
-    let mut q = alloc(DType::BF16, &[1, 1, 64, 512]);
-    let mut win = alloc(DType::BF16, &[1, 1, 512]);
+    let mut q = alloc(DType::BF16, &[1, rows, 64, 512]);
+    let mut win = alloc(DType::BF16, &[1, rows, 512]);
     let mut fault = alloc(DType::U32, &[1]);
-    let a = alloc(DType::F32, &[1, 1280]);
-    let k = alloc(DType::F32, &[1, 512]);
-    let expected_qr = alloc(DType::F32, &[1, 1280]);
-    let norm_k = alloc(DType::F32, &[1, 512]);
-    let projected = alloc(DType::F32, &[1, 32768]);
+    let a = alloc(DType::F32, &[rows, 1280]);
+    let k = alloc(DType::F32, &[rows, 512]);
+    let expected_qr = alloc(DType::F32, &[rows, 1280]);
+    let norm_k = alloc(DType::F32, &[rows, 512]);
+    let projected = alloc(DType::F32, &[rows, 32768]);
     let expected_q = alloc(DType::BF16, q.shape());
     let expected_win = alloc(DType::BF16, win.shape());
     let mut expected_fault = alloc(DType::U32, &[1]);
-    let weights = || query::QueryWeights {
-        qa: &qa,
-        kv: &kv,
-        qb: &qb,
-        qa_norm: &qa_norm,
-        kv_norm: &kv_norm,
-    };
     let eps = 1e-6;
     let mut encoder = device.command_encoder().unwrap();
-    let alias = raw.slice_view(0, 1280).with_shape(vec![1, 1280]).unwrap();
+    let alias = raw
+        .slice_view(0, rows * 1280)
+        .with_shape(vec![rows, 1280])
+        .unwrap();
     for (latent, epsilon) in [(&alias, eps), (&qr, f32::NAN), (&qr, 0.)] {
         assert!(query::dispatch(
             &mut encoder,
-            &mut registry,
-            &device,
+            registry,
+            device,
             &x,
-            weights(),
+            query::QueryWeights { ..weights },
             &phases,
             epsilon,
             &raw,
@@ -83,10 +104,28 @@ fn singleton_heads_match_separate_projections_and_window() {
         )
         .is_err());
     }
+    if rows > 1 {
+        assert!(query::dispatch_ordered(
+            &mut encoder,
+            registry,
+            device,
+            &x,
+            query::QueryWeights { ..weights },
+            &phases,
+            eps,
+            &raw,
+            &qr,
+            &q,
+            &win,
+            &fault,
+            true,
+        )
+        .is_err());
+    }
     encoder.commit_and_wait().unwrap();
     let layout = DeepSeek41ActivationQuantLayout::new(
         DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32,
-        1,
+        rows,
         512,
     )
     .unwrap();
@@ -96,7 +135,7 @@ fn singleton_heads_match_separate_projections_and_window() {
         let bad_block = (1..=16).contains(&case);
         norm.as_mut_slice::<f32>()
             .unwrap()
-            .copy_from_slice(kv_norm.as_slice::<f32>().unwrap());
+            .copy_from_slice(weights.kv_norm.as_slice::<f32>().unwrap());
         if bad_block {
             norm.as_mut_slice::<f32>().unwrap()[32 * case - 1] = f32::NAN;
         }
@@ -104,7 +143,7 @@ fn singleton_heads_match_separate_projections_and_window() {
             x.as_mut_slice::<f32>().unwrap().fill(0.);
         }
         if case == 19 {
-            x.as_mut_slice::<f32>().unwrap()[0] = f32::NAN;
+            x.as_mut_slice::<f32>().unwrap()[(rows - 1) * 5120] = f32::NAN;
         }
         expected_fault.as_mut_slice::<u32>().unwrap()[0] = 2;
         let mut enc = device.command_encoder().unwrap();
@@ -112,7 +151,7 @@ fn singleton_heads_match_separate_projections_and_window() {
             (&qa, &qa_norm, &a, &expected_qr, ServedNorm::Decode),
             (&kv, &norm, &k, &norm_k, ServedNorm::Strided),
         ] {
-            bank.dispatch(&mut enc, &mut registry, &device, &x, product)
+            bank.dispatch(&mut enc, registry, device, &x, product)
                 .unwrap();
             dispatch_deepseek41_served_norm(
                 &mut enc,
@@ -126,14 +165,16 @@ fn singleton_heads_match_separate_projections_and_window() {
             )
             .unwrap();
         }
-        qb.dispatch(&mut enc, &mut registry, &device, &expected_qr, &projected)
+        weights
+            .qb
+            .dispatch(&mut enc, registry, device, &expected_qr, &projected)
             .unwrap();
         for (input, output, heads) in [(&projected, &expected_q, 64), (&norm_k, &expected_win, 1)] {
-            let shape = vec![1, 1, heads, 512];
+            let shape = vec![1, rows, heads, 512];
             dispatch_deepseek41_rotate(
                 &mut enc,
-                &mut registry,
-                &device,
+                registry,
+                device,
                 &input.with_shape(shape.clone()).unwrap(),
                 &phases,
                 &output.with_shape(shape).unwrap(),
@@ -143,15 +184,18 @@ fn singleton_heads_match_separate_projections_and_window() {
         }
         dispatch_deepseek41_activation_fake_quant_bf16(
             &mut enc,
-            &mut registry,
-            &device,
-            &expected_win.with_shape(vec![1, 512]).unwrap(),
+            registry,
+            device,
+            &expected_win.with_shape(vec![rows, 512]).unwrap(),
             &expected_fault,
             layout,
         )
         .unwrap();
         enc.commit_and_wait().unwrap();
         for split in [false, true] {
+            if split && rows != 1 {
+                continue;
+            }
             let mut enc = device.command_encoder().unwrap();
             fault.as_mut_slice::<u32>().unwrap()[0] = 2;
             win.as_mut_slice::<u16>().unwrap().fill(0xa3a3);
@@ -159,12 +203,12 @@ fn singleton_heads_match_separate_projections_and_window() {
             q.as_mut_slice::<u16>().unwrap().fill(0x7fc1);
             query::dispatch_ordered(
                 &mut enc,
-                &mut registry,
-                &device,
+                registry,
+                device,
                 &x,
                 query::QueryWeights {
                     kv_norm: &norm,
-                    ..weights()
+                    ..weights
                 },
                 &phases,
                 eps,
@@ -188,6 +232,9 @@ fn singleton_heads_match_separate_projections_and_window() {
                 expected_fault.as_slice::<u32>().unwrap(),
                 &[2 | u32::from(bad_block || case == 19)]
             );
+            let planes = raw.as_slice::<u32>().unwrap().split_at(rows * 1280);
+            assert_eq!(planes.0, a.as_slice::<u32>().unwrap());
+            assert_eq!(planes.1, k.as_slice::<u32>().unwrap());
             for (actual, expected) in [
                 (&qr, &expected_qr),
                 (&q, &expected_q),
