@@ -207,3 +207,38 @@ fn ordered_projection_folds_and_ragged_tiles() {
         }
     }
 }
+
+#[test]
+fn controller_row_matches_both_gates_before_tanh() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let input = f(&d, &[1, 2 * W], |i| ((i * 107 % 1489) as f32 - 744.) / 89.);
+    let down = bf(&d, &[64, 2 * W], |i| {
+        ((i * 137 % 1543) as f32 - 771.) / 65537.
+    });
+    let forget = bf(&d, &[W, 64], |i| ((i * 17 % 337) as f32 - 168.) / 335.);
+    let gain = bf(&d, &[W, 64], |i| ((i * 131 % 389) as f32 - 194.) / 500.);
+    let mid = f(&d, &[1, 64], |_| f32::NAN);
+    let a = f(&d, &[1, W], |_| f32::NAN);
+    let b = f(&d, &[1, W], |_| f32::NAN);
+    let mut e = d.command_encoder().unwrap();
+    for (src, w, out) in [
+        (&input, &down, &mid),
+        (&mid, &forget, &a),
+        (&mid, &gain, &b),
+    ] {
+        dispatch_ordered_projection(&mut e, &mut r, &d, src, w, out).unwrap();
+    }
+    e.commit_and_wait().unwrap();
+    let mut state = [f32::NAN; W];
+    let mut gains = [f32::NAN; W];
+    let x = fs(&input).try_into().unwrap();
+    controller_row(x, &down, &forget, &gain, &mut state, &mut gains).unwrap();
+    for (expected, actual) in [(fs(&a), state.as_slice()), (fs(&b), gains.as_slice())] {
+        for (&want, &got) in expected.iter().zip(actual) {
+            assert!(want.is_finite());
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+    assert!(controller_row(x, &forget, &down, &gain, &mut state, &mut gains).is_err());
+}

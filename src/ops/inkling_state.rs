@@ -233,6 +233,56 @@ fn encode(
     e.memory_barrier();
 }
 
+// Widen BF16 in registers. Keep the same 64 strided FMA chains and
+// left fold as the ordered one-row Metal projection.
+fn ordered_row<const K: usize>(x: &[f32], weights: &[u16], y: &mut [f32]) {
+    let input: &[f32; K] = x.try_into().unwrap();
+    assert_eq!(weights.len(), K * y.len());
+    for (dst, w) in y.iter_mut().zip(weights.chunks_exact(K)) {
+        let mut acc = [0.0f32; 64];
+        for (a, b) in input.chunks_exact(64).zip(w.chunks_exact(64)) {
+            for i in 0..64 {
+                let v = f32::from_bits((b[i] as u32) << 16);
+                acc[i] = a[i].mul_add(v, acc[i]);
+            }
+        }
+        for n in [32, 16, 8, 4] {
+            for i in 0..n {
+                acc[i] += acc[i + n];
+            }
+        }
+        *dst = ((acc[0] + acc[1]) + acc[2]) + acc[3];
+    }
+}
+
+/// One host-resident controller. Inputs are the two normalized streams;
+/// weights must be immutable CPU-readable BF16, with all producers retired.
+/// As in [`dispatch_ordered_projection`], no intermediate BF16 rounding.
+/// The two outputs are pre-tanh, not normalized or residual-added.
+pub fn controller_row(
+    input: &[f32; 2 * W],
+    down: &MlxBuffer,
+    forget: &MlxBuffer,
+    gain: &MlxBuffer,
+    state: &mut [f32; W],
+    gains: &mut [f32; W],
+) -> Result<()> {
+    fn words<'a>(weight: &'a MlxBuffer, shape: &[usize]) -> Result<&'a [u16]> {
+        b(weight, shape)?;
+        Ok(bytemuck::cast_slice(
+            weight.as_logical_slice::<half::bf16>()?,
+        ))
+    }
+    let down = words(down, &[64, 2 * W])?;
+    let forget = words(forget, &[W, 64])?;
+    let gain = words(gain, &[W, 64])?;
+    let mut mid = [0.; 64];
+    ordered_row::<{ 2 * W }>(input, down, &mut mid);
+    ordered_row::<64>(&mid, forget, state);
+    ordered_row::<64>(&mid, gain, gains);
+    Ok(())
+}
+
 /// F32 `[rows,K]` × BF16 `[N,K]`ᵀ to F32 `[rows,N]`. Same 64-strided FMA
 /// and ordered reduction as the reference vector operation, with no BF16
 /// rounding at the output. Each input row is independent and must be live.
