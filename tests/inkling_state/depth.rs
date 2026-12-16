@@ -162,3 +162,48 @@ fn previous_pass_bank_and_restored_local_stream_feed_distinct_gates() {
         assert!(stream[3 * W..].iter().all(|x| *x == 0.))
     }
 }
+
+// Preserve all four final partials, including the half SIMD adjacent to an
+// odd column and the last partially occupied token tile. Rounding-sensitive inputs
+// and alternating signs distinguish a sequential sum or SIMD tree from
+// the declared vector reduction even when BF16 would mask a difference.
+#[test]
+fn ordered_projection_folds_and_ragged_tiles() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for (rows, n, k, name) in [
+        (1, 24, 2304, "inkling_state_project1"),
+        (96, 64, 4608, "inkling_state_project1"),
+        (4, 129, 2304, "inkling_state_project4"),
+        (11, 131, 2304, "inkling_state_project4"),
+        (31, 137, 3072, "inkling_state_project8"),
+        (96, 257, 64, "inkling_state_project8"),
+    ] {
+        let x = f(&d, &[rows, k], |i| ((i * 127 % 1031) as f32 - 515.) / 107.);
+        let w = bf(&d, &[n, k], |i| ((i * 73 % 1327) as f32 - 663.) / 917.);
+        let y = f(&d, &[rows, n], |_| f32::NAN);
+        let mut e = d.command_encoder().unwrap();
+        dispatch_ordered_projection(&mut e, &mut r, &d, &x, &w, &y).unwrap();
+        e.commit_and_wait().unwrap();
+        origin(&r, name);
+        for (row, xs) in fs(&x).chunks_exact(k).enumerate() {
+            for (col, ws) in bs(&w).chunks_exact(k).enumerate() {
+                let mut s = [0f32; 64];
+                for (i, (&a, &b)) in xs.iter().zip(ws).enumerate() {
+                    s[i % 64] = a.mul_add(b.to_f32(), s[i % 64]);
+                }
+                for size in [32, 16, 8, 4] {
+                    for j in 0..size {
+                        s[j] += s[j + size];
+                    }
+                }
+                let want = s[0] + s[1] + s[2] + s[3];
+                assert_eq!(
+                    fs(&y)[row * n + col].to_bits(),
+                    want.to_bits(),
+                    "{rows}x{n}x{k} row {row} col {col}"
+                );
+            }
+        }
+    }
+}
