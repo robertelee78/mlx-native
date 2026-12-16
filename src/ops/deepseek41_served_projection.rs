@@ -98,7 +98,7 @@ pub(super) fn project(
 
     let metal = device.metal_device();
     let kernel = match (packed, rows) {
-        (true, 5 | 6) if metal.name() == "Apple M5 Ultra" => MX_VERIFY,
+        (true, 4..=6) if metal.name() == "Apple M5 Ultra" => MX_VERIFY,
         (true, _) => MX_VECTOR,
         (false, _) => VECTOR,
     };
