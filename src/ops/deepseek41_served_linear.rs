@@ -26,17 +26,19 @@ const INPUT_MX: &str = "deepseek41_served_linear_input_mx";
 const INPUT_ONE: &str = "deepseek41_served_linear_input_mx_one";
 const QUERY_ONE: &str = "deepseek41_served_linear_query_mx_one";
 const OUTPUT_ONE: &str = "deepseek41_served_linear_output_mx_one";
-const QUERY_VERIFY: [&str; 4] = [
+const QUERY_VERIFY: [&str; 5] = [
     "deepseek41_served_linear_query_mx_two",
     "deepseek41_served_linear_query_mx_three",
     "deepseek41_served_linear_query_mx_four",
     "deepseek41_served_linear_query_mx_five",
+    "deepseek41_served_linear_query_mx_six",
 ];
-const OUTPUT_VERIFY: [&str; 4] = [
+const OUTPUT_VERIFY: [&str; 5] = [
     "deepseek41_served_linear_output_mx_two",
     "deepseek41_served_linear_output_mx_three",
     "deepseek41_served_linear_output_mx_four",
     "deepseek41_served_linear_output_mx_five",
+    "deepseek41_served_linear_output_mx_six",
 ];
 const ENGRAM_ONE: &str = "deepseek41_served_linear_engram_one";
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
@@ -304,16 +306,19 @@ fn project(
             "expected 1..=6 rows or up to 15 for rounded controls",
         ));
     }
-    // Short verification on Ultra benefits from eliminating unused row
-    // accumulators. At six rows the general kernel already uses all of them.
-    let stripe = |one, general, verify: &[&'static str; 4]| match rows {
-        1 => one,
-        2..=5 if device.metal_device().name() == "Apple M5 Ultra" => verify[rows - 2],
-        _ => general,
+    // At six rows, adjacent SIMD groups each compute three rows of the
+    // same columns, halving the number of columns per threadgroup.
+    let stripe = |one, general, verify: &[&'static str; 5], cols| match rows {
+        1 => (one, cols, 128),
+        2..=6 if device.metal_device().name() == "Apple M5 Ultra" => {
+            let columns = if rows == 6 { cols / 2 } else { cols };
+            (verify[rows - 2], columns, 128)
+        }
+        _ => (general, cols, 128),
     };
     let (name, columns, threads) = match (mode, k, n) {
-        (Decode, 1280, 32768) => (stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY), 8, 128),
-        (Decode, 8192, 5120) => (stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY), 4, 128),
+        (Decode, 1280, 32768) => stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY, 8),
+        (Decode, 8192, 5120) => stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY, 4),
         (Decode, 5120, 1280 | 512) => (if rows == 1 { INPUT_ONE } else { INPUT_MX }, 1, 640),
         (Decode, 6144, 25600) if rows == 1 => (ENGRAM_ONE, 2, 64),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
