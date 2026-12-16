@@ -307,22 +307,34 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     if (NV && Ordered && M == 1 && sf[0] >= 0x1p-24f && sf[0] <= 0x1p24f &&
             af[0] >= 0x1p-24f && af[0] <= 0x1p24f) {
         device const uchar *w = bank + (physical[0] * width + column) * bytes;
-        const uint group = lane / 16;
-        const uint shift = (lane & 8u) / 2;
+        // Each packed byte owns K lanes eight apart. Adjacent groups
+        // of eight lanes cover successive 16-wide scale blocks.
+        const uint group = lane / 8;
+        const uint sub = group * 16 + (lane & 7u);
         float result = 0;
         for (uint base = 0; base < p.k; base += 2048) {
-            float lo = 0, hi = 0;
+            float2 pair = 0;
             const uint end = min(base + 2048, p.k);
-            // NV blocks always contain both halves of a 64-wide step.
-            for (uint k = base + lane; k < end; k += 64) {
+            for (uint k = base + sub; k < end; k += 64) {
                 device const uchar *block = w + (k / 64) * 36;
-                device const uchar *pair = block + 4 + group * 8 + (lane & 7u);
-                const float w0 = ie_nv_normal(pair[0] >> shift, block[group], sf[0], bad);
-                const float w1 = ie_nv_normal(pair[16] >> shift, block[group + 2], sf[0], bad);
-                lo = fma(staged[k], w0, lo);
-                hi = fma(staged[k + 32], w1, hi);
+                const uint byte = block[4 + lane];
+                const uint scale = block[group];
+                bad |= scale >= 127;
+                const ushort2 code = ushort2(byte, byte >> 4);
+                const ushort2 bits = ((code & 7u) << 9u) | ((code & 8u) << 12u);
+                const float2 levels = float2(as_type<half2>(bits));
+                const float factor = float(as_type<half>(ushort((scale & 127u) << 7u)));
+                const float2 weight = (levels * factor) * (sf[0] * 0x1p22f);
+                pair = fma(float2(staged[k], staged[k+8]), weight, pair);
             }
-            result += ie_normal_sum(lo, hi);
+            pair += simd_shuffle_xor(pair, 16);
+            pair += simd_shuffle_xor(pair, 8);
+            float s = pair.x + pair.y;
+            s += simd_shuffle_xor(s, 4);
+            const float a = simd_shuffle(s, 1);
+            const float b = simd_shuffle(s, 2);
+            const float c = simd_shuffle(s, 3);
+            result += ((s + a) + b) + c;
         }
         if (simd_any(bad) && !lane) ie_error(status);
         if (!lane) out[hit * p.n + g.x] = ie_round(result, status);
