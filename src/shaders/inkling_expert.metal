@@ -299,6 +299,38 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         if (!lane) out[g.z * p.n + g.x] = ie_round(result, status);
         return;
     }
+    // In an ordinary MX block both scales are powers in [-47,47].
+    // E4M3 values are multiples of 2^-9 below 2^9 in magnitude, so
+    // products lie on a 2^-112 lattice and a 2304-term sum stays below
+    // 2^124. Retry the entire SIMD dot with gradual underflow if any
+    // block is outside these bounds; do not publish speculative faults.
+    if (!NV && Ordered && M == 1) {
+        device const uchar *w = bank + (physical[0] * width + column) * bytes;
+        const uint offset = input[0] * p.k;
+        bool retry = false, invalid = false;
+        float result = 0;
+        for (uint base = 0; base < p.k; base += 2048) {
+            float lo = 0, hi = 0;
+            const uint end = min(base + 2048, p.k);
+            for (uint k = base + lane; k < end; k += 32) {
+                device const uchar *block = w + (k / 32) * 33;
+                const uint sw = block[0], sx = scales[(offset + k) / 32];
+                const uint cw = block[1 + lane], cx = codes[offset + k];
+                retry |= sw - 80u > 94u || sx - 80u > 94u;
+                invalid |= (cw & 127u) == 127u || (cx & 127u) == 127u;
+                const float weight = ie_e4(cw) * as_type<float>(sw << 23);
+                const float x = ie_e4(cx) * as_type<float>(sx << 23);
+                if (k & 32u) hi = fma(x, weight, hi);
+                else lo = fma(x, weight, lo);
+            }
+            result += ie_ordered_sum(lo, hi);
+        }
+        if (!simd_any(retry)) {
+            if (simd_any(invalid) && !lane) ie_error(status);
+            if (!lane) out[g.z * p.n + g.x] = ie_round(result, status);
+            return;
+        }
+    }
     // Each SIMD32 lane owns two independent chains in an ordered chunk.
     // A final 32-wide half block leaves the other chain untouched.
     const uint chunk = Ordered ? 2048u : p.k;
