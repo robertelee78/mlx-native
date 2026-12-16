@@ -359,8 +359,15 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
                 const uint cw = block[1 + lane], cx = codes[offset + k];
                 retry |= sw - 80u > 94u || sx - 80u > 94u;
                 invalid |= (cw & 127u) == 127u || (cx & 127u) == 127u;
-                const float weight = ie_e4(cw) * as_type<float>(sw << 23);
-                const float x = ie_e4(cx) * as_type<float>(sx << 23);
+                // E4M3 exponent and fraction occupy the low four exponent
+                // and high three fraction bits of binary16. Its bias is
+                // eight higher, including at exponent zero. Widen before
+                // restoring the two powers of two; no half arithmetic.
+                const ushort2 code = ushort2(cw, cx);
+                const ushort2 bits = ((code & 127u) << 7u) | ((code & 128u) << 8u);
+                const float2 decoded = float2(as_type<half2>(bits));
+                const float weight = decoded.x * as_type<float>((sw + 8u) << 23);
+                const float x = decoded.y * as_type<float>((sx + 8u) << 23);
                 if (k & 32u) hi = fma(x, weight, hi);
                 else lo = fma(x, weight, lo);
             }
