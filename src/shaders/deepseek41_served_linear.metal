@@ -155,19 +155,34 @@ kernel void ds41_linear_input(
 
 // Join the column grid, not the weights: each scale plane immediately
 // follows that bank's codes. Preserve the original SIMD and serial folds.
-kernel void deepseek41_served_linear_pair_one(
+template<uint Rows>
+kernel void ds41_linear_pair(
         device const packed_float4 *x [[buffer(0)]],
         device const uchar *qa [[buffer(1)]], device const uchar *kv [[buffer(2)]],
         device float *raw [[buffer(3)]], uint col [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partial[1][20];
+    threadgroup float partial[Rows][20];
     const bool query = col < 1280;
-    const DS41ServedLinearDims dims = {1, query ? 1280u : 512u};
+    const DS41ServedLinearDims dims = {Rows, query ? 1280u : 512u};
     const uint offset = query ? 0 : 1280;
-    ds41_input_column<uchar, true, 1>(dims, x, query ? qa : kv, raw + offset,
-                                      col - offset, simd, lane, partial);
+    // Two contiguous planes, not interleaved rows.
+    ds41_input_column<uchar, true, Rows>(dims, x, query ? qa : kv, raw + offset * Rows,
+                                         col - offset, simd, lane, partial);
 }
+
+template [[host_name("deepseek41_served_linear_pair_one")]]
+kernel decltype(ds41_linear_pair<1>) ds41_linear_pair<1>;
+template [[host_name("deepseek41_served_linear_pair_two")]]
+kernel decltype(ds41_linear_pair<2>) ds41_linear_pair<2>;
+template [[host_name("deepseek41_served_linear_pair_three")]]
+kernel decltype(ds41_linear_pair<3>) ds41_linear_pair<3>;
+template [[host_name("deepseek41_served_linear_pair_four")]]
+kernel decltype(ds41_linear_pair<4>) ds41_linear_pair<4>;
+template [[host_name("deepseek41_served_linear_pair_five")]]
+kernel decltype(ds41_linear_pair<5>) ds41_linear_pair<5>;
+template [[host_name("deepseek41_served_linear_pair_six")]]
+kernel decltype(ds41_linear_pair<6>) ds41_linear_pair<6>;
 
 template [[host_name("deepseek41_served_linear_input")]]
 kernel void ds41_linear_input<packed_float4, true>(
@@ -403,6 +418,68 @@ kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 6>) ds41_linear_stripe
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 
+inline void ds41_store_query_pair(float acc, device const float *phases,
+                                  device bfloat *query, uint col, uint lane) {
+    const float x = ds41_linear_round(acc), y = simd_shuffle_xor(x, ushort(16));
+    if (lane == 0) {
+        const uint i = col % 512;
+        if (i >= 448) {
+            const float c = phases[i - 448], s = phases[i - 447];
+            query[col] = bfloat(fma(x, c, -y * s));
+            query[col + 1] = bfloat(fma(x, s, y * c));
+        } else {
+            query[col] = bfloat(x);
+            query[col + 1] = bfloat(y);
+        }
+    }
+}
+
+// One half-SIMD per Q-B column. At even widths distribute the rows
+// between two SIMD groups, without partitioning any reduction.
+template<uint Rows>
+kernel void ds41_verify_query(
+        device const packed_float4 *latent [[buffer(0)]],
+        device const float *phases [[buffer(1)]],
+        device const uint4 *bank [[buffer(2)]],
+        device bfloat *query [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint parts = Rows % 2 == 0 ? 2 : 1;
+    constexpr uint count = Rows / parts;
+    const uint col = ((group * 4 + simd) / parts) * 2 + lane / 16;
+    const uint first = (simd % parts) * count;
+    const device uchar *scales = reinterpret_cast<device const uchar *>(bank + 32768 * 80);
+    float acc[count] = {};
+    for (uint t = lane % 16; t < 80; t += 16) {
+        const uint4 words = bank[col * 80 + t];
+        const uint scale = scales[col * 40 + t / 2];
+        float4 weights[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            weights[j] = ds41_mx_unpack(as_type<uchar4>(words[j]), scale);
+        ds41_linear_accumulate<4, 1280>(latent + first * 320 + t * 4, weights, count, acc);
+    }
+    #pragma unroll
+    for (uint r = 0; r < count; ++r) {
+        float sum = acc[r];
+        for (ushort i = 8; i; i >>= 1) sum += simd_shuffle_xor(sum, i);
+        const uint row = first + r;
+        ds41_store_query_pair(sum, phases + row * 64, query + row * 32768, col, lane);
+    }
+}
+
+template [[host_name("deepseek41_served_verify_query_two")]]
+kernel decltype(ds41_verify_query<2>) ds41_verify_query<2>;
+template [[host_name("deepseek41_served_verify_query_three")]]
+kernel decltype(ds41_verify_query<3>) ds41_verify_query<3>;
+template [[host_name("deepseek41_served_verify_query_four")]]
+kernel decltype(ds41_verify_query<4>) ds41_verify_query<4>;
+template [[host_name("deepseek41_served_verify_query_five")]]
+kernel decltype(ds41_verify_query<5>) ds41_verify_query<5>;
+template [[host_name("deepseek41_served_verify_query_six")]]
+kernel decltype(ds41_verify_query<6>) ds41_verify_query<6>;
+
 inline void ds41_project_rotated_query(
         threadgroup const float4 *cache, device const float *phases,
         device const uint4 *bank, device bfloat *query,
@@ -432,18 +509,7 @@ inline void ds41_project_rotated_query(
             acc += part;
         }
         for (ushort i = 8; i; i >>= 1) acc += simd_shuffle_xor(acc, i);
-        const float x = ds41_linear_round(acc), y = simd_shuffle_xor(x, ushort(16));
-        if (lane == 0) {
-            const uint i = col % 512;
-            if (i >= 448) {
-                const float c = phases[i - 448], s = phases[i - 447];
-                query[col] = bfloat(fma(x, c, -y * s));
-                query[col + 1] = bfloat(fma(x, s, y * c));
-            } else {
-                query[col] = bfloat(x);
-                query[col + 1] = bfloat(y);
-            }
-        }
+        ds41_store_query_pair(acc, phases, query, col, lane);
     }
 }
 
@@ -463,16 +529,19 @@ kernel void ds41_linear_heads_one(
         device atomic_uint *invalid [[buffer(8)]],
         constant DeepSeek41ActivationQuantParams &params [[buffer(9)]],
         constant float &eps [[buffer(10)]],
-        uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],
+        uint2 loc [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
         uint lane [[thread_index_in_simdgroup]],
         uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint threads = 256;
     const uint tid = sg * 32 + lane;
+    const uint group = loc.x, row = loc.y;
+    phases += row * 64;
     threadgroup float sums[16];
     threadgroup float4 cache[320];
     if (group == 0) {
         // KV uses the strided norm: 16 ordered partials of 32 values.
-        const device float *kv = raw + 1280;
+        const device float *kv = raw + params.rows * 1280 + row * 512;
+        window += row * 512;
         for (uint i = tid; i < 512; i += threads) {
             const float x = kv[i];
             const float sum = simd_sum(fma(x, x, 0.0f));
@@ -502,6 +571,8 @@ kernel void ds41_linear_heads_one(
         return;
     }
     // Q-A norm: five SIMD groups of eight consecutive values per lane.
+    raw += row * 1280;
+    latent += row * 320;
     if (tid < 160) {
         float ss = 0;
         for (uint i = 0; i < 8; ++i) {
@@ -529,7 +600,7 @@ kernel void ds41_linear_heads_one(
     if (!project) return;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    ds41_project_rotated_query(cache, phases, bank, query, group - 1, groups - 1, lane, tid);
+    ds41_project_rotated_query(cache, phases, bank, query, group - 1, grid.x - 1, lane, tid);
 }
 
 template [[host_name("deepseek41_served_linear_heads_one")]]

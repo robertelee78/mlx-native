@@ -49,7 +49,21 @@ const OUTPUT_VERIFY: [&str; 5] = [
 ];
 const ENGRAM_ONE: &str = "deepseek41_served_linear_engram_one";
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
-const PAIR_ONE: &str = "deepseek41_served_linear_pair_one";
+const PAIR: [&str; 6] = [
+    "deepseek41_served_linear_pair_one",
+    "deepseek41_served_linear_pair_two",
+    "deepseek41_served_linear_pair_three",
+    "deepseek41_served_linear_pair_four",
+    "deepseek41_served_linear_pair_five",
+    "deepseek41_served_linear_pair_six",
+];
+const ROTATED_VERIFY: [&str; 5] = [
+    "deepseek41_served_verify_query_two",
+    "deepseek41_served_verify_query_three",
+    "deepseek41_served_verify_query_four",
+    "deepseek41_served_verify_query_five",
+    "deepseek41_served_verify_query_six",
+];
 const HEADS_ONE: &str = "deepseek41_served_linear_heads_one";
 const EARLY_LATENT: &str = "deepseek41_served_early_latent";
 const ROTATED_QUERY: &str = "deepseek41_served_rotated_query";
@@ -66,7 +80,9 @@ pub fn register(registry: &mut KernelRegistry) {
         .into_iter()
         .chain(INPUT_VERIFY)
         .chain(QUERY_VERIFY)
-        .chain(OUTPUT_VERIFY);
+        .chain(OUTPUT_VERIFY)
+        .chain(PAIR)
+        .chain(ROTATED_VERIFY);
     for name in linear.chain([
         CONTROL,
         WIDE_CONTROL,
@@ -83,7 +99,6 @@ pub fn register(registry: &mut KernelRegistry) {
         OUTPUT_ONE,
         ENGRAM_ONE,
         OUTPUT_EXPAND,
-        PAIR_ONE,
         HEADS_ONE,
         EARLY_LATENT,
         ROTATED_QUERY,
