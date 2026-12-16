@@ -71,6 +71,12 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
             _ if verify => 6,
             _ => 5,
         };
+        let engram = (k == 6144).then(|| {
+            DeepSeek41DecodeWeights::try_pack(&mut registry, &device, &w)
+                .unwrap()
+                .unwrap()
+                .1
+        });
         for m in 1..=max_rows {
             let mut x = matrix(&device, DType::F32, m, k);
             let mut y = matrix(&device, DType::F32, m, n);
@@ -92,25 +98,21 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
             dispatch_deepseek41_served_qmv(&mut encoder, &mut registry, &device, &x, &w, &y)
                 .unwrap();
             encoder.commit_and_wait().unwrap();
-            if (m, k, n) == (1, 6144, 25600) {
-                let (_, packed) = DeepSeek41DecodeWeights::try_pack(&mut registry, &device, &w)
-                    .unwrap()
-                    .unwrap();
-                let result = matrix(&device, DType::F32, 1, n);
+            if let Some(packed) = &engram {
+                let mut result = matrix(&device, DType::F32, m, n);
+                result.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
                 let mut encoder = device.command_encoder().unwrap();
-                let two = matrix(&device, DType::F32, 2, k);
-                let output = matrix(&device, DType::F32, 2, n);
-                assert!(packed
-                    .dispatch(&mut encoder, &mut registry, &device, &two, &output)
-                    .is_err());
-                packed
-                    .dispatch(&mut encoder, &mut registry, &device, &x, &result)
-                    .unwrap();
-                encoder.commit_and_wait().unwrap();
-                assert_eq!(
-                    y.as_slice::<u32>().unwrap(),
-                    result.as_slice::<u32>().unwrap()
-                );
+                let dispatch = packed.dispatch(&mut encoder, &mut registry, &device, &x, &result);
+                if m == 1 || device.name() == "Apple M5 Ultra" {
+                    dispatch.unwrap();
+                    encoder.commit_and_wait().unwrap();
+                    assert_eq!(
+                        y.as_slice::<u32>().unwrap(),
+                        result.as_slice::<u32>().unwrap()
+                    );
+                } else {
+                    assert!(dispatch.is_err());
+                }
             }
             for (r, row) in y.as_slice::<f32>().unwrap().chunks_exact(n).enumerate() {
                 let unit = (1 << r) as f32;
@@ -140,7 +142,14 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
                 }
             }
         }
-        if (k, n) == (6144, 25600) {
+        if let Some(packed) = engram {
+            let mut encoder = device.command_encoder().unwrap();
+            let input = matrix(&device, DType::F32, 7, k);
+            let output = matrix(&device, DType::F32, 7, n);
+            assert!(packed
+                .dispatch(&mut encoder, &mut registry, &device, &input, &output)
+                .is_err());
+            drop(packed);
             w.as_mut_slice::<f32>().unwrap()[k * n - 1] = f32::from_bits(0x3f80_0001);
             assert!(
                 DeepSeek41DecodeWeights::try_pack(&mut registry, &device, &w)

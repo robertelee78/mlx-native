@@ -253,6 +253,33 @@ pub fn dispatch_served_hc_split_one(
     comb: &MlxBuffer,
     ffn: bool,
 ) -> Result<()> {
+    dispatch_served_hc_split_tracked(
+        session, registry, device, mixes, scale, base, pre, post, comb, 1, ffn,
+    )
+}
+
+/// Split 1..=6 target rows. Only independent projections may overlap the
+/// split. Track every dependent read or reuse with `barrier_between`, or
+/// fence the session before untracked access.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_split_tracked(
+    session: &mut GraphSession<'_>,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    mixes: &MlxBuffer,
+    scale: &MlxBuffer,
+    base: &MlxBuffer,
+    pre: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    rows: u32,
+    ffn: bool,
+) -> Result<()> {
+    if !(1..=6).contains(&rows) {
+        return Err(MlxError::InvalidArgument(
+            "expected 1..=6 HC split rows".into(),
+        ));
+    }
     let kernel = if ffn {
         DECODE_SPLIT
     } else {
@@ -270,7 +297,7 @@ pub fn dispatch_served_hc_split_one(
         pre,
         post,
         comb,
-        1,
+        rows,
     )
 }
 

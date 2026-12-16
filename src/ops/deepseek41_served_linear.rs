@@ -47,7 +47,14 @@ const OUTPUT_VERIFY: [&str; 5] = [
     "deepseek41_served_linear_output_mx_five",
     "deepseek41_served_linear_output_mx_six",
 ];
-const ENGRAM_ONE: &str = "deepseek41_served_linear_engram_one";
+const ENGRAM: [&str; 6] = [
+    "deepseek41_served_linear_engram_one",
+    "deepseek41_served_linear_engram_two",
+    "deepseek41_served_linear_engram_three",
+    "deepseek41_served_linear_engram_four",
+    "deepseek41_served_linear_engram_five",
+    "deepseek41_served_linear_engram_six",
+];
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
 const PAIR: [&str; 6] = [
     "deepseek41_served_linear_pair_one",
@@ -81,6 +88,7 @@ pub fn register(registry: &mut KernelRegistry) {
         .chain(INPUT_VERIFY)
         .chain(QUERY_VERIFY)
         .chain(OUTPUT_VERIFY)
+        .chain(ENGRAM)
         .chain(PAIR)
         .chain(ROTATED_VERIFY);
     for name in linear.chain([
@@ -97,7 +105,6 @@ pub fn register(registry: &mut KernelRegistry) {
         INPUT_ONE,
         QUERY_ONE,
         OUTPUT_ONE,
-        ENGRAM_ONE,
         OUTPUT_EXPAND,
         HEADS_ONE,
         EARLY_LATENT,
@@ -208,7 +215,7 @@ impl DeepSeek41DecodeWeights {
 
     /// Same arithmetic and ordering as the corresponding BF16 linear or
     /// grouped projection. Grouped O-A consumes all 64 heads per row.
-    /// Engram KV accepts only one row; use the wide copy for other widths.
+    /// Engram KV accepts one row, or up to six on M5 Ultra.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
@@ -353,7 +360,7 @@ fn project(
         (Decode, 1280, 32768) => stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY, 8),
         (Decode, 8192, 5120) => stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY, 4),
         (Decode, 5120, 1280 | 512) => (fixed(INPUT_ONE, INPUT_MX, &INPUT_VERIFY), 1, 640),
-        (Decode, 6144, 25600) if rows == 1 => (ENGRAM_ONE, 2, 64),
+        (Decode, 6144, 25600) if rows == 1 || fixed_verify => (ENGRAM[rows - 1], 2, 64),
         (Control(true), 5120, 32) if wide_control => (WIDE_CONTROL, 1, 32),
         (Control(true), 5120, 512) if wide_control => (WIDE_CONTROL, 2, 32),
         (Control(true), 5120, 32 | 512) => (CONTROL, 1, 640),

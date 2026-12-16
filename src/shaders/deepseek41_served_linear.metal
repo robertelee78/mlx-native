@@ -200,8 +200,9 @@ kernel void ds41_linear_input<packed_ushort4, false>(
     device const packed_ushort4 *, device float *, uint, uint, uint);
 
 // Match the singleton QMV fold: eight consecutive FMAs per lane and
-// 256 elements per step. Each fragment shares one 32-weight scale.
-kernel void deepseek41_served_linear_engram_one(
+// 256 elements per step. Decode each scaled fragment once for all rows.
+template<uint Rows>
+kernel void ds41_linear_engram(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
         device const uchar *w [[buffer(2)]],
@@ -211,18 +212,34 @@ kernel void deepseek41_served_linear_engram_one(
         uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint width = 6144;
     const uint col = group * 2 + simd;
-    float sum[1] = {};
+    float sum[Rows] = {};
     for (uint k = lane * 8; k < width; k += 256) {
         const uint i = col * width + k;
         const uint2 pair = *reinterpret_cast<device const uint2 *>(w + i);
         const uint scale = w[dims.columns * width + i / 32];
         const float4 weights[2] = {ds41_mx_unpack(as_type<uchar4>(pair.x), scale),
                                    ds41_mx_unpack(as_type<uchar4>(pair.y), scale)};
-        ds41_linear_accumulate<2, width>(x + k / 4, weights, 1, sum);
+        ds41_linear_accumulate<2, width>(x + k / 4, weights, Rows, sum);
     }
-    const float result = simd_sum(sum[0]);
-    if (lane == 0) out[col] = float(bfloat(result));
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        const float result = simd_sum(sum[r]);
+        if (lane == 0) out[r * dims.columns + col] = float(bfloat(result));
+    }
 }
+
+template [[host_name("deepseek41_served_linear_engram_one")]]
+kernel decltype(ds41_linear_engram<1>) ds41_linear_engram<1>;
+template [[host_name("deepseek41_served_linear_engram_two")]]
+kernel decltype(ds41_linear_engram<2>) ds41_linear_engram<2>;
+template [[host_name("deepseek41_served_linear_engram_three")]]
+kernel decltype(ds41_linear_engram<3>) ds41_linear_engram<3>;
+template [[host_name("deepseek41_served_linear_engram_four")]]
+kernel decltype(ds41_linear_engram<4>) ds41_linear_engram<4>;
+template [[host_name("deepseek41_served_linear_engram_five")]]
+kernel decltype(ds41_linear_engram<5>) ds41_linear_engram<5>;
+template [[host_name("deepseek41_served_linear_engram_six")]]
+kernel decltype(ds41_linear_engram<6>) ds41_linear_engram<6>;
 
 // Outside the fused decode block, each lane accumulates eight dot4s
 // before adding to the running sum. The tiny index projection gets a
