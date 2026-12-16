@@ -188,7 +188,9 @@ fn exact_grouped_pack_preserves_head_order_at_all_verify_widths() {
     for name in [
         "deepseek41_served_linear_pack_grouped",
         "deepseek41_served_projection_mx_vector",
+        "deepseek41_served_projection_mx_verify",
     ] {
+        reg.get_pipeline(name, d.metal_device()).unwrap();
         assert!(reg.pipeline_identity(name).unwrap().precise_fp32_math);
     }
     w.as_logical_mut_slice::<bf16>().unwrap()[8192 * 4096 - 1] = bf16::from_f32(1.0625);
