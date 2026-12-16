@@ -238,8 +238,11 @@ fn proposal_preserves_rank_order_suffix_and_invalid_sentinel() {
     }
     run(seed, 31, -0., 0., 31);
     run(seed, 32, -4., -3., seed);
+    run(seed, 32, f32::MIN, f32::MAX, seed);
+    run(seed, 32, f32::MAX, f32::MAX, 32);
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         run(seed, 0, 512., bad, u32::MAX);
+        run(seed, 32, bad, f32::MAX, u32::MAX);
     }
     // Invalid predecessors gather zeros, leaving the bad ID for host validation.
     run(u32::MAX, 0, 0., 0.5, seed);
