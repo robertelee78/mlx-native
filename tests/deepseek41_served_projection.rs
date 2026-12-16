@@ -165,7 +165,11 @@ fn exact_grouped_pack_preserves_head_order_at_all_verify_widths() {
         .unwrap()
         .unwrap();
     for rows in 1..=6 {
-        let mut x = buffer(&d, DType::F32, &[rows, INPUT]);
+        // Only the private packed bank has guaranteed vector alignment.
+        let mut x = buffer(&d, DType::F32, &[rows * INPUT + 1])
+            .slice_view(4, rows * INPUT)
+            .with_shape(vec![rows, INPUT])
+            .unwrap();
         for (i, v) in x
             .as_logical_mut_slice::<f32>()
             .unwrap()
