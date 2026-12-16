@@ -317,6 +317,9 @@ impl Case {
             (true, false, false) => "inkling_expert_mxfp8_ordered_mm",
         };
         origin(r, name);
+        self.check_values(name, ordered);
+    }
+    fn check_values(&self, name: &str, ordered: bool) {
         assert_eq!(u(&self.status), &[0], "{name}");
         let oracle = if ordered {
             Source::ordered_dot
@@ -386,6 +389,71 @@ fn packed_matrices_decode_four_lane_verify_and_prefill() {
                 e.commit_and_wait().unwrap();
                 case.check(&r, false);
             }
+        }
+    }
+}
+
+#[test]
+fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    const ROWS: usize = 10;
+    let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
+    let pairs = alloc(&d, DType::F32, &[ROWS * 8, N / 2]);
+    for (k, split) in [(N, true), (N, false), (N / 2, false)] {
+        let mut case = Case::new(&d, true, k, split, 5, &[5, 5], 8);
+        for (i, factor) in [f32::from_bits(0x40000), 0.0, 2f32.powi(-25), 2f32.powi(-24)]
+            .into_iter()
+            .enumerate()
+        {
+            case.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap()[i] = factor;
+            case.inputs[i].factor = factor;
+        }
+        let project = |c: &Case, batch: Batch, r: &mut KernelRegistry, e: &mut CommandEncoder| {
+            let bank = c.first.packed();
+            let projection = match &c.up {
+                Some(up) => Projection::W13Split {
+                    gate: bank,
+                    up: up.packed(),
+                },
+                None if k == N => Projection::W13(bank),
+                None => Projection::W2(bank),
+            };
+            batch.dispatch_grouped_project(
+                e,
+                r,
+                &d,
+                projection,
+                &BANK,
+                &c.ids,
+                Activation {
+                    codes: &c.codes,
+                    scales: &c.scales,
+                    outer: c.outer.as_ref(),
+                },
+                &c.out,
+                &c.status,
+                GroupedScratch {
+                    map: &map,
+                    pairs: &pairs,
+                },
+            )
+        };
+        let mut e = d.command_encoder().unwrap();
+        assert!(project(&case, Batch::new(5, &[4, 5]).unwrap(), &mut r, &mut e).is_err());
+        project(&case, case.batch, &mut r, &mut e).unwrap();
+        e.commit_and_wait().unwrap();
+        origin(&r, "inkling_expert_nvfp4_gather");
+        origin(&r, "inkling_expert_nvfp4_grouped");
+        case.check_values("grouped NV", true);
+        // A malformed expert cannot index the bank or produce a clean status.
+        for id in [u(&case.ids)[1], 128, 82] {
+            case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+            case.ids.as_mut_slice::<u32>().unwrap()[0] = id;
+            let mut e = d.command_encoder().unwrap();
+            project(&case, case.batch, &mut r, &mut e).unwrap();
+            e.commit_and_wait().unwrap();
+            assert_ne!(u(&case.status)[0], 0, "accepted invalid route {id}");
         }
     }
 }

@@ -230,6 +230,31 @@ inline float ie_normal_sum(float lo, float hi) {
     return ((s + a) + b) + c;
 }
 
+// Paired lanes hold K positions eight apart. Preserve the same K tree
+// for a single staged activation and for a tile of grouped expert hits.
+inline float2 ie_weight_pair(device const uchar *block, uint lane, float outer,
+        thread bool &bad) {
+    const uint byte = block[4 + lane];
+    const uint scale = block[lane / 8];
+    bad |= scale >= 127;
+    const ushort2 code = ushort2(byte, byte >> 4);
+    const ushort2 bits = ((code & 7u) << 9u) | ((code & 8u) << 12u);
+    const float2 levels = float2(as_type<half2>(bits));
+    const float factor = float(as_type<half>(ushort((scale & 127u) << 7u)));
+    return (levels * factor) * (outer * 0x1p22f);
+}
+
+inline float ie_pair_sum(float2 v) {
+    v += simd_shuffle_xor(v, 16);
+    v += simd_shuffle_xor(v, 8);
+    float s = v.x + v.y;
+    s += simd_shuffle_xor(s, 4);
+    const float a = simd_shuffle(s, 1);
+    const float b = simd_shuffle(s, 2);
+    const float c = simd_shuffle(s, 3);
+    return ((s + a) + b) + c;
+}
+
 // One SIMD group per output channel and sorted slot. Unordered tiles reuse
 // the decoded weight across equal expert hits without requiring that rows
 // agree on routing. The tile can cross lane boundaries and end in padding.
@@ -317,24 +342,10 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
             const uint end = min(base + 2048, p.k);
             for (uint k = base + sub; k < end; k += 64) {
                 device const uchar *block = w + (k / 64) * 36;
-                const uint byte = block[4 + lane];
-                const uint scale = block[group];
-                bad |= scale >= 127;
-                const ushort2 code = ushort2(byte, byte >> 4);
-                const ushort2 bits = ((code & 7u) << 9u) | ((code & 8u) << 12u);
-                const float2 levels = float2(as_type<half2>(bits));
-                const float factor = float(as_type<half>(ushort((scale & 127u) << 7u)));
-                const float2 weight = (levels * factor) * (sf[0] * 0x1p22f);
-                pair = fma(float2(staged[k], staged[k+8]), weight, pair);
+                const float2 weight = ie_weight_pair(block, lane, sf[0], bad);
+                pair = fma(float2(staged[k], staged[k + 8]), weight, pair);
             }
-            pair += simd_shuffle_xor(pair, 16);
-            pair += simd_shuffle_xor(pair, 8);
-            float s = pair.x + pair.y;
-            s += simd_shuffle_xor(s, 4);
-            const float a = simd_shuffle(s, 1);
-            const float b = simd_shuffle(s, 2);
-            const float c = simd_shuffle(s, 3);
-            result += ((s + a) + b) + c;
+            result += ie_pair_sum(pair);
         }
         if (simd_any(bad) && !lane) ie_error(status);
         if (!lane) out[hit * p.n + g.x] = ie_round(result, status);
@@ -449,6 +460,166 @@ IE_PROJECT(inkling_expert_nvfp4_ordered_mv, true, 1, true, true)
 IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 1, true, false)
 IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true, true)
 IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 1, true, false)
+
+// Compact logical-expert tiles for fully active ordered NV W13/W2 batches.
+// One entry per four hits, at most one per hit. Destinations are slots
+// in logical-id order; retain the original score-order IDs for reduction.
+struct InkHits { uint bank, count, dst[4]; };
+struct InkMap { uint size; InkHits tiles[1024]; };
+
+kernel void inkling_expert_nvfp4_gather(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const float *outer [[buffer(4)]], device const uint *ids [[buffer(9)]],
+        device InkMap &map [[buffer(11)]], device packed_float2 *prepared [[buffer(12)]],
+        uint2 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup uchar rank[128][128];
+    threadgroup uint start[128];
+    if (g.y != 0) {
+        // Decode each unique source row once, not once per hit or column.
+        // Pair the two K positions sharing a byte in the weight bank.
+        const uint j = g.x * 128 + i;
+        if (j >= p.k / 2) return;
+        const uint row = g.y - 1;
+        const uint at = row * p.k + (j / 8) * 16 + (j & 7u);
+        const uint scale = scales[at / 16];
+        const uint shift = (at & 1u) * 4;
+        const float factor = outer[row];
+        bool bad = !ie_factor(factor);
+        const float x = ie_nv(codes[at / 2] >> shift, scale, factor, bad);
+        const float y = ie_nv(codes[at / 2 + 4] >> shift, scale, factor, bad);
+        prepared[row * (p.k / 2) + j] = packed_float2(x, y);
+        if (bad) ie_error(status);
+        return;
+    }
+    if (g.x != 0) return;
+    for (uint id = 0; id < 128; ++id) rank[id][i] = 0;
+    if (i < p.rows) {
+        device const uint *row = ids + i * 8;
+        for (uint j = 0; j < 8; ++j) {
+            const uint id = row[j];
+            if (id >= 128 || p.bank[id] >= p.experts || rank[id][i]) {
+                ie_error(status);
+                continue;
+            }
+            uint slot = 0;
+            for (uint k = 0; k < 8; ++k) slot += uint(row[k] < id);
+            rank[id][i] = uchar(slot + 1);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint count = 0;
+    for (uint j = 0; j < p.rows; ++j) count += uint(rank[i][j] != 0);
+    start[i] = (count + 3) / 4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i == 0) {
+        uint total = 0;
+        for (uint j = 0; j < 128; ++j) {
+            const uint n = start[j];
+            start[j] = total;
+            total += n;
+        }
+        map.size = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n = 0;
+    for (uint j = 0; j < p.rows; ++j) {
+        const uint one = rank[i][j];
+        if (!one) continue;
+        device InkHits &tile = map.tiles[start[i] + n / 4];
+        if (n % 4 == 0) {
+            tile.bank = p.bank[i];
+            tile.count = min(4u, count - n);
+        }
+        tile.dst[n % 4] = j * 8 + one - 1;
+        ++n;
+    }
+}
+
+// Outside the normal lattice, evaluate each dot in original K order,
+// including gradual underflow and cancellation at every fold.
+inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
+        device const packed_float2 *x, uint lane, thread bool &bad) {
+    float result = 0;
+    for (uint base = 0; base < k; base += 2048) {
+        float lo = 0, hi = 0;
+        const uint end = min(base + 2048, k);
+        for (uint i = base + lane; i < end; i += 32) {
+            device const uchar *block = w + (i / 64) * 36;
+            const uint sub = ((i / 16) & 3u) * 8 + (i & 7u);
+            const uint code = block[4 + sub] >> ((i & 8u) / 2);
+            const float weight = ie_nv(code, block[sub / 8], factor, bad);
+            const float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
+            if (i & 32u) hi = ie_ordered_mac(value, weight, hi);
+            else lo = ie_ordered_mac(value, weight, lo);
+        }
+        result = ie_add(result, ie_ordered_sum(lo, hi));
+    }
+    return result;
+}
+
+kernel void inkling_expert_nvfp4_grouped(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
+        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
+        device const InkMap &map [[buffer(11)]], device const packed_float2 *prepared [[buffer(12)]],
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (g.y >= map.size) return;
+    device const InkHits &tile = map.tiles[g.y];
+    const uint width = p.split ? p.n / 2 : p.n;
+    device const uchar *bank[4];
+    float sf[4];
+    uint offset[4];
+    bool bad = false, normal = true;
+    for (uint i = 0; i < 4; ++i) {
+        const uint col = g.x * 4 + i;
+        const bool upper = p.split && (col & 1u);
+        bank[i] = (upper ? up : weights) +
+            (tile.bank * width + (p.split ? col / 2 : col)) * (p.k / 64) * 36;
+        sf[i] = (upper ? up_factors : factors)[tile.bank];
+        bad |= !ie_factor(sf[i]);
+        // Pad only in registers, reusing a valid row. No padded writes.
+        const uint dst = tile.dst[i < tile.count ? i : 0];
+        const uint row = p.slotted ? dst : dst / 8;
+        offset[i] = row * (p.k / 2);
+        normal &= sf[i] >= 0x1p-24f && sf[i] <= 0x1p24f &&
+                  outer[row] >= 0x1p-24f && outer[row] <= 0x1p24f;
+    }
+    if (!normal) {
+        for (uint j = 0; j < tile.count; ++j) {
+            for (uint c = 0; c < 4; ++c) {
+                const float y = ie_unbounded_dot(p.k, bank[c], sf[c], prepared + offset[j], lane, bad);
+                if (!lane) out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(y, status);
+            }
+        }
+        if (simd_any(bad) && !lane) ie_error(status);
+        return;
+    }
+    // A SIMD owns a 4-hit by 4-column block. Reuse both operands across
+    // four independent paired accumulators. Do not reassociate the fold.
+    float result[16] = {};
+    for (uint base = 0; base < p.k / 64; base += 32) {
+        float2 accum[16] = {};
+        const uint end = min(base + 32, p.k / 64);
+        for (uint b = base; b < end; ++b) {
+            float2 weight[4];
+            for (uint c = 0; c < 4; ++c) {
+                weight[c] = ie_weight_pair(bank[c] + b * 36, lane, sf[c], bad);
+            }
+            for (uint j = 0; j < 4; ++j) {
+                const float2 x = float2(prepared[offset[j] + b * 32 + lane]);
+                for (uint c = 0; c < 4; ++c)
+                    accum[j * 4 + c] = fma(x, weight[c], accum[j * 4 + c]);
+            }
+        }
+        for (uint j = 0; j < 16; ++j) result[j] += ie_pair_sum(accum[j]);
+    }
+    if (simd_any(bad) && !lane) ie_error(status);
+    if (!lane) for (uint j = 0; j < tile.count; ++j)
+        for (uint c = 0; c < 4; ++c)
+            out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);
+}
 
 inline float ie_cap(float x, uint cap) {
     const uint a = ie_mag(x), e = a >> 23;

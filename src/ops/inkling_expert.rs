@@ -28,6 +28,8 @@ const NV_ORDERED_MV: &str = "inkling_expert_nvfp4_ordered_mv";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
+const NV_GATHER: &str = "inkling_expert_nvfp4_gather";
+const NV_GROUPED: &str = "inkling_expert_nvfp4_grouped";
 const SWIGLU: &str = "inkling_expert_swiglu";
 const REDUCE: &str = "inkling_expert_reduce";
 pub(crate) const KERNELS: &[&str] = &[
@@ -41,6 +43,8 @@ pub(crate) const KERNELS: &[&str] = &[
     NV_ORDERED_MM,
     MX_ORDERED_MV,
     MX_ORDERED_MM,
+    NV_GATHER,
+    NV_GROUPED,
     SWIGLU,
     REDUCE,
 ];
@@ -54,6 +58,20 @@ pub struct Activation<'a> {
     pub codes: &'a MlxBuffer,
     pub scales: &'a MlxBuffer,
     pub outer: Option<&'a MlxBuffer>,
+}
+
+/// Reusable storage for a fully active top-eight NV W13 or W2 projection.
+/// One workspace can serve both projections in order, never concurrently.
+#[derive(Clone, Copy)]
+pub struct GroupedScratch<'a> {
+    /// U32[MAP_WORDS]: tile count plus up to 1024 (bank, count, four slots) entries.
+    pub map: &'a MlxBuffer,
+    /// F32[R*8,1152]: decoded activations in the weight byte's K-pair order.
+    pub pairs: &'a MlxBuffer,
+}
+
+impl GroupedScratch<'_> {
+    pub const MAP_WORDS: usize = 1 + 1024 * 6;
 }
 
 /// Physical bank `U8[P,N,row_bytes]`, including the expert axis when P=1.
@@ -183,7 +201,7 @@ fn encode(
     if e.device_registry_id() != device {
         return Err(invalid("encoder device mismatch"));
     }
-    let mut bindings: [_; 11] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[0; 4])));
+    let mut bindings: [_; 13] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[0; 4])));
     bindings[0].1 = KernelArg::Bytes(bytemuck::bytes_of(p));
     bindings[1].1 = KernelArg::Buffer(status.buffer);
     let check_device = |a: &Arg<'_>| {
@@ -227,10 +245,15 @@ fn encode(
         };
         e.set_pending_buffer_ranges(ranges(false), ranges(true));
     }
-    // One ordered NV group shares a decoded row activation across up
-    // to sixteen output channels. All other kernels still use one SIMD.
+    // One ordered NV row group shares an activation across up to sixteen
+    // output channels. The gather uses one thread per possible expert.
     let mut grid = grid;
-    let groups = if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM) {
+    let groups = if name == NV_GATHER {
+        if pipeline.max_total_threads_per_threadgroup() < 128 {
+            return Err(invalid("expert gather requires 128 threads"));
+        }
+        4
+    } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM) {
         let n = grid
             .width
             .min(16)
@@ -387,7 +410,7 @@ impl Batch {
         status: &MlxBuffer,
     ) -> Result<()> {
         self.project(
-            e, r, d, projection, expert_ids, routing, activation, out, status, false,
+            e, r, d, projection, expert_ids, routing, activation, out, status, false, None,
         )
     }
 
@@ -417,7 +440,40 @@ impl Batch {
         status: &MlxBuffer,
     ) -> Result<()> {
         self.project(
-            e, r, d, projection, expert_ids, routing, activation, out, status, true,
+            e, r, d, projection, expert_ids, routing, activation, out, status, true, None,
+        )
+    }
+
+    /// Same ordered dot and slot layout as [`Self::dispatch_ordered_project`].
+    /// Gather up to four hits of one expert and process four columns per SIMD.
+    /// Requires fully active NV W13/W2, top eight IDs and at most 128 rows.
+    /// Retain both scratch buffers through completion like every output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_grouped_project(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        projection: Projection<'_>,
+        expert_ids: &[u32],
+        ids: &MlxBuffer,
+        activation: Activation<'_>,
+        out: &MlxBuffer,
+        status: &MlxBuffer,
+        scratch: GroupedScratch<'_>,
+    ) -> Result<()> {
+        self.project(
+            e,
+            r,
+            d,
+            projection,
+            expert_ids,
+            Routing::Top8(ids),
+            activation,
+            out,
+            status,
+            true,
+            Some(scratch),
         )
     }
 
@@ -434,6 +490,7 @@ impl Batch {
         out: &MlxBuffer,
         status: &MlxBuffer,
         ordered: bool,
+        grouped: Option<GroupedScratch<'_>>,
     ) -> Result<()> {
         let (bank, up) = match projection {
             Projection::Linear(x) | Projection::W13(x) | Projection::W2(x) => (x, None),
@@ -507,6 +564,69 @@ impl Batch {
             (true, false, true) => MX_ORDERED_MV,
             (true, false, false) => MX_ORDERED_MM,
         };
+        let mut args = [
+            Some(arg(activation.codes, DType::U8, &[a, width], false)?),
+            Some(arg(
+                activation.scales,
+                DType::U8,
+                &[a, k / if nv { 16 } else { 32 }],
+                false,
+            )?),
+            activation
+                .outer
+                .map(|x| arg(x, DType::F32, &[a], false))
+                .transpose()?,
+            Some(w),
+            factor,
+            w_up,
+            factor_up,
+            ids,
+            Some(arg(out, DType::BF16, &[rows * slots, n], true)?),
+            None,
+            None,
+        ];
+        if let Some(scratch) = grouped {
+            if !nv
+                || matches!(projection, Projection::Linear(_))
+                || rows > 128
+                || self.valid.iter().sum::<u32>() != self.rows
+            {
+                return Err(invalid(
+                    "grouped projection requires 1..=128 fully active NV W13/W2 rows",
+                ));
+            }
+            let mut map = arg(scratch.map, DType::U32, &[GroupedScratch::MAP_WORDS], true)?;
+            let mut pairs = arg(scratch.pairs, DType::F32, &[rows * 8, 1152], true)?;
+            args[9] = Some(map);
+            args[10] = Some(pairs);
+            // Validate the whole chain for mutable aliases before the first dispatch.
+            encode(
+                e,
+                r,
+                d,
+                NV_GATHER,
+                &p,
+                status,
+                &args,
+                MTLSize::new(k.div_ceil(256) as u64, (1 + a) as u64, 1),
+            )?;
+            map.write = false;
+            pairs.write = false;
+            args[9] = Some(map);
+            args[10] = Some(pairs);
+            // Sum ceil(hits[e]/4) <= floor((8R + 3*128)/4), also <= 8R.
+            let tiles = (rows * 8).min((rows * 8 + 3 * 128) / 4);
+            return encode(
+                e,
+                r,
+                d,
+                NV_GROUPED,
+                &p,
+                status,
+                &args,
+                MTLSize::new((n / 4) as u64, tiles as u64, 1),
+            );
+        }
         encode(
             e,
             r,
@@ -514,25 +634,7 @@ impl Batch {
             name,
             &p,
             status,
-            &[
-                Some(arg(activation.codes, DType::U8, &[a, width], false)?),
-                Some(arg(
-                    activation.scales,
-                    DType::U8,
-                    &[a, k / if nv { 16 } else { 32 }],
-                    false,
-                )?),
-                activation
-                    .outer
-                    .map(|x| arg(x, DType::F32, &[a], false))
-                    .transpose()?,
-                Some(w),
-                factor,
-                w_up,
-                factor_up,
-                ids,
-                Some(arg(out, DType::BF16, &[rows * slots, n], true)?),
-            ],
+            &args[..9],
             MTLSize::new(
                 n as u64,
                 if ordered { rows } else { rows.div_ceil(4) } as u64,
