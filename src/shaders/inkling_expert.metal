@@ -538,8 +538,9 @@ kernel void inkling_expert_nvfp4_gather(
 
 // Outside the normal lattice, evaluate each dot in original K order,
 // including gradual underflow and cancellation at every fold.
+template<typename Pairs>
 inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
-        device const packed_float2 *x, uint lane, thread bool &bad) {
+        Pairs x, uint lane, thread bool &bad) {
     float result = 0;
     for (uint base = 0; base < k; base += 2048) {
         float lo = 0, hi = 0;
@@ -556,6 +557,83 @@ inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
         result = ie_add(result, ie_ordered_sum(lo, hi));
     }
     return result;
+}
+
+// Fully ordered top-eight NV matvec. Stage adjacent pairs in the same
+// layout as the packed weight bytes. Each SIMD reuses one such pair
+// across eight columns; even the final SIMD must help stage the row.
+kernel void inkling_expert_nvfp4_row8(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
+        device const float *up_factors [[buffer(8)]], device const uint *ids [[buffer(9)]],
+        device ushort *out [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
+        uint3 size [[threads_per_threadgroup]]) {
+    constexpr uint C = 8;
+    threadgroup float2 staged[1152];
+    const uint row = p.slotted ? g.z : 0;
+    const uint width = p.split ? p.n / 2 : p.n;
+    const uint base_col = (g.x * (size.x / 32) + tid / 32) * C;
+    uint current;
+    const uint rank = ie_rank(ids, lane, current);
+    const uint id = simd_min(rank == g.z ? current : 128u);
+    if (id >= 128 || p.bank[id] >= p.experts) {
+        if (!lane) ie_error(status);
+        return;
+    }
+    const float factor = outer[row];
+    const bool bounded = factor >= 0x1p-24f && factor <= 0x1p24f;
+    bool bad = !ie_factor(factor);
+    for (uint j = tid; j < p.k / 2; j += size.x) {
+        const uint at = row * p.k + (j / 8) * 16 + (j & 7u);
+        const uint scale = scales[at / 16];
+        const uint shift = (at & 1u) * 4;
+        const uint a = codes[at / 2] >> shift, b = codes[at / 2 + 4] >> shift;
+        const float x = bounded ? ie_nv_normal(a, scale, factor, bad) : ie_nv(a, scale, factor, bad);
+        const float y = bounded ? ie_nv_normal(b, scale, factor, bad) : ie_nv(b, scale, factor, bad);
+        staged[j] = float2(x, y);
+    }
+    if (simd_any(bad) && !lane) ie_error(status);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (base_col >= p.n) return;
+    out += g.z * p.n + base_col;
+    const uint phys = p.bank[id];
+    device const uchar *bank[C];
+    float sf[C];
+    bool normal = bounded;
+    for (uint i = 0; i < C; ++i) {
+        const uint col = base_col + i;
+        const bool upper = p.split && (col & 1u);
+        bank[i] = (upper ? up : weights) +
+            (phys * width + (p.split ? col / 2 : col)) * (p.k / 64) * 36;
+        sf[i] = (upper ? up_factors : factors)[phys];
+        bad |= !ie_factor(sf[i]);
+        normal &= sf[i] >= 0x1p-24f && sf[i] <= 0x1p24f;
+    }
+    if (!normal) {
+        for (uint c = 0; c < C; ++c) {
+            const float y = ie_unbounded_dot(p.k, bank[c], sf[c], staged, lane, bad);
+            if (!lane) out[c] = ie_round(y, status);
+        }
+    } else {
+        float result[C] = {};
+        for (uint base = 0; base < p.k / 64; base += 32) {
+            float2 acc[C] = {};
+            const uint end = min(base + 32, p.k / 64);
+            for (uint b = base; b < end; ++b) {
+                const float2 x = staged[b * 32 + lane];
+                for (uint c = 0; c < C; ++c) {
+                    float2 w = ie_weight_pair(bank[c] + b * 36, lane, sf[c], bad);
+                    acc[c] = fma(x, w, acc[c]);
+                }
+            }
+            for (uint c = 0; c < C; ++c) result[c] += ie_pair_sum(acc[c]);
+        }
+        if (!lane) for (uint c = 0; c < C; ++c) out[c] = ie_round(result[c], status);
+    }
+    if (simd_any(bad) && !lane) ie_error(status);
 }
 
 kernel void inkling_expert_nvfp4_grouped(

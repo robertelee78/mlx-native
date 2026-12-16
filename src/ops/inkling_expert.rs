@@ -25,6 +25,7 @@ const NV_MM: &str = "inkling_expert_nvfp4_mm";
 const MX_MV: &str = "inkling_expert_mxfp8_mv";
 const MX_MM: &str = "inkling_expert_mxfp8_mm";
 const NV_ORDERED_MV: &str = "inkling_expert_nvfp4_ordered_mv";
+const NV_ROW8: &str = "inkling_expert_nvfp4_row8";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
@@ -40,6 +41,7 @@ pub(crate) const KERNELS: &[&str] = &[
     MX_MV,
     MX_MM,
     NV_ORDERED_MV,
+    NV_ROW8,
     NV_ORDERED_MM,
     MX_ORDERED_MV,
     MX_ORDERED_MM,
@@ -245,14 +247,18 @@ fn encode(
         };
         e.set_pending_buffer_ranges(ranges(false), ranges(true));
     }
-    // One ordered NV row group shares an activation across up to sixteen
-    // output channels. The gather uses one thread per possible expert.
+    // The single-row top-eight path shares an activation across four
+    // SIMD groups of eight columns. The gather needs one thread per expert.
     let mut grid = grid;
     let groups = if name == NV_GATHER {
         if pipeline.max_total_threads_per_threadgroup() < 128 {
             return Err(invalid("expert gather requires 128 threads"));
         }
         4
+    } else if name == NV_ROW8 {
+        let groups = 4.min(pipeline.max_total_threads_per_threadgroup() / 32);
+        grid.width = grid.width.div_ceil(8 * groups);
+        groups
     } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM) {
         let n = grid
             .width
@@ -559,6 +565,7 @@ impl Batch {
             (false, true, false) => NV_MM,
             (false, false, true) => MX_MV,
             (false, false, false) => MX_MM,
+            (true, true, true) if slots == 8 && n % 8 == 0 => NV_ROW8,
             (true, true, true) => NV_ORDERED_MV,
             (true, true, false) => NV_ORDERED_MM,
             (true, false, true) => MX_ORDERED_MV,

@@ -311,6 +311,7 @@ impl Case {
             (false, true, false) => "inkling_expert_nvfp4_mm",
             (false, false, true) => "inkling_expert_mxfp8_mv",
             (false, false, false) => "inkling_expert_mxfp8_mm",
+            (true, true, true) if self.slots == 8 => "inkling_expert_nvfp4_row8",
             (true, true, true) => "inkling_expert_nvfp4_ordered_mv",
             (true, true, false) => "inkling_expert_nvfp4_ordered_mm",
             (true, false, true) => "inkling_expert_mxfp8_ordered_mv",
@@ -455,6 +456,40 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             e.commit_and_wait().unwrap();
             assert_ne!(u(&case.status)[0], 0, "accepted invalid route {id}");
         }
+    }
+}
+
+#[test]
+fn single_row_w2_keeps_exceptional_factors_in_sorted_slots() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut case = Case::new(&d, true, N / 2, false, 1, &[1], 8);
+    let factors = case.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap();
+    for (i, factor) in [
+        0.,
+        f32::from_bits(0x40000),
+        2f32.powi(-25),
+        2f32.powi(-24),
+        2f32.powi(24),
+        2f32.powi(25),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        factors[i] = factor;
+        case.inputs[i].factor = factor;
+    }
+    let mut e = d.command_encoder().unwrap();
+    case.encode(&d, &mut e, &mut r, true);
+    e.commit_and_wait().unwrap();
+    case.check(&r, true);
+    for id in [u(&case.ids)[1], 128, 82] {
+        case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+        case.ids.as_mut_slice::<u32>().unwrap()[0] = id;
+        let mut e = d.command_encoder().unwrap();
+        case.encode(&d, &mut e, &mut r, true);
+        e.commit_and_wait().unwrap();
+        assert_ne!(u(&case.status)[0], 0, "accepted invalid route {id}");
     }
 }
 
