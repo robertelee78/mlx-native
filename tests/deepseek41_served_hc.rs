@@ -225,6 +225,119 @@ fn served_coefficients_and_lagged_expansion() {
 }
 
 #[test]
+fn tracked_splits_order_dependent_expansion_at_every_verify_width() {
+    let exec = mlx_native::GraphExecutor::new(MlxDevice::new().unwrap());
+    let d = exec.device();
+    let mut reg = KernelRegistry::new();
+    let make = |shape: &[usize]| {
+        let len = shape.iter().product::<usize>();
+        let mut buffer = d.alloc_buffer(len * 4, DType::F32, shape.to_vec()).unwrap();
+        for (i, value) in buffer.as_mut_slice::<f32>().unwrap().iter_mut().enumerate() {
+            *value = ((i * 17 + 11) % 43) as f32 / 13. - 1.5;
+        }
+        buffer
+    };
+    let scale = make(&[3]);
+    let bias = make(&[24]);
+    for rows in 2..=7 {
+        let mixes = make(&[rows, 24]);
+        let streams = make(&[rows, 4, 32]);
+        let update = make(&[rows, 32]);
+        let outputs = || {
+            [
+                make(&[rows, 4]),
+                make(&[rows, 4]),
+                make(&[rows, 4, 4]),
+                make(&[rows, 4, 32]),
+            ]
+        };
+        for ffn in [false, true] {
+            let mut actual = outputs();
+            for buf in &mut actual {
+                buf.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            }
+            let [p, q, c, result] = &actual;
+            let mut session = exec.begin().unwrap();
+            let split = dispatch_served_hc_split_tracked(
+                &mut session,
+                &mut reg,
+                d,
+                &mixes,
+                &scale,
+                &bias,
+                p,
+                q,
+                c,
+                rows as u32,
+                ffn,
+            );
+            if rows == 7 {
+                assert!(split.is_err());
+                continue;
+            }
+            split.unwrap();
+            session.barrier_between(&[&update, &streams, q, c], &[result]);
+            dispatch_served_hc_post(
+                session.encoder_mut(),
+                &mut reg,
+                d,
+                &update,
+                &streams,
+                q,
+                c,
+                result,
+                rows as u32,
+                32,
+            )
+            .unwrap();
+            session.finish().unwrap();
+
+            let expected = outputs();
+            let [pre, post, comb, out] = &expected;
+            let mut e = d.command_encoder().unwrap();
+            let fenced = if ffn {
+                dispatch_served_hc_ffn_split
+            } else {
+                dispatch_served_hc_split_sinkhorn
+            };
+            fenced(
+                &mut e,
+                &mut reg,
+                d,
+                &mixes,
+                &scale,
+                &bias,
+                pre,
+                post,
+                comb,
+                rows as u32,
+            )
+            .unwrap();
+            dispatch_served_hc_post(
+                &mut e,
+                &mut reg,
+                d,
+                &update,
+                &streams,
+                post,
+                comb,
+                out,
+                rows as u32,
+                32,
+            )
+            .unwrap();
+            e.commit_and_wait().unwrap();
+            for (lhs, rhs) in expected.iter().zip(&actual) {
+                assert_eq!(
+                    lhs.as_slice::<u32>().unwrap(),
+                    rhs.as_slice::<u32>().unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn short_hc_uses_previous_mix_and_exact_norm_tree() {
     use mlx_native::ops::deepseek41_served_norm::{
         dispatch_deepseek41_served_ffn_norm, dispatch_deepseek41_served_norm, ServedNorm,
