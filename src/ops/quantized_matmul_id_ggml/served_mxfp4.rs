@@ -650,7 +650,13 @@ fn decode(
         (5, KernelArg::Buffer(invalid)),
         (6, KernelArg::Bytes(as_bytes(&dims))),
     ];
-    let grid = MTLSize::new((h / 4) as u64, (m / stripe) as u64, 1);
+    // Adjacent groups visit the same four columns for both three-row
+    // stripes, keeping shared and repeated routed weights close in time.
+    let grid = if stripe == 3 && m == 6 {
+        MTLSize::new((h / 2) as u64, 1, 1)
+    } else {
+        MTLSize::new((h / 4) as u64, (m / stripe) as u64, 1)
+    };
     let group = MTLSize::new(threads, 1, 1);
     if let Some(hc) = expansion {
         let [a, b, c, d, e, f, g] = args;

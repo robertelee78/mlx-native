@@ -552,6 +552,9 @@ kernel void ds41_decode_down(
     constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[7 * Rows][4];
+    if constexpr (Rows == 3) {
+        if (dims.w == 6) tile = uint2(tile.x >> 1, tile.x & 1);
+    }
     ds41_down<W, X, false, Rows>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
 }
 

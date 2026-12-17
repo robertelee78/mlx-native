@@ -119,6 +119,26 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
         encoder.commit_and_wait().unwrap();
         if let Some(y) = decoded {
             assert_eq!(out.as_slice::<u32>().unwrap(), y.as_slice::<u32>().unwrap());
+            if k == 8192 {
+                let mut mid = device
+                    .alloc_buffer(rows * k * 2, DType::BF16, vec![rows, k])
+                    .unwrap();
+                let src = x.as_slice::<f32>().unwrap();
+                for (v, &value) in mid.as_mut_slice::<bf16>().unwrap().iter_mut().zip(src) {
+                    *v = bf16::from_f32(value);
+                }
+                let z = matrix(device, rows, n);
+                let mut enc = device.command_encoder().unwrap();
+                let codes = decode.as_ref().unwrap();
+                let result = codes.dispatch(&mut enc, registry, device, &mid, &z);
+                if rows >= 4 && device.name() == "Apple M5 Ultra" {
+                    result.unwrap();
+                    enc.commit_and_wait().unwrap();
+                    assert_eq!(out.as_slice::<u32>().unwrap(), z.as_slice::<u32>().unwrap());
+                } else {
+                    assert!(result.is_err());
+                }
+            }
             if k == 8192 && rows == 1 {
                 let codes = decode.as_ref().unwrap();
                 expand::check(device, registry, &y, |encoder, reg, raw, hc| {
