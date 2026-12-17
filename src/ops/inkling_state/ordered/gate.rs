@@ -332,10 +332,10 @@ impl Controller {
         Ok(())
     }
 
-    /// Mix 2..=5 separate F32 `[1,2304]` planes. A single `[2304]` query
+    /// Mix 2..=5 separate F32 `[T,2304]` planes, 1..=128 tokens. A `[2304]` query
     /// contracts 64 ordered chains; 2..=4 queries `[M,2304]` each use the
-    /// sequential contraction. F32 stats `[M,2*planes]` require 8-byte
-    /// alignment; F32 destination `[M,2304]` is not yet normalized.
+    /// sequential contraction. F32 stats `[M*T,2*planes]` require 8-byte
+    /// alignment; F32 destination `[M*T,2304]` is query-major and unnormalized.
     #[allow(clippy::too_many_arguments)]
     pub fn chain_mix(
         &self,
@@ -357,15 +357,18 @@ impl Controller {
             _ => return Err(error("invalid chain query shape")),
         };
         // Unused Metal slots need valid read-only bindings, not extra planes.
-        let mut planes = [f(x[0], &[1, W])?; 5];
+        let &[rows @ 1..=128, W] = x[0].shape() else {
+            return Err(error("invalid chain token count"));
+        };
+        let mut planes = [f(x[0], &[rows, W])?; 5];
         for (slot, src) in planes[1..].iter_mut().zip(&x[1..]) {
-            *slot = f(src, &[1, W])?;
+            *slot = f(src, &[rows, W])?;
         }
         let [a, b, c, h, i] = planes;
         let q = f(query, query.shape())?;
-        let st = out(stats, &[m, n * 2])?.aligned(8)?;
+        let st = out(stats, &[m * rows, n * 2])?.aligned(8)?;
         let table = arg(&self.depth.table, DType::U32, &[WORDS], false)?;
-        let dst = out(dest, &[m, W])?;
+        let dst = out(dest, &[m * rows, W])?;
         check(e, d, &[a, b, c, h, i, q, st, table, dst])?;
         let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
         let dims = [n as u32, m as u32];
@@ -374,7 +377,7 @@ impl Controller {
             pipeline(r, d, CHAIN_SCORES, THREADS, 0)?,
             &[a, b, c, h, i, q, st],
             &dims,
-            MTLSize::new(n as u64, m as u64, 1),
+            MTLSize::new(n as u64, m as u64, rows as u64),
             THREADS,
         );
         encode(
@@ -382,13 +385,13 @@ impl Controller {
             &mix,
             &[a, b, c, h, i, st.input(), table, dst],
             &dims,
-            MTLSize::new(m as u64, 1, 1),
+            MTLSize::new(m as u64, rows as u64, 1),
             THREADS,
         );
         Ok(())
     }
 
-    /// Learned RMS on F32 `[1,2304]` with BF16 `[2304]` gamma to BF16 `[1,2304]`.
+    /// Learned RMS on 1..=128 F32 rows with BF16 `[2304]` gamma to BF16 rows.
     pub fn chain_norm(
         &self,
         e: &mut CommandEncoder,
@@ -398,14 +401,17 @@ impl Controller {
         gamma: &MlxBuffer,
         dest: &MlxBuffer,
     ) -> Result<()> {
-        let args = [f(x, &[1, W])?, b(gamma, &[W])?, bout(dest, &[1, W])?];
+        let &[rows @ 1..=128, W] = x.shape() else {
+            return Err(error("invalid norm token count"));
+        };
+        let args = [f(x, &[rows, W])?, b(gamma, &[W])?, bout(dest, &[rows, W])?];
         check(e, d, &args)?;
         encode(
             e,
             pipeline(r, d, CHAIN_NORM, THREADS, 0)?,
             &args,
-            &1u32,
-            MTLSize::new(1, 1, 1),
+            &(rows as u32),
+            MTLSize::new(rows as u64, 1, 1),
             THREADS,
         );
         Ok(())
