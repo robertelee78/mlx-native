@@ -30,7 +30,8 @@ pub(super) fn ordered_mac(x: f32, w: f32, acc: f32) -> f32 {
     let exponent = |v: f32| ((v.abs().to_bits() >> 23) as i32) - 127;
     let fused = x.mul_add(w, acc);
     if acc.is_subnormal()
-        || (x != 0. && w != 0.
+        || (x != 0.
+            && w != 0.
             && (x.is_subnormal() || w.is_subnormal() || exponent(x) + exponent(w) < -126))
         || (acc != 0. && fused.abs() < f32::MIN_POSITIVE)
     {
@@ -406,6 +407,12 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
         .flat_map(|nv| [(nv, N, true), (nv, N, false), (nv, N / 2, false)])
     {
         let mut case = Case::new(&d, nv, k, split, 5, &[5, 5], 8);
+        // Omit one of nine experts per row. Hit counts 9, 8, 7, 6 and 10
+        // exercise every tail width, including a lone hit after two full tiles.
+        let omitted = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3];
+        fill(&mut case.ids, |i| {
+            BANK[(omitted[i / 8] + 1 + i % 8) % BANK.len()]
+        });
         if let Some(outer) = &mut case.outer {
             for (i, factor) in [f32::from_bits(0x40000), 0.0, 2f32.powi(-25), 2f32.powi(-24)]
                 .into_iter()
@@ -423,6 +430,20 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             }
             case.scales.as_mut_slice::<u8>().unwrap()[..row.scales.len()]
                 .copy_from_slice(&row.scales);
+        }
+        // Row eight is in the two-hit tails for every ten-hit expert, but
+        // not the six-hit expert's two-hit tail (rows four and five).
+        let per = if k == N { 1 } else { 8 };
+        for i in 8 * per..9 * per {
+            if let Some(outer) = &mut case.outer {
+                let tiny = 2f32.powi(-25);
+                outer.as_mut_slice::<f32>().unwrap()[i] = tiny;
+                case.inputs[i].factor = tiny;
+            } else {
+                case.inputs[i].scales.fill(1);
+                let n = k / 32;
+                case.scales.as_mut_slice::<u8>().unwrap()[i * n..(i + 1) * n].fill(1);
+            }
         }
         let project = |c: &Case, batch: Batch, r: &mut KernelRegistry, e: &mut CommandEncoder| {
             let bank = c.first.packed();
