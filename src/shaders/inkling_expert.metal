@@ -255,10 +255,63 @@ inline float ie_pair_sum(float2 v) {
     return ((s + a) + b) + c;
 }
 
+// The two W13 buffers split the interleaved output at its midpoint.
+// Only the byte address depends on this split; factors follow column parity.
+template<bool Panel>
+inline device const uchar *ie_column(constant InkExpert &p, device const uchar *weights,
+        device const uchar *up, uint phys, uint col, uint bytes) {
+    const uint width = p.split ? p.n / 2 : p.n;
+    if (Panel) {
+        const bool second = col >= width;
+        const uint local_col = second ? col - width : col;
+        return (second ? up : weights) +
+               (phys * width + (local_col & ~3u)) * bytes + (local_col & 3u);
+    }
+    return (p.split && (col & 1u) ? up : weights) +
+           (phys * width + (p.split ? col / 2 : col)) * bytes;
+}
+
+// Exact binary16 bit patterns for both signed E2M1 nibbles, low first.
+// The 1 KiB table is constant data; widen before either multiplication.
+constexpr uint ie_level(uint c) { return ((c & 7u) << 9u) | ((c & 8u) << 12u); }
+constexpr uint ie_levels(uint hi, uint lo) { return (ie_level(hi) << 16u) | ie_level(lo); }
+#define IE_FOUR(h, l) ie_levels(h, l), ie_levels(h, l+1), ie_levels(h, l+2), ie_levels(h, l+3)
+#define IE_ROW(h) IE_FOUR(h, 0), IE_FOUR(h, 4), IE_FOUR(h, 8), IE_FOUR(h, 12)
+constant uint ie_pair_bits[256] = {
+    IE_ROW(0), IE_ROW(1), IE_ROW(2), IE_ROW(3),
+    IE_ROW(4), IE_ROW(5), IE_ROW(6), IE_ROW(7),
+    IE_ROW(8), IE_ROW(9), IE_ROW(10), IE_ROW(11),
+    IE_ROW(12), IE_ROW(13), IE_ROW(14), IE_ROW(15)
+};
+#undef IE_ROW
+#undef IE_FOUR
+
+inline float2 ie_panel_pair(uchar byte, uchar scale, float outer, thread bool &bad) {
+    bad |= scale >= 127;
+    const float2 levels = float2(as_type<half2>(ie_pair_bits[byte]));
+    const float factor = float(as_type<half>(ushort((scale & 127u) << 7u)));
+    return (levels * factor) * (outer * 0x1p22f);
+}
+
+// Load four adjacent output columns together for panel banks.
+template<bool Panel>
+inline void ie_four_weights(device const uchar *thread *bank, uint b, uint lane,
+        thread const float *sf, thread float2 *weight, thread bool &bad) {
+    if (Panel) {
+        device const uchar4 *block = (device const uchar4 *)bank[0] + b * 36;
+        const uchar4 bytes = block[4 + lane], scales = block[lane / 8];
+        for (uint c = 0; c < 4; ++c)
+            weight[c] = ie_panel_pair(bytes[c], scales[c], sf[c], bad);
+    } else {
+        for (uint c = 0; c < 4; ++c)
+            weight[c] = ie_weight_pair(bank[c] + b * 36, lane, sf[c], bad);
+    }
+}
+
 // One SIMD group per output channel and sorted slot. Unordered tiles reuse
 // the decoded weight across equal expert hits without requiring that rows
 // agree on routing. The tile can cross lane boundaries and end in padding.
-template<bool NV, uint M, bool Ordered, bool Single>
+template<bool NV, uint M, bool Ordered, bool Single, bool Panel>
 inline void ie_project(constant InkExpert &p, device atomic_uint *status,
         device const uchar *codes, device const uchar *scales, device const float *outer,
         device const uchar *weights, device const float *factors, device const uchar *up,
@@ -287,10 +340,8 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     }
     if (g.x >= p.n || g.y * M >= p.rows || g.z >= p.slots) return;
     const bool use_up = p.split && (g.x & 1u);
-    const uint column = p.split ? g.x / 2 : g.x;
-    const uint width = p.split ? p.n / 2 : p.n;
     const uint bytes = NV ? (p.k / 64) * 36 : (p.k / 32) * 33;
-    device const uchar *bank = use_up ? up : weights;
+    constexpr uint stride = Panel ? 4 : 1;
     uint physical[M], input[M];
     float sf[M] = {}, af[M] = {}, sum[M] = {};
     bool bad = false, any_live = false;
@@ -331,7 +382,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     // Even 2304 products of the largest magnitudes sum to less than 2^84.
     if (NV && Ordered && M == 1 && sf[0] >= 0x1p-24f && sf[0] <= 0x1p24f &&
             af[0] >= 0x1p-24f && af[0] <= 0x1p24f) {
-        device const uchar *w = bank + (physical[0] * width + column) * bytes;
+        device const uchar *w = ie_column<Panel>(p, weights, up, physical[0], g.x, bytes);
         // Each packed byte owns K lanes eight apart. Adjacent groups
         // of eight lanes cover successive 16-wide scale blocks.
         const uint group = lane / 8;
@@ -341,8 +392,10 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
             float2 pair = 0;
             const uint end = min(base + 2048, p.k);
             for (uint k = base + sub; k < end; k += 64) {
-                device const uchar *block = w + (k / 64) * 36;
-                const float2 weight = ie_weight_pair(block, lane, sf[0], bad);
+                device const uchar *block = w + (k / 64) * 36 * stride;
+                const float2 weight = Panel
+                    ? ie_panel_pair(block[(4 + lane) * stride], block[(lane / 8) * stride], sf[0], bad)
+                    : ie_weight_pair(block, lane, sf[0], bad);
                 pair = fma(float2(staged[k], staged[k + 8]), weight, pair);
             }
             result += ie_pair_sum(pair);
@@ -357,7 +410,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     // 2^124. Retry the entire SIMD dot with gradual underflow if any
     // block is outside these bounds; do not publish speculative faults.
     if (!NV && Ordered && M == 1) {
-        device const uchar *w = bank + (physical[0] * width + column) * bytes;
+        device const uchar *w = ie_column<Panel>(p, weights, up, physical[0], g.x, bytes);
         const uint offset = input[0] * p.k;
         bool retry = false, invalid = false;
         float result = 0;
@@ -402,12 +455,12 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
             for (uint i = 0; i < M; ++i) {
                 if (physical[i] >= 128) continue;
                 if (physical[i] != previous) {
-                    device const uchar *w = bank + (physical[i] * width + column) * bytes;
+                    device const uchar *w = ie_column<Panel>(p, weights, up, physical[i], g.x, bytes);
                     if (NV) {
-                        device const uchar *block = w + (k / 64) * 36;
+                        device const uchar *block = w + (k / 64) * 36 * stride;
                         const uint group = (k / 16) & 3u;
-                        const uint pair = block[4 + group * 8 + (k & 7u)];
-                        weight = ie_nv(pair >> ((k & 8u) / 2), block[group], sf[i], bad);
+                        const uint pair = block[(4 + group * 8 + (k & 7u)) * stride];
+                        weight = ie_nv(pair >> ((k & 8u) / 2), block[group * stride], sf[i], bad);
                     } else {
                         device const uchar *block = w + (k / 32) * 33;
                         weight = ie_mx(block[1 + lane], block[0], bad);
@@ -439,7 +492,7 @@ inline void ie_project(constant InkExpert &p, device atomic_uint *status,
     }
 }
 
-#define IE_PROJECT(NAME, NV, M, ORDERED, SINGLE) \
+#define IE_PROJECT(NAME, NV, M, ORDERED, SINGLE, PANEL) \
 kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
         device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
         device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]], \
@@ -449,17 +502,19 @@ kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status
         uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], \
         uint3 size [[threads_per_threadgroup]]) { \
     threadgroup float staged[(NV && M == 1 && ORDERED) ? 2304 : 1]; \
-    ie_project<NV, M, ORDERED, SINGLE>(p, status, codes, scales, outer, weights, factors, up, up_factors, \
+    ie_project<NV, M, ORDERED, SINGLE, PANEL>(p, status, codes, scales, outer, weights, factors, up, up_factors, \
                                ids, out, g, lane, staged, tid, size.x); \
 }
-IE_PROJECT(inkling_expert_nvfp4_mv, true, 1, false, true)
-IE_PROJECT(inkling_expert_nvfp4_mm, true, 4, false, false)
-IE_PROJECT(inkling_expert_mxfp8_mv, false, 1, false, true)
-IE_PROJECT(inkling_expert_mxfp8_mm, false, 4, false, false)
-IE_PROJECT(inkling_expert_nvfp4_ordered_mv, true, 1, true, true)
-IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 1, true, false)
-IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true, true)
-IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 1, true, false)
+IE_PROJECT(inkling_expert_nvfp4_mv, true, 1, false, true, false)
+IE_PROJECT(inkling_expert_nvfp4_mm, true, 4, false, false, false)
+IE_PROJECT(inkling_expert_mxfp8_mv, false, 1, false, true, false)
+IE_PROJECT(inkling_expert_mxfp8_mm, false, 4, false, false, false)
+IE_PROJECT(inkling_expert_nvfp4_ordered_mv, true, 1, true, true, false)
+IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 1, true, false, false)
+IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true, true, false)
+IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 1, true, false, false)
+IE_PROJECT(inkling_expert_panel_mixed, true, 1, true, false, true)
+#undef IE_PROJECT
 
 // Compact logical-expert tiles for fully active ordered W13/W2 batches.
 // One entry per four hits, at most one per hit. Destinations are slots
@@ -551,18 +606,19 @@ kernel void inkling_expert_nvfp4_gather(
 
 // Outside the normal lattice, evaluate each dot in original K order,
 // including gradual underflow and cancellation at every fold.
-template<typename Pairs>
+template<bool Panel, typename Pairs>
 inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
         Pairs x, uint lane, thread bool &bad) {
+    constexpr uint stride = Panel ? 4 : 1;
     float result = 0;
     for (uint base = 0; base < k; base += 2048) {
         float lo = 0, hi = 0;
         const uint end = min(base + 2048, k);
         for (uint i = base + lane; i < end; i += 32) {
-            device const uchar *block = w + (i / 64) * 36;
+            device const uchar *block = w + (i / 64) * 36 * stride;
             const uint sub = ((i / 16) & 3u) * 8 + (i & 7u);
-            const uint code = block[4 + sub] >> ((i & 8u) / 2);
-            const float weight = ie_nv(code, block[sub / 8], factor, bad);
+            const uint code = block[(4 + sub) * stride] >> ((i & 8u) / 2);
+            const float weight = ie_nv(code, block[(sub / 8) * stride], factor, bad);
             const float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
             if (i & 32u) hi = ie_ordered_mac(value, weight, hi);
             else lo = ie_ordered_mac(value, weight, lo);
@@ -575,19 +631,14 @@ inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
 // Fully ordered top-eight NV matvec. Stage adjacent pairs in the same
 // layout as the packed weight bytes. Each SIMD reuses one such pair
 // across eight columns; even the final SIMD must help stage the row.
-kernel void inkling_expert_nvfp4_row8(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
-        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
-        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
-        device const float *up_factors [[buffer(8)]], device const uint *ids [[buffer(9)]],
-        device ushort *out [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
-        uint3 size [[threads_per_threadgroup]]) {
+template<bool Panel>
+inline void ie_row8(constant InkExpert &p, device atomic_uint *status,
+        device const uchar *codes, device const uchar *scales, device const float *outer,
+        device const uchar *weights, device const float *factors, device const uchar *up,
+        device const float *up_factors, device const uint *ids, device ushort *out,
+        uint3 g, uint lane, uint tid, uint3 size, threadgroup float2 *staged) {
     constexpr uint C = 8;
-    threadgroup float2 staged[1152];
     const uint row = p.slotted ? g.z : 0;
-    const uint width = p.split ? p.n / 2 : p.n;
     const uint base_col = (g.x * (size.x / 32) + tid / 32) * C;
     uint current;
     const uint rank = ie_rank(ids, lane, current);
@@ -619,15 +670,14 @@ kernel void inkling_expert_nvfp4_row8(
     for (uint i = 0; i < C; ++i) {
         const uint col = base_col + i;
         const bool upper = p.split && (col & 1u);
-        bank[i] = (upper ? up : weights) +
-            (phys * width + (p.split ? col / 2 : col)) * (p.k / 64) * 36;
+        bank[i] = ie_column<Panel>(p, weights, up, phys, col, (p.k / 64) * 36);
         sf[i] = (upper ? up_factors : factors)[phys];
         bad |= !ie_factor(sf[i]);
         normal &= sf[i] >= 0x1p-24f && sf[i] <= 0x1p24f;
     }
     if (!normal) {
         for (uint c = 0; c < C; ++c) {
-            const float y = ie_unbounded_dot(p.k, bank[c], sf[c], staged, lane, bad);
+            const float y = ie_unbounded_dot<Panel>(p.k, bank[c], sf[c], staged, lane, bad);
             if (!lane) out[c] = ie_round(y, status);
         }
     } else {
@@ -637,9 +687,11 @@ kernel void inkling_expert_nvfp4_row8(
             const uint end = min(base + 32, p.k / 64);
             for (uint b = base; b < end; ++b) {
                 const float2 x = staged[b * 32 + lane];
-                for (uint c = 0; c < C; ++c) {
-                    float2 w = ie_weight_pair(bank[c] + b * 36, lane, sf[c], bad);
-                    acc[c] = fma(x, w, acc[c]);
+                for (uint q = 0; q < C; q += 4) {
+                    float2 w[4];
+                    ie_four_weights<Panel>(bank + q, b, lane, sf + q, w, bad);
+                    for (uint c = 0; c < 4; ++c)
+                        acc[q + c] = fma(x, w[c], acc[q + c]);
                 }
             }
             for (uint c = 0; c < C; ++c) result[c] += ie_pair_sum(acc[c]);
@@ -649,8 +701,34 @@ kernel void inkling_expert_nvfp4_row8(
     if (simd_any(bad) && !lane) ie_error(status);
 }
 
+#define IE_ROW8(NAME, PANEL, MULTI) \
+kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]], \
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]], \
+        device const float *up_factors [[buffer(8)]], device const uint *ids [[buffer(9)]], \
+        device ushort *out [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], \
+        uint3 size [[threads_per_threadgroup]]) { \
+    threadgroup float2 staged[1152]; \
+    if (MULTI) { \
+        const uint input = p.slotted ? 8 * g.y : g.y; \
+        codes += input * (p.k / 2); \
+        scales += input * (p.k / 16); \
+        outer += input; \
+        ids += 8 * g.y; \
+        out += 8 * g.y * p.n; \
+    } \
+    ie_row8<PANEL>(p, status, codes, scales, outer, weights, factors, up, up_factors, \
+                   ids, out, g, lane, tid, size, staged); \
+}
+IE_ROW8(inkling_expert_nvfp4_row8, false, false)
+IE_ROW8(inkling_expert_panel_row8, true, false)
+IE_ROW8(inkling_expert_panel_rows8, true, true)
+#undef IE_ROW8
+
 // Keep one SIMD per four columns. Partial tiles perform only live dots.
-template<uint H>
+template<uint H, bool Panel>
 inline void ie_nv_hits(constant InkExpert &p, device atomic_uint *status,
         device const InkHits &tile, thread const uint *offset,
         device const uchar *thread *bank, thread const float *sf, device const packed_float2 *prepared, bool bad,
@@ -661,9 +739,7 @@ inline void ie_nv_hits(constant InkExpert &p, device atomic_uint *status,
         const uint end = min(base + 32, p.k / 64);
         for (uint b = base; b < end; ++b) {
             float2 weight[4];
-            for (uint c = 0; c < 4; ++c) {
-                weight[c] = ie_weight_pair(bank[c] + b * 36, lane, sf[c], bad);
-            }
+            ie_four_weights<Panel>(bank, b, lane, sf, weight, bad);
             for (uint j = 0; j < H; ++j) {
                 const float2 x = float2(prepared[offset[j] + b * 32 + lane]);
                 for (uint c = 0; c < 4; ++c)
@@ -678,16 +754,13 @@ inline void ie_nv_hits(constant InkExpert &p, device atomic_uint *status,
             out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);
 }
 
-kernel void inkling_expert_nvfp4_grouped(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
-        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
-        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
-        device const InkMap &map [[buffer(11)]], device const packed_float2 *prepared [[buffer(12)]],
-        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    if (g.y >= map.size) return;
+template<bool Panel>
+inline void ie_nv_grouped(constant InkExpert &p, device atomic_uint *status,
+        device const float *outer, device const uchar *weights, device const float *factors,
+        device const uchar *up, device const float *up_factors, device ushort *out,
+        device const InkMap &map, device const packed_float2 *prepared, uint2 g, uint lane) {
+    if (g.y >= map.size || g.x >= p.n / 4) return;
     device const InkHits &tile = map.tiles[g.y];
-    const uint width = p.split ? p.n / 2 : p.n;
     device const uchar *bank[4];
     float sf[4];
     uint offset[4];
@@ -695,8 +768,7 @@ kernel void inkling_expert_nvfp4_grouped(
     for (uint i = 0; i < 4; ++i) {
         const uint col = g.x * 4 + i;
         const bool upper = p.split && (col & 1u);
-        bank[i] = (upper ? up : weights) +
-            (tile.bank * width + (p.split ? col / 2 : col)) * (p.k / 64) * 36;
+        bank[i] = ie_column<Panel>(p, weights, up, tile.bank, col, (p.k / 64) * 36);
         sf[i] = (upper ? up_factors : factors)[tile.bank];
         bad |= !ie_factor(sf[i]);
         // All columns need a factor. Only live offsets are consumed below.
@@ -709,7 +781,7 @@ kernel void inkling_expert_nvfp4_grouped(
     if (!normal) {
         for (uint j = 0; j < tile.count; ++j) {
             for (uint c = 0; c < 4; ++c) {
-                const float y = ie_unbounded_dot(p.k, bank[c], sf[c], prepared + offset[j], lane, bad);
+                const float y = ie_unbounded_dot<Panel>(p.k, bank[c], sf[c], prepared + offset[j], lane, bad);
                 if (!lane) out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(y, status);
             }
         }
@@ -717,12 +789,27 @@ kernel void inkling_expert_nvfp4_grouped(
         return;
     }
     switch (tile.count) {
-        case 1: ie_nv_hits<1>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
-        case 2: ie_nv_hits<2>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
-        case 3: ie_nv_hits<3>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
-        case 4: ie_nv_hits<4>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
+        case 1: ie_nv_hits<1, Panel>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
+        case 2: ie_nv_hits<2, Panel>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
+        case 3: ie_nv_hits<3, Panel>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
+        case 4: ie_nv_hits<4, Panel>(p, status, tile, offset, bank, sf, prepared, bad, out, g, lane); break;
     }
 }
+
+#define IE_NV_GROUPED(NAME, PANEL) \
+kernel void NAME(constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]], \
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]], \
+        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]], \
+        device const InkMap &map [[buffer(11)]], device const packed_float2 *prepared [[buffer(12)]], \
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], \
+        uint tid [[thread_index_in_threadgroup]], uint2 size [[threads_per_threadgroup]]) { \
+    if (PANEL) g.x = g.x * (size.x / 32) + tid / 32; \
+    ie_nv_grouped<PANEL>(p, status, outer, weights, factors, up, up_factors, out, map, prepared, g, lane); \
+}
+IE_NV_GROUPED(inkling_expert_nvfp4_grouped, false)
+IE_NV_GROUPED(inkling_expert_panel_packed, true)
+#undef IE_NV_GROUPED
 
 // E4M3 values are exact half bit patterns after shifting the exponent bias.
 // Keep the scalar projection's normal lattice and retry rule for each tile.
