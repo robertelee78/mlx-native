@@ -30,6 +30,9 @@ const PANEL_ROW8: &str = "inkling_expert_panel_row8";
 const PANEL_ROWS8: &str = "inkling_expert_panel_rows8";
 const PANEL_MIXED: &str = "inkling_expert_panel_mixed";
 const PANEL_GROUPED: &str = "inkling_expert_panel_packed";
+const TILE_MAP: &str = "inkling_expert_tensor_gather";
+pub(crate) const TILE_DOT: &str = "inkling_expert_tensor_dot";
+const TILE_FIX: &str = "inkling_expert_tensor_repair";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ROWS4: &str = "inkling_expert_mxfp8_rows4";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
@@ -53,6 +56,8 @@ pub(crate) const KERNELS: &[&str] = &[
     PANEL_ROWS8,
     PANEL_MIXED,
     PANEL_GROUPED,
+    TILE_MAP,
+    TILE_FIX,
     NV_ORDERED_MM,
     MX_ROWS4,
     MX_ORDERED_MV,
@@ -64,7 +69,14 @@ pub(crate) const KERNELS: &[&str] = &[
     SWIGLU,
     REDUCE,
 ];
-pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_expert.metal");
+pub(crate) const SOURCE: &str = concat!(
+    include_str!("../shaders/inkling_expert.h"),
+    include_str!("../shaders/inkling_expert.metal")
+);
+pub(crate) const TENSOR_SOURCE: &str = concat!(
+    include_str!("../shaders/inkling_expert.h"),
+    include_str!("../shaders/inkling_expert_tensor.metal")
+);
 
 /// Activation codes are **not** GGUF rows. For A activation rows, NV uses
 /// U8 `[A,K/2]` (low nibble even), U8 `[A,K/16]`, F32 `[A]` outer; MX uses
@@ -80,9 +92,9 @@ pub struct Activation<'a> {
 /// One workspace can serve both projections in order, never concurrently.
 #[derive(Clone, Copy)]
 pub struct GroupedScratch<'a> {
-    /// U32[MAP_WORDS]: tile count plus up to 1024 (bank, count, four slots) entries.
+    /// U32[MAP_WORDS] scratch for tile and sorted slot routing.
     pub map: &'a MlxBuffer,
-    /// NV only: F32[R*8,1152] decoded in weight-byte K-pair order. MX uses no plane.
+    /// NV only: F32[R*8,1152] scratch for paired activations. MX uses no plane.
     pub pairs: Option<&'a MlxBuffer>,
 }
 
@@ -222,7 +234,7 @@ fn checked_pipeline<'a>(
 ) -> Result<&'a metal::ComputePipelineState> {
     let metal = d.metal_device();
     let pipeline = r.get_pipeline(name, metal)?;
-    let min_threads = if matches!(name, NV_GATHER | MX_GATHER) {
+    let min_threads = if matches!(name, NV_GATHER | MX_GATHER | TILE_MAP) {
         128
     } else {
         32
@@ -290,18 +302,23 @@ fn encode(
                 )
                 .collect()
         };
-        e.set_pending_buffer_ranges(ranges(false), ranges(true));
+        let mut reads: Vec<_> = ranges(false);
+        if name == TILE_FIX {
+            // Repair reads the candidate's in-band flags before replacing them.
+            reads.push(args[8].unwrap().range);
+        }
+        e.set_pending_buffer_ranges(reads, ranges(true));
     }
     // The row-wise top-eight path shares an activation across four
     // SIMD groups of eight columns. The gather needs one thread per expert.
     let mut grid = grid;
-    let groups = if matches!(name, NV_GATHER | MX_GATHER) {
+    let groups = if matches!(name, NV_GATHER | MX_GATHER | TILE_MAP) {
         4
     } else if name == MX_ROWS4 {
         grid.width /= 4;
         1
-    } else if name == PANEL_GROUPED {
-        // Grid width already counts four-column panels, not columns.
+    } else if matches!(name, PANEL_GROUPED | TILE_FIX) {
+        // Width counts SIMDs (four-column panels or eight repair slots).
         let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(groups);
         groups
@@ -504,8 +521,9 @@ impl Batch {
         )
     }
 
-    /// Same ordered dot and slot layout as [`Self::dispatch_ordered_project`].
-    /// Gather up to four hits of one expert and process four columns per SIMD.
+    /// Same BF16 results and slot layout as [`Self::dispatch_ordered_project`].
+    /// Long NV panel prompts on M5 may use strict tensor contractions
+    /// with ordered recomputation at ambiguous rounding boundaries.
     /// Requires fully active W13/W2, top eight IDs and at most 128 rows.
     /// Retain all scratch buffers through completion like every output.
     #[allow(clippy::too_many_arguments)]
@@ -696,6 +714,49 @@ impl Batch {
             } else {
                 (MX_GATHER, MTLSize::new(1, 1, 1))
             };
+            // A 16-hit tile pays for itself on long, fully live NV panels.
+            // A half4 activation load needs more alignment than F32 scratch.
+            if panel
+                && rows >= 96
+                && pairs.is_some_and(|a| a.range.0 % 8 == 0)
+                && d.metal_device().name().starts_with("Apple M5")
+                && super::dense_mm_capability::tensor_pipeline_available(
+                    super::dense_mm_capability::DenseMmBackend::Auto,
+                    TILE_DOT,
+                    r,
+                    d,
+                )?
+            {
+                checked_pipeline(r, d, TILE_DOT)?;
+                checked_pipeline(r, d, TILE_FIX)?;
+                encode(e, r, d, TILE_MAP, &p, status, &args, grid)?;
+                map.write = false;
+                args[9] = Some(map);
+                if let Some(plane) = &mut args[10] {
+                    plane.write = false;
+                }
+                let tiles = (rows * 8 + 15 * 128) / 16;
+                encode(
+                    e,
+                    r,
+                    d,
+                    TILE_DOT,
+                    &p,
+                    status,
+                    &args,
+                    MTLSize::new((n / 32) as u64, tiles as u64, 1),
+                )?;
+                return encode(
+                    e,
+                    r,
+                    d,
+                    TILE_FIX,
+                    &p,
+                    status,
+                    &args,
+                    MTLSize::new((rows * n) as u64, 1, 1),
+                );
+            }
             // Resolve the consumer before encoding any scratch writes. The
             // gather validates the same bindings with stricter write access.
             let consumer = if panel {

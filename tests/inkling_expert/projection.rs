@@ -576,6 +576,88 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
 }
 
 #[test]
+fn grouped_panel_filter_matches_ordered_boundaries() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
+    for rows in [96, 127, 128] {
+        let pairs = alloc(&d, DType::F32, &[rows * 8, N / 2]);
+        for k in [N, N / 2] {
+            let mut c = Case::new(&d, true, k, k == N, rows as u32, &[rows as u32], 8);
+            c.panelize(&d);
+            let factors = c.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap();
+            for (i, factor) in [
+                0.,
+                f32::from_bits(0x40000),
+                2f32.powi(-25),
+                2f32.powi(-24),
+                2f32.powi(24),
+                2f32.powi(25),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                factors[i] = factor;
+                c.inputs[i].factor = factor;
+            }
+            let run = |c: &Case, r: &mut KernelRegistry| {
+                let mut e = d.command_encoder().unwrap();
+                let gate = c.first.packed();
+                let projection = match &c.up {
+                    Some(up) => Projection::W13Split {
+                        gate,
+                        up: up.packed(),
+                    },
+                    None => Projection::W2(gate),
+                };
+                c.batch
+                    .dispatch_grouped_project(
+                        &mut e,
+                        r,
+                        &d,
+                        projection,
+                        &BANK,
+                        &c.ids,
+                        Activation {
+                            codes: &c.codes,
+                            scales: &c.scales,
+                            outer: c.outer.as_ref(),
+                        },
+                        &c.out,
+                        &c.status,
+                        GroupedScratch {
+                            map: &map,
+                            pairs: Some(&pairs),
+                        },
+                    )
+                    .unwrap();
+                e.commit_and_wait().unwrap();
+            };
+            run(&c, &mut r);
+            if r.pipeline_identity("inkling_expert_tensor_dot").is_ok() {
+                origin(&r, "inkling_expert_tensor_dot");
+                origin(&r, "inkling_expert_tensor_repair");
+            } else {
+                origin(&r, "inkling_expert_panel_packed");
+            }
+            c.check_values("grouped panel filter", true);
+            if rows == 96 {
+                let mut portable = KernelRegistry::new();
+                portable.simulate_missing_tensor_header().unwrap();
+                fill(&mut c.out, |_| bf16::NAN);
+                run(&c, &mut portable);
+                origin(&portable, "inkling_expert_panel_packed");
+                c.check_values("portable panel fallback", true);
+            }
+            let last = c.scales.as_mut_slice::<u8>().unwrap().last_mut().unwrap();
+            *last = 127;
+            run(&c, &mut r);
+            assert_ne!(u(&c.status)[0], 0, "accepted invalid tail activation");
+        }
+    }
+}
+
+#[test]
 fn ordered_panels_preserve_split_factors_and_masked_slots() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
