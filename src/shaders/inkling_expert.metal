@@ -607,7 +607,7 @@ kernel void inkling_expert_tensor_gather(
     const uint scale = scales[at / 16], shift = (at & 1u) * 4;
     const uint a = codes[at / 2] >> shift, b = codes[at / 2 + 4] >> shift;
     bool bad = false;
-    prepared[row * (p.k / 2) + j] = half2(ie_panel_pair((a & 15u) | (b << 4), scale, 1.f, bad));
+    prepared[row * (p.k / 2) + j] = ie_panel_base((a & 15u) | (b << 4), scale, bad);
     if (bad) ie_error(status);
 }
 
