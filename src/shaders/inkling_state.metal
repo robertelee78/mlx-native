@@ -374,11 +374,29 @@ inline void ink_project(constant InkProjection &p, device const Input *x,
     const uint stride = p.k / 4;
     const uint channel = min(col, p.n - 1);
     float4 acc[R] = {};
+    // Accumulate a lane-local minimum while doing the normal FMAs. Both
+    // signs of zero map to 0x7fffffff; only nonzero subnormals trigger
+    // a replay. Keep the exceptional path out of the hot inner loop.
+    uint4 low = ~uint4(0u);
     for (uint i = sub; i < stride; i += 16) {
         const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
+        low = min(low, (as_type<uint4>(weight) - 1u) & 0x7fffffffu);
         for (uint j = 0; j < R; ++j) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
-            acc[j] = ink_project_mac(ink_proj_input(x[row * stride + i]), weight, acc[j]);
+            const float4 v = ink_proj_input(x[row * stride + i]);
+            low = min(low, (as_type<uint4>(v) - 1u) & 0x7fffffffu);
+            acc[j] = fma(v, weight, acc[j]);
+        }
+    }
+    if (any(low < 0x7fffffu)) {
+        for (uint j = 0; j < R; ++j) {
+            const uint row = R == 1 ? first : min(first + j, p.rows - 1);
+            float4 sum = 0;
+            for (uint i = sub; i < stride; i += 16) {
+                const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
+                sum = ink_project_mac(ink_proj_input(x[row * stride + i]), weight, sum);
+            }
+            acc[j] = sum;
         }
     }
     for (uint j = 0; j < R; ++j) {
