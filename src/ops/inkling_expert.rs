@@ -318,7 +318,7 @@ fn encode(
         grid.width /= 4;
         1
     } else if matches!(name, PANEL_GROUPED | TILE_FIX) {
-        // Width counts SIMDs (four-column panels or eight repair slots).
+        // Width counts SIMDs: four-column panels or one 32-column repair row.
         let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(groups);
         groups
@@ -754,7 +754,7 @@ impl Batch {
                     &p,
                     status,
                     &args,
-                    MTLSize::new((rows * n) as u64, 1, 1),
+                    MTLSize::new((n / 32 * 16) as u64, tiles as u64, 1),
                 );
             }
             // Resolve the consumer before encoding any scratch writes. The
