@@ -82,6 +82,15 @@ inline float ie_sigmoid(float x) {
     return precise::divide(1.0f, 1.0f + precise::exp(-x));
 }
 
+// BF16 values with exponent in [-56,56] are multiples of 2^-63 and
+// smaller than 2^57. Their products and all rounded partials are on the
+// 2^-126 lattice; even 2304 terms cannot overflow. Retry the entire
+// SIMD reduction for exceptional inputs, including nonzero subnormals.
+inline bool ie_router_normal(ushort bits) {
+    const uint mag = bits & 0x7fffu;
+    return !mag || (mag >> 7) - 71u <= 112u;
+}
+
 kernel void inkling_expert_router(
         constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
         device const ushort *x [[buffer(2)]], device const ushort *router [[buffer(3)]],
@@ -90,9 +99,21 @@ kernel void inkling_expert_router(
     if (g.x >= p.n || g.y >= p.rows) return;
     float sum = 0;
     if (ie_active(p, g.y)) {
-        for (uint j = lane; j < p.k; j += 32)
-            sum = ie_add(sum, ie_mul(ie_bf(x[g.y * p.k + j]), ie_bf(router[g.x * p.k + j])));
-        sum = ie_sum(sum);
+        bool retry = false;
+        for (uint j = lane; j < p.k; j += 32) {
+            const ushort a = x[g.y * p.k + j], b = router[g.x * p.k + j];
+            retry |= !ie_router_normal(a) || !ie_router_normal(b);
+            sum += ie_bf(a) * ie_bf(b);
+        }
+        if (simd_any(retry)) {
+            sum = 0;
+            for (uint j = lane; j < p.k; j += 32)
+                sum = ie_add(sum, ie_mul(ie_bf(x[g.y * p.k + j]), ie_bf(router[g.x * p.k + j])));
+            sum = ie_sum(sum);
+        } else {
+            for (ushort step = 16; step; step >>= 1)
+                sum += simd_shuffle_xor(sum, step);
+        }
     }
     if (!lane) {
         if (!ie_finite(sum)) ie_error(status);
@@ -840,7 +861,7 @@ inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar
 // Adjacent MX blocks feed independent lo and hi chains for each live hit.
 template<uint H>
 inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
-        device const InkHits &tile, thread const uint *offset,
+        thread const uint *dst, thread const uint *offset,
         device const uchar *thread *bank, device const uchar *codes, device const uchar *scales,
         device ushort *out, uint2 g, uint lane) {
     bool retry = false;
@@ -875,7 +896,33 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
     }
     if (!lane) for (uint j = 0; j < H; ++j)
         for (uint c = 0; c < 4; ++c)
-            out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);
+            out[dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);
+}
+
+// One to four fully active rows: decode the input once per four
+// adjacent columns without materializing the grouped expert map.
+kernel void inkling_expert_mxfp8_rows4(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
+        device const uint *ids [[buffer(9)]], device ushort *out [[buffer(10)]],
+        uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint current;
+    const uint rank = ie_rank(ids + g.y * 8, lane, current);
+    const uint id = simd_min(rank == g.z ? current : 128u);
+    const uint hit = g.y * 8 + g.z;
+    if (id >= 128 || p.bank[id] >= p.experts) {
+        if (!lane) {
+            ie_error(status);
+            for (uint c = 0; c < 4; ++c) out[hit * p.n + g.x * 4 + c] = 0;
+        }
+        return;
+    }
+    device const uchar *bank[4];
+    for (uint c = 0; c < 4; ++c)
+        bank[c] = ie_column<false>(p, weights, up, p.bank[id], g.x * 4 + c, (p.k / 32) * 33);
+    const uint offset = (p.slotted ? hit : g.y) * p.k;
+    ie_mx_hits<1>(p, status, &hit, &offset, bank, codes, scales, out, g.xy, lane);
 }
 
 kernel void inkling_expert_mxfp8_grouped(
@@ -887,7 +934,7 @@ kernel void inkling_expert_mxfp8_grouped(
     if (g.y >= map.size) return;
     device const InkHits &tile = map.tiles[g.y];
     device const uchar *bank[4];
-    uint offset[4];
+    uint offset[4], dst[4];
     const uint width = p.split ? p.n / 2 : p.n;
     for (uint i = 0; i < 4; ++i) {
         const uint col = g.x * 4 + i;
@@ -895,13 +942,14 @@ kernel void inkling_expert_mxfp8_grouped(
         bank[i] = (upper ? up : weights) +
             (tile.bank * width + (p.split ? col / 2 : col)) * (p.k / 32) * 33;
         const uint hit = tile.dst[i < tile.count ? i : 0];
+        dst[i] = hit;
         offset[i] = (p.slotted ? hit : hit / 8) * p.k;
     }
     switch (tile.count) {
-        case 1: ie_mx_hits<1>(p, status, tile, offset, bank, codes, scales, out, g, lane); break;
-        case 2: ie_mx_hits<2>(p, status, tile, offset, bank, codes, scales, out, g, lane); break;
-        case 3: ie_mx_hits<3>(p, status, tile, offset, bank, codes, scales, out, g, lane); break;
-        case 4: ie_mx_hits<4>(p, status, tile, offset, bank, codes, scales, out, g, lane); break;
+        case 1: ie_mx_hits<1>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
+        case 2: ie_mx_hits<2>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
+        case 3: ie_mx_hits<3>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
+        case 4: ie_mx_hits<4>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
     }
 }
 
