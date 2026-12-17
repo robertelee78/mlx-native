@@ -86,6 +86,65 @@ fn grouped_projection_checks_all_views_before_writing() {
     assert_eq!(fs(&y), fs(&z));
 }
 
+#[test]
+fn decode_rows_keep_the_ordered_fold_and_replay_both_ends() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let tiny = f32::from_bits(0x0040_0000);
+    let large = 2f32.powi(100);
+    for k in [W, 3072] {
+        let input = |i: usize| match i {
+            0 => -tiny,
+            1 => large,
+            j if j == k - 2 => -large,
+            j if j == k - 1 => tiny,
+            _ => bf16::from_f32(((i * 73 % 101) as f32 - 50.) / 31.).to_f32(),
+        };
+        let x = if k == W {
+            bf(&d, &[1, k], input)
+        } else {
+            f(&d, &[1, k], input)
+        };
+        let w = bf(&d, &[7, k], |i| {
+            let (col, j) = (i / k, i % k);
+            if col < 4 {
+                if j != [0, 1, k - 2, k - 1][col] {
+                    -0.
+                } else if col == 0 || col == 3 {
+                    large
+                } else {
+                    tiny
+                }
+            } else if (2..k - 2).contains(&j) {
+                ((i * 37 % 137) as f32 - 68.) / 17.
+            } else {
+                0.
+            }
+        });
+        let y = f(&d, &[1, 7], |_| f32::NAN);
+        let z = f(&d, &[1, 7], |_| f32::NAN);
+        let other = if k == W {
+            bf(&d, &[1, 64], |_| 1.)
+        } else {
+            f(&d, &[1, 64], |_| 1.)
+        };
+        let short = bf(&d, &[1, 64], |_| 2.);
+        let dot = f(&d, &[1, 1], |_| f32::NAN);
+        let mut e = d.command_encoder().unwrap();
+        dispatch_ordered_projection(&mut e, &mut r, &d, &x, &w, &y).unwrap();
+        dispatch_row_group(&mut e, &mut r, &d, &[(&x, &w, &z), (&other, &short, &dot)]).unwrap();
+        e.commit_and_wait().unwrap();
+        let values: Vec<_> = (0..k).map(input).collect();
+        for (i, row) in bs(&w).chunks_exact(k).enumerate() {
+            let weights: Vec<_> = row.iter().map(|v| v.to_f32()).collect();
+            let expected = score(&values, &weights, 1.).to_bits();
+            assert_eq!(fs(&y)[i].to_bits(), expected, "single K={k} col={i}");
+            assert_eq!(fs(&z)[i].to_bits(), expected, "mixed K={k} col={i}");
+        }
+        assert_eq!(fs(&dot), &[128.]);
+    }
+}
+
 fn chain_reference(q: &[f32], planes: &[&MlxBuffer], sequential: bool) -> (Vec<f32>, Vec<f32>) {
     let mut stats = Vec::new();
     let mut scores = Vec::new();
