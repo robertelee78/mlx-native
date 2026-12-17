@@ -111,6 +111,8 @@ template [[host_name("deepseek41_served_qmv_kv_four")]]
 kernel decltype(ds41_qmv_single<packed_bfloat4, 4>) ds41_qmv_single<packed_bfloat4, 4>;
 template [[host_name("deepseek41_served_qmv_kv_five")]]
 kernel decltype(ds41_qmv_single<packed_bfloat4, 5>) ds41_qmv_single<packed_bfloat4, 5>;
+template [[host_name("deepseek41_served_qmv_kv_six")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4, 6>) ds41_qmv_single<packed_bfloat4, 6>;
 template [[host_name("deepseek41_served_qmv_single_f32")]]
 kernel decltype(ds41_qmv_single<packed_float4>) ds41_qmv_single<packed_float4>;
 template [[host_name("deepseek41_served_qmv_wide_bf16")]]
