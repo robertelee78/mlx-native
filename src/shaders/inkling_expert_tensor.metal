@@ -63,16 +63,16 @@ kernel void inkling_expert_tensor_dot(
         float batch[16] = {};
         for (uint pos = start; pos < min(start + 6, p.k / 64); ++pos) {
             float stripe[16] = {};
-            // Reference: two input products, remaining FMAs in this
-            // 2048 chunk, seven folds, possible split add. Here: 4x6x6
-            // sums (3+5+5 roundings), then the two outer products. At
-            // most 58 roundings per term. One extra unit covers both
-            // gamma tails and downward rounding of the positive radius
-            // (<=144 FMAs plus the final products, all bounded normal).
+            // Ordered path per term: two input products, remaining FMAs
+            // in its 2048 chunk, seven folds and possible split add.
             const uint remain = min((pos / 32 + 1) * 32, p.k / 64) - pos;
-            const float scale = float(2 + remain + 7 + (p.k > 2048) + 15 + 1) * 0x1p-24f;
+            const uint reference = 2 + remain + 7 + (p.k > 2048);
 #pragma unroll
             for (uint h = 0; h < 4; ++h) {
+                // The first exact K16 sum adds to zero. The four terms
+                // therefore traverse 3, 3, 2, 1 rounded stripe additions.
+                const uint depth = 4 - max(1u, h);
+                const float scale = float(reference + depth + 1) * 0x1p-24f;
                 for (uint j = 0; j < 2; ++j) {
                     const half4 v = prepared[base[j] + pos * 16 + h * 4];
                     for (uint i = 0; i < 4; ++i) a[j * 4 + i] = v[i];
@@ -99,9 +99,17 @@ kernel void inkling_expert_tensor_dot(
                 op.run(a, b, acc);
                 for (uint j = 0; j < 16; ++j) radius[j] = fma(float(acc[j]), scale, radius[j]);
             }
-            for (uint j = 0; j < 16; ++j) batch[j] += stripe[j];
+            // Later additions telescope: charge u times each rounded
+            // partial, not the uncancelled magnitude of all its inputs.
+            for (uint j = 0; j < 16; ++j) {
+                batch[j] += stripe[j];
+                radius[j] = fma(abs(batch[j]), 0x1p-24f, radius[j]);
+            }
         }
-        for (uint j = 0; j < 16; ++j) result[j] += batch[j];
+        for (uint j = 0; j < 16; ++j) {
+            result[j] += batch[j];
+            radius[j] = fma(abs(result[j]), 0x1p-24f, radius[j]);
+        }
     }
     if (simd_any(bad) && !lane) ie_error(status);
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -115,7 +123,13 @@ kernel void inkling_expert_tensor_dot(
             continue;
         }
         const float y = (result[i] * sf) * factor;
-        const float delta = (radius[i] * sf) * factor;
+        // Two outer products. For A = sum |x*w| before scaling, the
+        // extra u*A above covers all second-order terms: <=42 reference
+        // rounds, <=3 stripe rounds and <=189 rounds on a positive bound
+        // below 60*u*A cost <13000*u^2*A. Bounded factors keep even the
+        // smallest nonzero radius normal (at least 2^-92 after scaling).
+        const float bound = fma(abs(result[i]), 0x1p-23f, radius[i]);
+        const float delta = (bound * sf) * factor;
         // Only accept a strict interior interval. Include both ties in
         // repair, as well as zeros so cancellation preserves its sign.
         const uint center = (ie_mag(y) + 0x8000u) & 0xffff0000u;
