@@ -484,8 +484,6 @@ inline void ie_map(constant InkExpert &p, device atomic_uint *status,
         device const uint *ids, device Map &map, uint i, threadgroup InkRank &s) {
     for (uint id = 0; id < 128; ++id) s.rank[id][i] = 0;
     if (i < p.rows) {
-        if constexpr (Hits == 16)
-            for (uint j = 0; j < 8; ++j) map.owner[i * 8 + j] = p.experts;
         device const uint *row = ids + i * 8;
         for (uint j = 0; j < 8; ++j) {
             const uint id = row[j];
@@ -496,7 +494,6 @@ inline void ie_map(constant InkExpert &p, device atomic_uint *status,
             uint slot = 0;
             for (uint k = 0; k < 8; ++k) slot += uint(row[k] < id);
             s.rank[id][i] = uchar(slot + 1);
-            if constexpr (Hits == 16) map.owner[i * 8 + slot] = p.bank[id];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -614,22 +611,39 @@ kernel void inkling_expert_tensor_gather(
     if (bad) ie_error(status);
 }
 
-// One SIMD owns eight adjacent outputs. The in-band retry code is a
-// non-finite BF16, impossible for a valid output. Read all flags before
-// writing; no compaction buffer, queue limit or host readback.
+// Keep the ordered 2048-element split. Fixed bounds let the compiler issue
+// the next panel loads while the current pair of FMAs is still in flight.
+template<uint First, uint Count>
+inline float ie_repair_chunk(device const half2 *input, device const uchar *bank,
+        float factor, float sf, uint lane, thread bool &bad) {
+    float2 sum = 0;
+#pragma unroll 4
+    for (uint pos = First; pos < First + Count; ++pos) {
+        const float2 x = float2(input[pos * 32 + lane]) * factor;
+        device const uchar *block = bank + pos * 144;
+        const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf, bad);
+        sum = fma(x, w, sum);
+    }
+    return ie_pair_sum(sum);
+}
+
+// Walk the same 16-hit tiles as the tensor producer. Adjacent SIMD groups
+// revisit the same bank and 32 columns for different hits. Each group owns
+// one row of that tile and reads all in-band retry flags before writing.
 kernel void inkling_expert_tensor_repair(
         constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
         device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
         device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
         device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
         device const InkPanelMap &map [[buffer(11)]], device const half2 *prepared [[buffer(12)]],
-        uint g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint base = (g / 32) * 8;
-    // A pipeline's SIMD group limit need not divide the repair grid.
-    if (base >= p.rows * p.slots * p.n) return;
-    const uint slot = base / p.n, phys = map.owner[slot];
-    if (phys >= p.experts) return; // invalid route already raised status
-    uint flags = simd_or(lane < 8 && out[base + lane] == ie_retry ? 1u << lane : 0u);
+        uint2 g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (g.y >= map.size) return;
+    device const InkPanelHits &tile = map.tiles[g.y];
+    const uint simd = g.x / 32, hit = simd % 16, col = (simd / 16) * 32;
+    if (hit >= tile.count || col >= p.n) return;
+    const uint slot = tile.dst[hit], phys = tile.bank;
+    const uint base = slot * p.n + col;
+    uint flags = simd_or(out[base + lane] == ie_retry ? 1u << lane : 0u);
     while (flags) {
         const uint at = base + ctz(flags);
         flags &= flags - 1;
@@ -643,21 +657,18 @@ kernel void inkling_expert_tensor_repair(
         if (!ie_bounded(factor) || !ie_bounded(sf)) {
             result = ie_unbounded_dot<true, true>(p.k, bank, sf, input, lane, bad, factor);
         } else {
-            for (uint start = 0; start < p.k / 64; start += 32) {
-                float2 sum = 0;
-                for (uint pos = start; pos < min(start + 32, p.k / 64); ++pos) {
-                    const float2 x = float2(input[pos * 32 + lane]) * factor;
-                    device const uchar *block = bank + pos * 144;
-                    const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf, bad);
-                    sum = fma(x, w, sum);
-                }
-                result += ie_pair_sum(sum);
+            if (p.k == 2304) {
+                result += ie_repair_chunk<0, 32>(input, bank, factor, sf, lane, bad);
+                result += ie_repair_chunk<32, 4>(input, bank, factor, sf, lane, bad);
+            } else {
+                result += ie_repair_chunk<0, 18>(input, bank, factor, sf, lane, bad);
             }
         }
         if (simd_any(bad) && !lane) ie_error(status);
         if (!lane) out[at] = ie_round(result, status);
     }
 }
+
 // Fully ordered top-eight NV matvec. Stage adjacent pairs in the same
 // layout as the packed weight bytes. Each SIMD reuses one such pair
 // across eight columns; even the final SIMD must help stage the row.

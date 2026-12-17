@@ -73,10 +73,9 @@ inline float2 ie_panel_pair(uchar byte, uchar scale, float outer, thread bool &b
     return float2(levels * factor) * (outer * 8.0f);
 }
 
-// Sum of ceil(hits/16) <= (8*128 + 15*128)/16. The reverse lookup
-// lets the ordered repair pass work directly in sorted destination order.
+// Sum of ceil(hits/16) <= (8*128 + 15*128)/16.
 struct InkPanelHits { uint bank, count, dst[16]; };
-struct InkPanelMap { uint size; InkPanelHits tiles[184]; uint owner[1024]; };
+struct InkPanelMap { uint size; InkPanelHits tiles[184]; };
 constant ushort ie_retry = 0x7fc1u;
 
 inline bool ie_bounded(float x) { return x >= 0x1p-24f && x <= 0x1p24f; }
