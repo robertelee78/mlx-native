@@ -14,7 +14,6 @@ struct ServedExpert {
 
 // MXFP4: one power of two per 32 values. Channels 0..15 are the low
 // nibbles; 16..31 are the high nibbles of those same bytes.
-constant float e2m1[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6};
 // E2M1 magnitude bits occupy the low half exponent and the high mantissa
 // bit. Widen before undoing the exponent shift, including magnitude one.
 // Both zero nibbles must produce +0.
@@ -598,13 +597,13 @@ inline float dot_terms(device const uchar *block, device const float *x, uint of
     float sum = 0;
 #pragma unroll
     for (uint j = 0; j < Step; j += 4) {
-        float4 product;
-#pragma unroll
-        for (uint i = 0; i < 4; i++) {
-            uint t = offset + j + i;
-            uint q = (uint(block[1 + t % 16]) >> (t < 16 ? 0 : 4)) & 15;
-            product[i] = x[j + i] * e2m1[q];
-        }
+        // The 17-byte stride only guarantees byte alignment. A quartet
+        // never straddles the low/high nibble boundary.
+        const uint t = offset + j;
+        const uchar4 bytes = *reinterpret_cast<device const packed_uchar4 *>(block + 1 + t % 16);
+        const ushort4 codes = (ushort4(bytes) >> (t < 16 ? 0 : 4)) & ushort4(15);
+        const float4 input = *reinterpret_cast<device const packed_float4 *>(x + j);
+        const float4 product = input * expert_codes(codes);
         sum += product.x + product.y + product.z + product.w;
     }
     uint e = block[0];
