@@ -11,6 +11,12 @@ const SINGLE_BF16: &str = "deepseek41_served_qmv_single_bf16";
 const SINGLE_F32: &str = "deepseek41_served_qmv_single_f32";
 const WIDE_BF16: &str = "deepseek41_served_qmv_wide_bf16";
 const WIDE_F32: &str = "deepseek41_served_qmv_wide_f32";
+const KV_BF16: [&str; 4] = [
+    "deepseek41_served_qmv_kv_two",
+    "deepseek41_served_qmv_kv_three",
+    "deepseek41_served_qmv_kv_four",
+    "deepseek41_served_qmv_kv_five",
+];
 const THREADS: u64 = 64;
 
 pub const DEEPSEEK41_SERVED_QMV_KERNELS: [&str; 4] = [SINGLE_BF16, SINGLE_F32, WIDE_BF16, WIDE_F32];
@@ -18,7 +24,7 @@ pub static DEEPSEEK41_SERVED_QMV_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_qmv.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_SERVED_QMV_KERNELS {
+    for name in DEEPSEEK41_SERVED_QMV_KERNELS.into_iter().chain(KV_BF16) {
         registry.register_source(name, DEEPSEEK41_SERVED_QMV_SHADER_SOURCE);
     }
 }
@@ -81,6 +87,13 @@ pub fn dispatch_deepseek41_served_qmv(
     let single =
         m == 1 || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
     let name = match (single, weight.dtype()) {
+        // The narrow draft window has only 64 groups. Eliminate the
+        // per-row predicates without switching to a different reduction.
+        (true, DType::BF16)
+            if n == 512 && (2..=5).contains(&m) && device.name() == "Apple M5 Ultra" =>
+        {
+            KV_BF16[m - 2]
+        }
         (true, DType::BF16) => SINGLE_BF16,
         (true, DType::F32) => SINGLE_F32,
         (_, DType::BF16) => WIDE_BF16,

@@ -319,18 +319,22 @@ fn unsorted_verification_preserves_quartet_cancellation_and_slot_order() {
         let mut up = gate.clone();
         let mut down = gate.clone();
         for expert in 0..e {
-            for col in [0, 4, 5, 8] {
+            for col in [0, 4, 5, 8, 24] {
                 let p = (expert * n + col) * (h / 32) * 17;
                 // (2^26) + (-2^26 + 1) + 1 = 1, not 2.
                 gate[p] = 127;
                 for t in [0, 4, 5, 8] {
-                    gate[p + 1 + t] = 2;
+                    gate[p + 1 + t] = 0xa2;
                 }
-                up[p] = if col == 5 || col == 8 { 101 } else { 127 };
-                up[p + 9] = 2;
+                up[p] = if matches!(col, 5 | 8 | 24) { 101 } else { 127 };
+                up[p + 9] = 0xa2;
             }
             let p = ((expert + 1) * h - 1) * (n / 32) * 17;
             down[p] = 127 + expert as u8;
+            // A separate channel reads only high nibble 13 (-3) at 24.
+            let high = p - (n / 32) * 17;
+            down[high] = 127;
+            down[high + 9] = 0xd0;
             // The first tiny term rounds away in its quartet, not the second.
             for t in [0, 4, 5, 8] {
                 down[p + 1 + t] = if t == 4 { 10 } else { 2 };
@@ -338,11 +342,14 @@ fn unsorted_verification_preserves_quartet_cancellation_and_slot_order() {
         }
         let banks = [gate, up, down].map(|v| upload(&d, DType::U8, vec![v.len()], &v));
         let mut x = vec![0f32; m * h];
-        for row in x.chunks_exact_mut(h) {
-            row[0] = 2f32.powi(26);
-            row[4] = -row[0];
-            row[5] = 1.;
-            row[8] = 1.;
+        // Odd rows use the opposite nibble and opposite input sign.
+        for (i, row) in x.chunks_exact_mut(h).enumerate() {
+            let start = (i % 2) * 16;
+            let sign = if start == 0 { 1. } else { -1. };
+            row[start] = sign * 2f32.powi(26);
+            row[start + 4] = -row[start];
+            row[start + 5] = sign;
+            row[start + 8] = sign;
         }
         let x = upload(&d, DType::F32, vec![m, h], &x);
         let weights: Vec<_> = (0..m * k).map(|i| 2f32.powi(-((i % k) as i32))).collect();
@@ -379,7 +386,8 @@ fn unsorted_verification_preserves_quartet_cancellation_and_slot_order() {
             }
             let tiny = bf16::from_f32(weights[i] * 2f32.powi(-26) / (1. + (-1f32).exp())).to_f32();
             assert_eq!(row[h - 1], tiny * 2f32.powi(order[i] as i32));
-            assert!(row[..h - 1].iter().all(|x| *x == 0.));
+            assert_eq!(row[h - 2], -3. * tiny);
+            assert!(row[..h - 2].iter().all(|x| *x == 0.));
         }
     }
 }
