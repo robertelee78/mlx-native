@@ -6,7 +6,6 @@ use super::*;
 pub(in crate::ops::inkling_state) const PAIR: &str = "inkling_state_gate_pair";
 pub(in crate::ops::inkling_state) const FINISH: &str = "inkling_state_gate_finish";
 pub(in crate::ops::inkling_state) const DOWN: &str = "inkling_state_gate_down";
-pub(in crate::ops::inkling_state) const WIDE: &str = "inkling_state_gate_wide";
 pub(in crate::ops::inkling_state) const PACK: &str = "inkling_state_gate_norm";
 pub(in crate::ops::inkling_state) const CHAIN_SCORES: &str = "inkling_state_chain_scores";
 pub(in crate::ops::inkling_state) const CHAIN_MIX: &str = "inkling_state_chain_mix";
@@ -113,7 +112,7 @@ struct GatePipelines {
 }
 
 impl GatePipelines {
-    fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize, wide: bool) -> Result<Self> {
+    fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize) -> Result<Self> {
         let down = if rows == 1 {
             pipeline(r, d, DOWN, 128, 0)?
         } else {
@@ -126,8 +125,9 @@ impl GatePipelines {
         } else {
             Some(pipeline(r, d, name, threads, 0)?.clone())
         };
-        let (name, threads) = if wide { (WIDE, 768) } else { (FINISH, THREADS) };
-        let finish = pipeline(r, d, name, threads, 0)?.clone();
+        // Short tiles need more parallel lanes per row for the tanh gathers.
+        let threads = if rows <= 32 { 768 } else { 256 };
+        let finish = pipeline(r, d, FINISH, threads, 0)?.clone();
         Ok(Self {
             down,
             up,
@@ -222,7 +222,7 @@ impl Controller {
         let args = group.as_flattened();
         check(e, d, args)?;
         check_more(e, d, &[table], args)?;
-        let gate = GatePipelines::new(r, d, rows, rows == 1)?;
+        let gate = GatePipelines::new(r, d, rows)?;
         let pack = pipeline(r, d, PACK, THREADS, 0)?;
         for args in group {
             encode_part(
@@ -526,7 +526,7 @@ impl Work {
         args[0] = out(&self.raw, &[1, W])?;
         check(e, d, &args)?;
         check_more(e, d, &[bank, residual, query, stat, table, lut], &args)?;
-        let gate = GatePipelines::new(r, d, 1, false)?;
+        let gate = GatePipelines::new(r, d, 1)?;
         let pair = pipeline(r, d, PAIR, THREADS, 0)?.clone();
         let dims = [n as u32, 1];
         encode(

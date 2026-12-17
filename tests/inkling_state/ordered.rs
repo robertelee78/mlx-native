@@ -476,7 +476,7 @@ fn ordered_chain_and_gates_preserve_both_contractions_and_round_once() {
         gain: buf(&d, DType::F32, &[1, W]),
         output: buf(&d, DType::BF16, &[1, W]),
     });
-    unavailable.register_source("inkling_state_gate_wide", "invalid Metal source");
+    unavailable.register_source("inkling_state_gate_finish", "invalid Metal source");
     e.start_capture();
     assert!(ctl.paths(&mut e, &mut unavailable, &d, &paths).is_err());
     assert!(ctl.paths(&mut e, &mut r, &d, &paths[..2]).is_err());

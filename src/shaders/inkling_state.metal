@@ -802,37 +802,21 @@ inline ushort ink_gate_round(float y, float scale, ushort gamma) {
     return ushort((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
+// Spread both tanh gathers across the whole group. The RMS tree still
+// uses exactly 144 ordered partials, independent of the launch width.
 kernel void inkling_state_gate_finish(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const float *msg [[buffer(2)]], device const float *forget [[buffer(3)]],
         device const float *gain [[buffer(4)]], device const uint *table [[buffer(5)]],
         device const ushort *gamma [[buffer(6)]], device ushort *dest [[buffer(7)]],
-        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
     if (row >= rows) return;
-    threadgroup float s[144];
-    const uint offset = (t / 16) * 256 + t % 16;
-    float squares = 0, y[16] = {};
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        const uint i = row * 2304 + offset + 16*k;
-        y[k] = ink_gate_blend(x[i], msg[i], forget[i], gain[i], table);
-        squares += y[k] * y[k];
-    }
-    const float scale = ink_ordered_scale(squares, s, t);
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        const uint i = offset + 16*k;
-        dest[row * 2304 + i] = ink_gate_round(y[k], scale, gamma[i]);
-    }
-}
-
-// A single live row needs more parallelism in the tanh and rounding stages.
-// The RMS tree still uses the same 144 ordered partials as a prompt tile.
-kernel void inkling_state_gate_wide(
-        constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
-        device const float *msg [[buffer(2)]], device const float *forget [[buffer(3)]],
-        device const float *gain [[buffer(4)]], device const uint *table [[buffer(5)]],
-        device const ushort *gamma [[buffer(6)]], device ushort *dest [[buffer(7)]],
-        uint t [[thread_index_in_threadgroup]], uint size [[threads_per_threadgroup]]) {
-    if (rows != 1) return;
+    x += row * 2304;
+    msg += row * 2304;
+    forget += row * 2304;
+    gain += row * 2304;
+    dest += row * 2304;
     threadgroup float s[144], y[2304];
     for (uint i = t; i < 2304; i += size)
         y[i] = ink_gate_blend(x[i], msg[i], forget[i], gain[i], table);
