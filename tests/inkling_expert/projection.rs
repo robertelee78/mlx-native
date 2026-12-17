@@ -588,6 +588,54 @@ fn tiny_first_factor(plane: &mut Plane) {
     }
 }
 
+// The first tensor stripe loses 2^-8 beside 2688^2. Cancellation
+// leaves 1 + 2^-20, but the ordered lanes keep the lost term: just
+// above the BF16 midpoint. A bound based only on the final sum fails.
+fn cancellation_above_midpoint(c: &mut Case) {
+    let k = c.k;
+    // At row 126 the largest expert ID (127) sorts last in the top eight.
+    let i = c.inputs.len() - 1;
+    let x = &mut c.inputs[i];
+    let w = &mut c.first.source[0];
+    for v in [&mut *x, &mut *w] {
+        v.codes.fill(0);
+        v.scales.fill(56); // E4M3 one
+        v.scales[0] = 126;
+        v.scales[4] = 126;
+        v.scales[k / 16 - 1] = 1;
+        v.codes[0] = 7;
+        v.codes[8] = 2;
+        v.codes[32] = 7;
+        v.codes[64] = 2;
+        v.codes[k / 2 - 1] = 1 << 4;
+        v.factor = 1.;
+    }
+    w.codes[32] |= 8;
+    w.scales[1] = 2;
+    assert_eq!(w.ordered_dot(true, k, x).to_bits(), 0x3f81);
+    c.codes.as_mut_slice::<u8>().unwrap()[i * k / 2..].copy_from_slice(&x.codes);
+    c.scales.as_mut_slice::<u8>().unwrap()[i * k / 16..].copy_from_slice(&x.scales);
+    c.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap()[i] = 1.;
+    let codec = ExpertCodec::nvfp4(1., 1.).unwrap();
+    let bytes = k / 64 * 36;
+    let width = if c.up.is_some() { N / 2 } else { N };
+    for row in c.first.data.as_mut_slice::<u8>().unwrap()[..width * bytes]
+        .chunks_exact_mut(bytes)
+        .step_by(PATTERNS)
+    {
+        codec.pack_row(&w.codes, &w.scales, row).unwrap();
+    }
+    c.first
+        .factors
+        .as_mut()
+        .unwrap()
+        .as_mut_slice::<f32>()
+        .unwrap()[0] = 1.;
+    for v in &mut c.first.source[..PATTERNS] {
+        v.factor = 1.;
+    }
+}
+
 #[test]
 fn grouped_panel_filter_matches_ordered_boundaries() {
     let d = MlxDevice::new().unwrap();
@@ -597,6 +645,9 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
         let pairs = alloc(&d, DType::F32, &[rows * 8, N / 2]);
         for k in [N, N / 2] {
             let mut c = Case::new(&d, true, k, k == N, rows as u32, &[rows as u32], 8);
+            if rows == 127 {
+                cancellation_above_midpoint(&mut c);
+            }
             c.panelize(&d);
             // Force the up column alone through gradual underflow. The gate
             // must still use its normal fold on the same hit and stripe.
