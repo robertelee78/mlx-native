@@ -160,6 +160,51 @@ fn router_retries_whole_simd_on_subnormal_in_a_ragged_tail() {
 }
 
 #[test]
+fn router_preserves_the_normal_lattice_boundary_after_unrolling() {
+    // (1+2^-7)^2 - (1+2^-6) = 2^-14. With both exponents -56 the
+    // residual is exactly F32::MIN_POSITIVE; lowering either exponent
+    // by one requires the precise path even though both inputs are normal.
+    const K: usize = 32 * 8 + 1;
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut x = alloc(&d, DType::BF16, &[2, K]);
+    let mut w = alloc(&d, DType::BF16, &[8, K]);
+    let logits = alloc(&d, DType::F32, &[2, 8]);
+    let status = alloc(&d, DType::U32, &[1]);
+    fill(&mut x, |i| {
+        let base = (71 - (i / K) as u16) << 7;
+        bf16::from_bits(match i % K {
+            0 => base + 1,
+            256 => base,
+            _ => 0,
+        })
+    });
+    fill(&mut w, |i| {
+        let col = i / K;
+        let base = (71 - (col % 2) as u16) << 7;
+        let sign = ((col / 2 % 2) as u16) << 15;
+        bf16::from_bits(
+            sign ^ match i % K {
+                0 => base + 1,
+                256 => (base + 2) | 0x8000,
+                _ => 0,
+            },
+        )
+    });
+    let mut e = d.command_encoder().unwrap();
+    Batch::new(2, &[2])
+        .unwrap()
+        .dispatch_router(&mut e, &mut r, &d, &x, &w, &logits, &status)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    assert_eq!(u(&status), &[0]);
+    for (i, v) in f(&logits).iter().enumerate() {
+        let expected = ((i as u32 / 2 % 2) << 31) | (0x0080_0000u32 >> (i / 8 + i % 2));
+        assert_eq!(v.to_bits(), expected, "row {}, expert {}", i / 8, i % 8);
+    }
+}
+
+#[test]
 fn top8_eighth_boundary_ties_one_ulp_and_zero_mass() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();

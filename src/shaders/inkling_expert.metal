@@ -58,9 +58,11 @@ inline float ie_sigmoid(float x) {
 // smaller than 2^57. Their products and all rounded partials are on the
 // 2^-126 lattice; even 2304 terms cannot overflow. Retry the entire
 // SIMD reduction for exceptional inputs, including nonzero subnormals.
-inline bool ie_router_normal(ushort bits) {
+// Encode [-56,56] as [0,112]. Unsigned wrap rejects smaller nonzero
+// magnitudes too. Zero of either sign is safe.
+inline uint ie_router_range(ushort bits) {
     const uint mag = bits & 0x7fffu;
-    return !mag || (mag >> 7) - 71u <= 112u;
+    return mag ? (mag >> 7) - 71u : 0u;
 }
 
 kernel void inkling_expert_router(
@@ -71,13 +73,15 @@ kernel void inkling_expert_router(
     if (g.x >= p.n || g.y >= p.rows) return;
     float sum = 0;
     if (ie_active(p, g.y)) {
-        bool retry = false;
+        uint range = 0;
+#pragma unroll(24)
         for (uint j = lane; j < p.k; j += 32) {
             const ushort a = x[g.y * p.k + j], b = router[g.x * p.k + j];
-            retry |= !ie_router_normal(a) || !ie_router_normal(b);
-            sum += ie_bf(a) * ie_bf(b);
+            range = max(range, max(ie_router_range(a), ie_router_range(b)));
+            // The product of two in-range BF16 values is exact in F32.
+            sum = fma(float(as_type<bfloat>(a)), float(as_type<bfloat>(b)), sum);
         }
-        if (simd_any(retry)) {
+        if (simd_any(range > 112u)) {
             sum = 0;
             for (uint j = lane; j < p.k; j += 32)
                 sum = ie_add(sum, ie_mul(ie_bf(x[g.y * p.k + j]), ie_bf(router[g.x * p.k + j])));
