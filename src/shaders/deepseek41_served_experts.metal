@@ -278,23 +278,33 @@ inline RoutedBlock load_routed_block(device const uchar *block) {
     return value;
 }
 
+inline float block_scale(uint e) {
+    return as_type<float>(e ? e << 23 : 0x00400000u);
+}
+
+inline float4 block_quartet(RoutedBlock block, uint j) {
+    const uchar4 codes = as_type<uchar4>(block.codes[j % 4]);
+    return expert_codes((ushort4(codes) >> (j < 4 ? 0 : 4)) & ushort4(15));
+}
+
+// Two consecutive quartets share one aligned load. Widen the BF16 bits
+// directly and preserve the serial F32 FMA order.
+inline float4 input_quartet(device const bfloat *x, uint j) {
+    const uint4 pair = reinterpret_cast<device const uint4 *>(x)[j / 2];
+    return as_type<float4>(uint4(as_type<ushort4>(j % 2 ? pair.zw : pair.xy)) << 16);
+}
+
 // The scale belongs to the entire 32-term dot, not its individual terms.
 template<typename X>
 inline float packed_dot(RoutedBlock block, device const X *x, float sum) {
-    const uint e = block.exponent;
-    float scale = as_type<float>(e ? e << 23 : 0x00400000u);
+    const float scale = block_scale(block.exponent);
     float group = 0;
 #pragma unroll
     for (uint j = 0; j < 8; ++j) {
-        const uchar4 codes = as_type<uchar4>(block.codes[j % 4]);
-        const ushort4 bits = (ushort4(codes) >> (j < 4 ? 0 : 4)) & ushort4(15);
-        const float4 w = expert_codes(bits);
+        const float4 w = block_quartet(block, j);
         float4 v;
         if constexpr (sizeof(X) == 2) {
-            // Two consecutive quartets share one aligned load. Widen the
-            // BF16 bits directly and preserve the serial F32 FMA order.
-            const uint4 pair = reinterpret_cast<device const uint4 *>(x)[j / 2];
-            v = as_type<float4>(uint4(as_type<ushort4>(j % 2 ? pair.zw : pair.xy)) << 16);
+            v = input_quartet(x, j);
         } else {
             v = reinterpret_cast<device const packed_float4 *>(x)[j];
         }
@@ -302,6 +312,26 @@ inline float packed_dot(RoutedBlock block, device const X *x, float sum) {
         for (uint i = 0; i < 4; ++i) group = fma(v[i], w[i], group);
     }
     return fma(scale, group, sum);
+}
+
+// Feed both independent accumulators from one input quartet. Each column
+// retains its original 32-term fold and its own power-of-two scale.
+inline void gate_up_dot(RoutedBlock gate, RoutedBlock up, device const bfloat *x,
+                        thread float& g, thread float& u) {
+    float a = 0, b = 0;
+#pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const float4 wg = block_quartet(gate, j);
+        const float4 wu = block_quartet(up, j);
+        const float4 v = input_quartet(x, j);
+#pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            a = fma(v[i], wg[i], a);
+            b = fma(v[i], wu[i], b);
+        }
+    }
+    g = fma(block_scale(gate.exponent), a, g);
+    u = fma(block_scale(up.exponent), b, u);
 }
 
 // Shared weights are stored as exact power-of-two scaled F32. Each group
@@ -458,8 +488,12 @@ kernel void ds41_decode_gate_up(
     for (uint i = lane; i < h / 32; i += 32) {
         const auto g_block = load_routed_block(gate + (row + i) * 17);
         const auto u_block = load_routed_block(up + (row + i) * 17);
-        g = packed_dot(g_block, x + 32 * i, g);
-        u = packed_dot(u_block, x + 32 * i, u);
+        if constexpr (FixedRows >= 4) {
+            gate_up_dot(g_block, u_block, x + 32 * i, g, u);
+        } else {
+            g = packed_dot(g_block, x + 32 * i, g);
+            u = packed_dot(u_block, x + 32 * i, u);
+        }
     }
     g = simd_sum(g);
     u = simd_sum(u);

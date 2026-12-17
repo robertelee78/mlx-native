@@ -45,12 +45,12 @@ inline void vector_head(device const packed_float4 *x, device const W *w,
 
 // The exact packed bank has 8 groups of 1024 columns and 8 heads per
 // group. Each lane fetches 16 channels at a time from the aligned bank;
-// input views still need only scalar alignment. Prefetch two columns for
-// pairs of rows, or all eight for the two three-row stripes at width six.
+// input views still need only scalar alignment. Cover four to six rows
+// in two stripes. Only width six benefits from prefetching all columns.
 template<uint R, typename Out>
 inline void verify(device const packed_float4 *input, device const uint4 *bank,
                    device Out *out, uint2 tile, uint lane, uint sg, threadgroup float *parts) {
-    constexpr uint stripe = R == 6 ? 3 : 2;
+    constexpr uint stripe = R == 4 ? 2 : 3;
     constexpr uint step = R == 6 ? 8 : 2;
     constexpr uint stride = 4096 / 16;
     constexpr uint count = R * 8;
