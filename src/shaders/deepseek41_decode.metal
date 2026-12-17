@@ -66,10 +66,26 @@ inline void scores(device const bfloat *q, device const bfloat *cache,
         for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
         #pragma clang loop unroll_count(4)
         for (uint d = start; d < start + step; d += 16) {
-            for (uint e = 0; e < 8; ++e) a[e] = T(q[lane.r(e) * 512 + d + lane.c(e)]);
-            for (uint e = 0; e < 16; ++e) {
-                device const bfloat *v = keys[e / 4];
-                b[e] = v ? T(v[d + lane.col + e % 4]) : T(0);
+            if constexpr (draft) {
+                for (uint e = 0; e < 8; ++e) a[e] = T(q[lane.r(e) * 512 + d + lane.c(e)]);
+                for (uint e = 0; e < 16; ++e) {
+                    device const bfloat *v = keys[e / 4];
+                    b[e] = v ? T(v[d + lane.col + e % 4]) : T(0);
+                }
+            } else {
+                // Each four-element run is contiguous. Packed loads keep
+                // the scalar alignment contract of the BF16 views.
+                for (uint i = 0; i < 2; ++i) {
+                    auto v = q + (lane.row + 8 * i) * 512 + d + lane.col;
+                    auto x = *reinterpret_cast<device const packed_bfloat4 *>(v);
+                    for (uint j = 0; j < 4; ++j) a[4 * i + j] = x[j];
+                }
+                for (uint i = 0; i < 4; ++i) {
+                    auto v = keys[i];
+                    bfloat4 x = v ? bfloat4(*reinterpret_cast<device const packed_bfloat4 *>(
+                        v + d + lane.col)) : bfloat4(0);
+                    for (uint j = 0; j < 4; ++j) b[4 * i + j] = x[j];
+                }
             }
             op.run(a, b, acc);
         }
@@ -77,17 +93,15 @@ inline void scores(device const bfloat *q, device const bfloat *cache,
     }
 }
 
-// One output tile across the key list. Target probabilities pass through
-// two consecutive products per 16 keys: nearest half, then the signed error.
-template<typename P, typename V, bool draft, typename Weight>
-inline void product(threadgroup const Weight *weights, threadgroup const ulong *tags,
-                    device const bfloat *cache, device const bfloat *block,
-                    Lane lane, uint column, uint count, thread float *out) {
-    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, draft,
+// The draft keeps head-major float probabilities and one 32-column tile.
+inline void draft_product(threadgroup const float *weights, threadgroup const ulong *tags,
+                          device const bfloat *cache, device const bfloat *block,
+                          Lane lane, uint column, uint count, thread float *out) {
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, true,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
-    auto a = op.template get_left_input_cooperative_tensor<P, V, float>();
-    auto b = op.template get_right_input_cooperative_tensor<P, V, float>();
+    auto a = op.get_left_input_cooperative_tensor<float, float, float>();
+    auto b = op.get_right_input_cooperative_tensor<float, float, float>();
     auto acc = op.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
@@ -96,17 +110,11 @@ inline void product(threadgroup const Weight *weights, threadgroup const ulong *
             device const bfloat *v = key(cache, block, tags[k + lane.row + 8 * i]);
             for (uint j = 0; j < 8; ++j) {
                 uint e = (j / 4) * 8 + 4 * i + j % 4;
-                b[e] = v ? V(v[column + lane.c(e)]) : V(0);
+                b[e] = v ? float(v[column + lane.c(e)]) : 0.0f;
             }
         }
-        for (uint pass = 0; pass < (draft ? 1u : 2u); ++pass) {
-            for (uint e = 0; e < 8; ++e) {
-                auto w = weights[lane.r(e) * (draft ? 160 : 128) + k + lane.c(e)];
-                if constexpr (draft) a[e] = w;
-                else a[e] = w[pass];
-            }
-            op.run(a, b, acc);
-        }
+        for (uint e = 0; e < 8; ++e) a[e] = weights[lane.r(e) * 160 + k + lane.c(e)];
+        op.run(a, b, acc);
     }
     for (uint e = 0; e < 16; ++e) out[e] = acc[e];
 }
@@ -165,7 +173,8 @@ kernel void deepseek41_decode_split(
         uint i = (e / 4) % 2, k = offset + lane.c(e);
         float w = tags[k] >= 2 ? fast::exp(fma(score[e], scale, -maximum[i])) : 0.0f;
         half hi = half(w);
-        weights[lane.r(e) * 128 + k] = half2(hi, half(w - float(hi)));
+        // Each 16-key block is already in the consuming tensor's lane order.
+        weights[(offset / 16 + e / 8) * 256 + id * 8 + e % 8] = half2(hi, half(w - float(hi)));
         sum[i] += tags[k] == 1 || (tags[k] >= 2 && !isfinite(score[e])) ? NAN : w;
     }
     for (uint i = 0; i < 2; ++i) {
@@ -182,12 +191,51 @@ kernel void deepseek41_decode_split(
             scratch[base + 513] = sums[0][h] + sums[1][h] + sums[2][h] + sums[3][h];
         }
     }
-    for (uint col = sg * 128; col < (sg + 1) * 128; col += 32) {
-        float tile[16];
-        product<half, bfloat, false>(weights, tags, cache, block, lane, col, count, tile);
+    // Share one key walk and probability load across two independent
+    // columns of tiles. Keep the high then residual product order in each.
+    constexpr auto pv = matmul2d_descriptor(16, 32, 16, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv, execution_simdgroup> op;
+    auto high = op.get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto low = op.get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto b = op.get_right_input_cooperative_tensor<half, bfloat, float>();
+    for (uint col = sg * 128; col < (sg + 1) * 128; col += 64) {
+        // Keep initialization and stores separate per tile. Interleaving
+        // both accumulators costs throughput on the M5 Ultra.
+        auto left = op.get_destination_cooperative_tensor<
+            remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
+        for (uint e = 0; e < 16; ++e) left[e] = 0.0f;
+        auto right = op.get_destination_cooperative_tensor<
+            remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
+        for (uint e = 0; e < 16; ++e) right[e] = 0.0f;
+        for (uint k = 0; k < count; k += 16) {
+            auto lo = key(cache, block, tags[k + lane.row]);
+            auto hi = key(cache, block, tags[k + lane.row + 8]);
+            for (uint e = 0; e < 8; ++e) {
+                half2 w = weights[k * 16 + id * 8 + e];
+                high[e] = w.x;
+                low[e] = w.y;
+            }
+            for (uint e = 0; e < 16; ++e) {
+                auto v = (e & 4) ? hi : lo;
+                b[e] = v ? v[col + lane.c(e)] : bfloat(0);
+            }
+            op.run(high, b, left);
+            op.run(low, b, left);
+            for (uint e = 0; e < 16; ++e) {
+                auto v = (e & 4) ? hi : lo;
+                b[e] = v ? v[col + 32 + lane.c(e)] : bfloat(0);
+            }
+            op.run(high, b, right);
+            op.run(low, b, right);
+        }
         for (uint e = 0; e < 16; ++e) {
             uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
-            scratch[base + col + lane.c(e)] = tile[e];
+            scratch[base + col + lane.c(e)] = left[e];
+        }
+        for (uint e = 0; e < 16; ++e) {
+            uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
+            scratch[base + col + 32 + lane.c(e)] = right[e];
         }
     }
 }
@@ -290,7 +338,7 @@ kernel void deepseek41_decode_dspark(
     float tile[2][16];
     for (uint part = 0; part < 2; ++part) {
         uint col = sg * 64 + 32 * part;
-        product<float, float, true>(prob, tags, ring, block, lane, col, count, tile[part]);
+        draft_product(prob, tags, ring, block, lane, col, count, tile[part]);
         for (uint e = 0; e < 16; e += 2) {
             uint h = lane.r(e);
             float2 v = float2(tile[part][e], tile[part][e+1]) / denom[h];
