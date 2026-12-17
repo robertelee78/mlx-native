@@ -575,6 +575,19 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
     }
 }
 
+fn tiny_first_factor(plane: &mut Plane) {
+    let tiny = f32::from_bits(0x40000);
+    plane
+        .factors
+        .as_mut()
+        .unwrap()
+        .as_mut_slice::<f32>()
+        .unwrap()[0] = tiny;
+    for row in &mut plane.source[..PATTERNS] {
+        row.factor = tiny;
+    }
+}
+
 #[test]
 fn grouped_panel_filter_matches_ordered_boundaries() {
     let d = MlxDevice::new().unwrap();
@@ -585,6 +598,11 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
         for k in [N, N / 2] {
             let mut c = Case::new(&d, true, k, k == N, rows as u32, &[rows as u32], 8);
             c.panelize(&d);
+            // Force the up column alone through gradual underflow. The gate
+            // must still use its normal fold on the same hit and stripe.
+            if let Some(up) = &mut c.up {
+                tiny_first_factor(up);
+            }
             let factors = c.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap();
             for (i, factor) in [
                 0.,
@@ -674,16 +692,7 @@ fn ordered_panels_preserve_split_factors_and_masked_slots() {
             // Physical bank zero is routed on the first row. Force gradual underflow
             // on only one projection while other experts exercise the LUT.
             let plane = case.up.as_mut().unwrap_or(&mut case.first);
-            let tiny = f32::from_bits(0x40000);
-            plane
-                .factors
-                .as_mut()
-                .unwrap()
-                .as_mut_slice::<f32>()
-                .unwrap()[0] = tiny;
-            for row in &mut plane.source[..PATTERNS] {
-                row.factor = tiny;
-            }
+            tiny_first_factor(plane);
             let mut e = d.command_encoder().unwrap();
             case.encode(&d, &mut e, &mut r, true);
             e.commit_and_wait().unwrap();
