@@ -80,7 +80,8 @@ pub fn dispatch_deepseek41_served_dense(
 
 /// Wide, single-partition BF16 projection. Same layout and rounding as
 /// [`dispatch_deepseek41_served_dense`], with BF16 input, weights and output.
-/// Requires M >= 2048 and N a multiple of 64 per group.
+/// Requires N a multiple of 64 per group and M >= 2048, except that M5 Ultra
+/// also accepts M >= 32 for main Q-B and grouped O-A (both unsplit).
 pub fn dispatch_deepseek41_served_dense_bf16(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
@@ -244,9 +245,12 @@ fn dispatch(
     } else {
         1
     };
-    // At most four partitions, each a whole number of K32 pairs.
+    let compact_output = matches!(product, Product::Compact);
+    // Neither main Q-B nor grouped O-A partitions K in the widened path.
+    let attention = compact_output
+        && matches!((groups, k, n), (1, 1280, 32768) | (8, 4096, 1024));
     let suffix = (32..2048).contains(&m)
-        && logical_n != 0
+        && (logical_n != 0 || attention)
         && k % 128 == 0
         && input.dtype() == DType::BF16
         && device.name() == "Apple M5 Ultra";
@@ -255,9 +259,8 @@ fn dispatch(
     } else {
         32
     };
-    let compact_output = matches!(product, Product::Compact);
     if compact_output && (tile != 64 || weight.dtype() != DType::BF16) {
-        return Err(err("BF16 output requires wide BF16 weights"));
+        return Err(err("BF16 output requires a supported BF16 tile"));
     }
     let name = match weight.dtype() {
         DType::BF16 if compact_output => COMPACT_BF16,
