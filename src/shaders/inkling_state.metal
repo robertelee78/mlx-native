@@ -374,3 +374,111 @@ kernel void NAME(constant InkProjection &p [[buffer(0)]], device const float4 *x
 INK_PROJECT(inkling_state_project1, 1)
 INK_PROJECT(inkling_state_project4, 4)
 INK_PROJECT(inkling_state_project8, 8)
+
+// Nine chunks of 256. Each chunk has 16 ordered chains, one per thread.
+// Carry across chunks first, then fold the four vectors, then their lanes.
+inline float ink_ordered_scale(float partial, threadgroup float *s, uint t) {
+    if (t < 144) s[t] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 16) {
+        float sum = 0;
+        for (uint i = 0; i < 9; ++i) sum += s[t + i * 16];
+        s[t] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        float z = 0;
+        for (uint i = 0; i < 4; ++i) z += ((s[i] + s[i+4]) + s[i+8]) + s[i+12];
+        s[0] = 1.0f / precise::sqrt(z / 2304.0f + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s[0];
+}
+
+// Exact reconstruction of one host exp(-x) word from a 64-value run.
+inline float ink_ordered_exp(float x, device const uint *table) {
+    constexpr uint first = 101u << 23, last = 134u << 23;
+    const uint mag = as_type<uint>(x) & 0x7fffffffu;
+    if (mag < first) return 1.0f;
+    if (mag >= last) return mag > 0x7f800000u ? x : 0.0f;
+    const uint index = mag - first, offset = (index >> 6) * 4, j = index & 63;
+    const uint base = table[offset], step = table[offset+1];
+    if (base == 0xffffffffu) return as_type<float>(table[step + j]);
+    const uint mask = (1u << (j & 31u)) - 1u;
+    const uint extra = popcount(table[offset+2] & (j < 32 ? mask : 0xffffffffu))
+                     + popcount(table[offset+3] & (j < 32 ? 0u : mask));
+    return as_type<float>(base - step * j - extra);
+}
+
+struct InkOrdered { uint n, rows; };
+inline device const float *ink_plane(constant InkOrdered &p, uint j, uint row,
+                                     device const float *bank, device const float *residual) {
+    return j + 1 == p.n ? residual + row * 2304 : bank + (j * p.rows + row) * 2304;
+}
+
+kernel void inkling_state_ordered_scores(
+        constant InkOrdered &p [[buffer(0)]], device const float *bank [[buffer(1)]],
+        device const float *residual [[buffer(2)]], device const float *q [[buffer(3)]],
+        device float2 *stats [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float *v = ink_plane(p, g.x, g.y, bank, residual);
+    const uint t = sg * 32 + lane, offset = (t / 16) * 256 + t % 16;
+    threadgroup float s[144];
+    float squares = 0;
+    if (t < 144) for (uint i = 0; i < 16; ++i) {
+        const float x = v[offset + 16 * i];
+        squares += x * x;
+    }
+    const float scale = ink_ordered_scale(squares, s, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The one-query GEMV contracts 64 strided FMA chains, then folds
+    // halves down to four lanes. Do not replace the final left fold.
+    if (t < 64) {
+        float dot = 0;
+        for (uint i = t; i < 2304; i += 64) dot = fma(q[i], v[i] * scale, dot);
+        s[t] = dot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float z = s[lane] + s[lane+32];
+        z += simd_shuffle_xor(z, 16);
+        z += simd_shuffle_xor(z, 8);
+        z += simd_shuffle_xor(z, 4);
+        const float b = simd_shuffle(z, 1), c = simd_shuffle(z, 2), d = simd_shuffle(z, 3);
+        if (lane == 0) stats[g.y * p.n + g.x] = float2(scale, ((z + b) + c) + d);
+    }
+}
+
+kernel void inkling_state_ordered_blend(
+        constant InkOrdered &p [[buffer(0)]], device const float *bank [[buffer(1)]],
+        device const float *residual [[buffer(2)]], device const bfloat *gamma [[buffer(3)]],
+        device const float2 *stats [[buffer(4)]], device const uint *table [[buffer(5)]],
+        device bfloat *dest [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float2 *st = stats + p.n * row;
+    threadgroup float s[144], a[5];
+    if (sg == 0) {
+        const float score = lane < p.n ? st[lane].y : -INFINITY;
+        const float peak = simd_max(score);
+        const float val = ink_ordered_exp(score * (1.0f / 48.0f) - peak * (1.0f / 48.0f), table);
+        float sum = 0;
+        for (uint j = 0; j < p.n; ++j) sum += simd_shuffle(val, ushort(j));
+        if (lane < p.n) a[lane] = val * (1.0f / sum);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = sg * 32 + lane, offset = (t / 16) * 256 + t % 16;
+    float squares = 0, y[16] = {};
+    if (t < 144) {
+        for (uint j = 0; j < p.n; ++j) {
+            device const float *v = ink_plane(p, j, row, bank, residual) + offset;
+            const float scale = st[j].x;
+            for (uint k = 0; k < 16; ++k) y[k] = fma(a[j], v[16*k] * scale, y[k]);
+        }
+        for (uint k = 0; k < 16; ++k) squares += y[k] * y[k];
+    }
+    const float scale = ink_ordered_scale(squares, s, t);
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        const uint i = offset + 16 * k;
+        dest[row * 2304 + i] = bfloat((y[k] * scale) * float(gamma[i]));
+    }
+}

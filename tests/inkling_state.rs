@@ -369,6 +369,8 @@ fn attention_cost() {
 mod carry;
 #[path = "inkling_state/depth.rs"]
 mod depth;
+#[path = "inkling_state/ordered.rs"]
+mod ordered_cases;
 #[path = "inkling_state/replay.rs"]
 mod replay;
 

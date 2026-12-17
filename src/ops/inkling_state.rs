@@ -21,6 +21,8 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use metal::MTLSize;
 
+pub mod ordered;
+
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
 const ATTN: &str = "inkling_state_attention";
