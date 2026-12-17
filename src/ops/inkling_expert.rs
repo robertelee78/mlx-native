@@ -188,6 +188,29 @@ fn matrix(x: &MlxBuffer) -> Result<(usize, usize)> {
     }
 }
 
+fn checked_pipeline<'a>(
+    r: &'a mut KernelRegistry,
+    d: &MlxDevice,
+    name: &str,
+) -> Result<&'a metal::ComputePipelineState> {
+    let metal = d.metal_device();
+    let pipeline = r.get_pipeline(name, metal)?;
+    let min_threads = if matches!(name, NV_GATHER | MX_GATHER) {
+        128
+    } else {
+        32
+    };
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < min_threads
+        || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
+    {
+        return Err(invalid(
+            "requires SIMD32 and sufficient threadgroup resources",
+        ));
+    }
+    Ok(pipeline)
+}
+
 // Slot zero is the parameter record, slot one the read-modify-write status.
 // Absent read-only shader arguments get inline aligned bytes, never unrelated
 // buffer views with a different required alignment or hidden dependencies.
@@ -228,16 +251,7 @@ fn encode(
         }
         bindings[i + 2].1 = KernelArg::Buffer(a.buffer);
     }
-    let metal = d.metal_device();
-    let pipeline = r.get_pipeline(name, metal)?;
-    if pipeline.thread_execution_width() != 32
-        || pipeline.max_total_threads_per_threadgroup() < 32
-        || pipeline.static_threadgroup_memory_length() > metal.max_threadgroup_memory_length()
-    {
-        return Err(invalid(
-            "requires SIMD32 and sufficient threadgroup resources",
-        ));
-    }
+    let pipeline = checked_pipeline(r, d, name)?;
     if e.is_capturing() {
         let ranges = |write| {
             std::iter::once(status.range)
@@ -255,9 +269,6 @@ fn encode(
     // SIMD groups of eight columns. The gather needs one thread per expert.
     let mut grid = grid;
     let groups = if matches!(name, NV_GATHER | MX_GATHER) {
-        if pipeline.max_total_threads_per_threadgroup() < 128 {
-            return Err(invalid("expert gather requires 128 threads"));
-        }
         4
     } else if name == NV_ROW8 {
         let groups = 4.min(pipeline.max_total_threads_per_threadgroup() / 32);
@@ -622,6 +633,10 @@ impl Batch {
             } else {
                 (MX_GATHER, MTLSize::new(1, 1, 1))
             };
+            // Resolve the consumer before encoding any scratch writes. The
+            // gather validates the same bindings with stricter write access.
+            let consumer = if nv { NV_GROUPED } else { MX_GROUPED };
+            checked_pipeline(r, d, consumer)?;
             encode(e, r, d, gather, &p, status, &args, grid)?;
             map.write = false;
             args[9] = Some(map);
@@ -634,7 +649,7 @@ impl Batch {
                 e,
                 r,
                 d,
-                if nv { NV_GROUPED } else { MX_GROUPED },
+                consumer,
                 &p,
                 status,
                 &args,

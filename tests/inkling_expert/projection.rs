@@ -456,6 +456,10 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
         };
         let mut e = d.command_encoder().unwrap();
         assert!(project(&case, Batch::new(5, &[4, 5]).unwrap(), &mut r, &mut e).is_err());
+        let status = std::mem::replace(&mut case.status, map.slice_view(0, 1));
+        let err = project(&case, case.batch, &mut r, &mut e).unwrap_err();
+        assert!(err.to_string().contains("overlapping mutable ranges"));
+        case.status = status;
         project(&case, case.batch, &mut r, &mut e).unwrap();
         e.commit_and_wait().unwrap();
         if nv {
