@@ -416,20 +416,19 @@ inline device const float *ink_plane(constant InkOrdered &p, uint j, uint row,
     return j + 1 == p.n ? residual + row * 2304 : bank + (j * p.rows + row) * 2304;
 }
 
-kernel void inkling_state_ordered_scores(
-        constant InkOrdered &p [[buffer(0)]], device const float *bank [[buffer(1)]],
-        device const float *residual [[buffer(2)]], device const float *q [[buffer(3)]],
-        device float2 *stats [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    device const float *v = ink_plane(p, g.x, g.y, bank, residual);
-    const uint t = sg * 32 + lane, offset = (t / 16) * 256 + t % 16;
-    threadgroup float s[144];
+inline float ink_row_scale(device const float *v, threadgroup float *s, uint t) {
+    const uint offset = (t / 16) * 256 + t % 16;
     float squares = 0;
     if (t < 144) for (uint i = 0; i < 16; ++i) {
         const float x = v[offset + 16 * i];
         squares += x * x;
     }
-    const float scale = ink_ordered_scale(squares, s, t);
+    return ink_ordered_scale(squares, s, t);
+}
+
+inline void ink_ordered_dot(device const float *v, device const float *q, float scale,
+                            threadgroup float *s, uint t, device float2 *dest) {
+    // Every SIMD group must finish reading the scale before scratch reuse.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The one-query GEMV contracts 64 strided FMA chains, then folds
     // halves down to four lanes. Do not replace the final left fold.
@@ -439,35 +438,48 @@ kernel void inkling_state_ordered_scores(
         s[t] = dot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        float z = s[lane] + s[lane+32];
+    if (t < 32) {
+        float z = s[t] + s[t+32];
         z += simd_shuffle_xor(z, 16);
         z += simd_shuffle_xor(z, 8);
         z += simd_shuffle_xor(z, 4);
         const float b = simd_shuffle(z, 1), c = simd_shuffle(z, 2), d = simd_shuffle(z, 3);
-        if (lane == 0) stats[g.y * p.n + g.x] = float2(scale, ((z + b) + c) + d);
+        if (t == 0) *dest = float2(scale, ((z + b) + c) + d);
     }
 }
 
-kernel void inkling_state_ordered_blend(
+kernel void inkling_state_ordered_scores(
         constant InkOrdered &p [[buffer(0)]], device const float *bank [[buffer(1)]],
-        device const float *residual [[buffer(2)]], device const bfloat *gamma [[buffer(3)]],
-        device const float2 *stats [[buffer(4)]], device const uint *table [[buffer(5)]],
-        device bfloat *dest [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+        device const float *residual [[buffer(2)]], device const float *q [[buffer(3)]],
+        device float2 *stats [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    device const float2 *st = stats + p.n * row;
-    threadgroup float s[144], a[5];
-    if (sg == 0) {
-        const float score = lane < p.n ? st[lane].y : -INFINITY;
+    device const float *v = ink_plane(p, g.x, g.y, bank, residual);
+    const uint t = sg * 32 + lane;
+    threadgroup float s[144];
+    const float scale = ink_row_scale(v, s, t);
+    ink_ordered_dot(v, q, scale, s, t, stats + g.y * p.n + g.x);
+}
+
+inline void ink_ordered_weights(uint n, device const float2 *st, device const uint *table,
+                                threadgroup float *a, uint t) {
+    if (t < 32) {
+        const float score = t < n ? st[t].y : -INFINITY;
         const float peak = simd_max(score);
         const float val = ink_ordered_exp(score * (1.0f / 48.0f) - peak * (1.0f / 48.0f), table);
         float sum = 0;
-        for (uint j = 0; j < p.n; ++j) sum += simd_shuffle(val, ushort(j));
-        if (lane < p.n) a[lane] = val * (1.0f / sum);
+        for (uint j = 0; j < n; ++j) sum += simd_shuffle(val, ushort(j));
+        if (t < n) a[t] = val * (1.0f / sum);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint t = sg * 32 + lane, offset = (t / 16) * 256 + t % 16;
-    float squares = 0, y[16] = {};
+}
+
+inline float ink_ordered_row(constant InkOrdered &p, device const float *bank,
+                             device const float *residual, device const float2 *st,
+                             device const uint *table, uint row, uint t,
+                             threadgroup float *s, threadgroup float *a, thread float *y) {
+    ink_ordered_weights(p.n, st, table, a, t);
+    const uint offset = (t / 16) * 256 + t % 16;
+    float squares = 0;
     if (t < 144) {
         for (uint j = 0; j < p.n; ++j) {
             device const float *v = ink_plane(p, j, row, bank, residual) + offset;
@@ -476,9 +488,256 @@ kernel void inkling_state_ordered_blend(
         }
         for (uint k = 0; k < 16; ++k) squares += y[k] * y[k];
     }
-    const float scale = ink_ordered_scale(squares, s, t);
+    return ink_ordered_scale(squares, s, t);
+}
+
+kernel void inkling_state_ordered_blend(
+        constant InkOrdered &p [[buffer(0)]], device const float *bank [[buffer(1)]],
+        device const float *residual [[buffer(2)]], device const bfloat *gamma [[buffer(3)]],
+        device const float2 *stats [[buffer(4)]], device const uint *table [[buffer(5)]],
+        device bfloat *dest [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = sg * 32 + lane, offset = (t / 16) * 256 + t % 16;
+    threadgroup float s[144], a[5];
+    float y[16] = {};
+    const float scale = ink_ordered_row(p, bank, residual, stats + p.n * row, table, row, t, s, a, y);
     if (t < 144) for (uint k = 0; k < 16; ++k) {
         const uint i = offset + 16 * k;
         dest[row * 2304 + i] = bfloat((y[k] * scale) * float(gamma[i]));
     }
+}
+
+// Keep the raw state for the gate; the caller populated the message half.
+kernel void inkling_state_gate_pair(
+        constant InkOrdered &p [[buffer(0)]], device const float *bank [[buffer(1)]],
+        device const float *residual [[buffer(2)]], device float *raw [[buffer(3)]],
+        device const float2 *stats [[buffer(4)]], device const uint *table [[buffer(5)]],
+        device float *pair [[buffer(6)]], uint t [[thread_index_in_threadgroup]]) {
+    if (p.n < 2 || p.n > 5 || p.rows != 1) return;
+    threadgroup float s[144], a[5];
+    float y[16] = {};
+    const float scale = ink_ordered_row(p, bank, residual, stats, table, 0, t, s, a, y);
+    const uint offset = (t / 16) * 256 + t % 16;
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        const uint i = offset + 16 * k;
+        raw[i] = y[k];
+        pair[i] = y[k] * scale;
+    }
+}
+
+// Separate views keep successive depth writers on the device without
+// gathering them into a temporary bank.
+inline device const float *ink_chain_plane(uint i, device const float *a,
+        device const float *b, device const float *c, device const float *d, device const float *e) {
+    return i == 0 ? a : i == 1 ? b : i == 2 ? c : i == 3 ? d : e;
+}
+
+kernel void inkling_state_chain_scores(
+        constant InkOrdered &p [[buffer(0)]], device const float *a [[buffer(1)]],
+        device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
+        device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
+        device const float *query [[buffer(6)]], device float2 *stats [[buffer(7)]],
+        uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    if (g.x >= p.n || g.y >= p.rows || p.n > 5 || p.rows > 4) return;
+    device const float *v = ink_chain_plane(g.x, a, b, c, d, e);
+    device const float *q = query + 2304 * g.y;
+    device float2 *dest = stats + g.y * p.n + g.x;
+    threadgroup float s[144];
+    const float scale = ink_row_scale(v, s, t);
+    if (p.rows == 1) {
+        ink_ordered_dot(v, q, scale, s, t, dest);
+    } else if (t < 32) {
+        // Multi-query scores are a left-to-right FMA chain, not a GEMV tree.
+        float sum = 0;
+        for (uint i = 0; i < 2304; i += 32) {
+            const float x = v[i + lane] * scale, w = q[i + lane];
+            for (ushort j = 0; j < 32; ++j)
+                sum = fma(simd_shuffle(w, j), simd_shuffle(x, j), sum);
+        }
+        if (t == 0) *dest = float2(scale, sum);
+    }
+}
+
+kernel void inkling_state_chain_mix(
+        constant InkOrdered &p [[buffer(0)]], device const float *a [[buffer(1)]],
+        device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
+        device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
+        device const float2 *stats [[buffer(6)]], device const uint *table [[buffer(7)]],
+        device float *dest [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+        uint t [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows || p.n < 2 || p.n > 5 || p.rows > 4) return;
+    threadgroup float coeff[5];
+    device const float2 *st = stats + p.n * row;
+    ink_ordered_weights(p.n, st, table, coeff, t);
+    if (t < 144) {
+        const uint offset = (t / 16) * 256 + t % 16;
+        float y[16] = {};
+        for (uint j = 0; j < p.n; ++j) {
+            device const float *v = ink_chain_plane(j, a, b, c, d, e) + offset;
+            const float scale = st[j].x;
+            for (uint k = 0; k < 16; ++k) y[k] = fma(coeff[j], v[16*k] * scale, y[k]);
+        }
+        for (uint k = 0; k < 16; ++k) dest[row * 2304 + offset + 16*k] = y[k];
+    }
+}
+
+kernel void inkling_state_chain_norm(
+        constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const bfloat *gamma [[buffer(2)]], device bfloat *dest [[buffer(3)]],
+        uint t [[thread_index_in_threadgroup]]) {
+    if (rows != 1) return;
+    threadgroup float s[144];
+    const uint offset = (t / 16) * 256 + t % 16;
+    float squares = 0, y[16] = {};
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        y[k] = x[offset + 16*k];
+        squares += y[k] * y[k];
+    }
+    const float scale = ink_ordered_scale(squares, s, t);
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        const uint i = offset + 16*k;
+        dest[i] = bfloat((y[k] * scale) * float(gamma[i]));
+    }
+}
+
+kernel void inkling_state_chain_expand(
+        constant uint &width [[buffer(0)]], device const ushort *x [[buffer(1)]],
+        device float *dest [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    if (t < width) dest[t] = as_type<float>(uint(x[t]) << 16);
+}
+
+// Exact host tanh for finite F32 probes. Keep nonfinite gate projections
+// nonfinite so a bad intermediate cannot become a saturated finite output.
+inline float ink_gate_tanh(float x, device const uint *table) {
+    constexpr uint first = 114u << 23, last = 131u << 23;
+    const uint bits = as_type<uint>(x);
+    const uint mag = bits & 0x7fffffffu, sign = bits & 0x80000000u;
+    if (mag < first || mag >= 0x7f800000u) return x;
+    if (mag >= last) return as_type<float>(sign | 0x3f800000u);
+    const uint j = mag - first, slot = (j >> 5) * 3u;
+    const uint mask = (1u << (j & 31u)) - 1u;
+    const uint delta = popcount(table[slot+1] & mask) + 2u * popcount(table[slot+2] & mask);
+    return as_type<float>(sign | (table[slot] + delta));
+}
+
+inline uint ink_mag(float x) { return as_type<uint>(x) & 0x7fffffffu; }
+
+// Metal may flush subnormal operands and results even in precise mode.
+// Only the exceptional exponent range needs an exact significand product.
+inline float ink_gate_mul(float x, float y) {
+    const uint a = ink_mag(x), b = ink_mag(y), ea = a >> 23, eb = b >> 23;
+    if ((ea && eb && ea + eb >= 128) || ea == 255 || eb == 255) return x * y;
+    const uint sign = (as_type<uint>(x) ^ as_type<uint>(y)) & 0x80000000u;
+    if (!a || !b) return as_type<float>(sign);
+    const int power = int(max(ea, 1u) + max(eb, 1u)) - 300;
+    const ulong product = ulong((a & 0x7fffffu) | (ea ? 0x800000u : 0u)) *
+                                 ((b & 0x7fffffu) | (eb ? 0x800000u : 0u));
+    const uint high = uint(product >> 32);
+    const int lead = high ? 63 - int(clz(high)) : 31 - int(clz(uint(product)));
+    const int shift = max(lead - 23, -149 - power);
+    if (shift > 48) return as_type<float>(sign);
+    uint m = uint(product >> shift);
+    if (shift > 0) {
+        const ulong mid = 1ul << (shift - 1);
+        const ulong tail = product & ((mid << 1) - 1ul);
+        m += uint(tail > mid || (tail == mid && (m & 1u)));
+    }
+    const uint exponent = uint(max(0, power + lead + 126));
+    return as_type<float>(sign | ((exponent << 23) + m));
+}
+
+// When cancellation could produce a subnormal, or a subnormal addend
+// could affect rounding, sum in units 2^32 larger. A subnormal result is
+// already an integral number of binary32 minimum steps.
+inline float ink_gate_lift(float v) {
+    const uint bits = as_type<uint>(v);
+    if (ink_mag(v) >= 0x800000u) return as_type<float>(bits + (32u << 23));
+    const float scaled = float(ink_mag(v)) * 0x1p-117f;
+    return as_type<float>(as_type<uint>(scaled) | (bits & 0x80000000u));
+}
+
+inline float ink_gate_add(float a, float b) {
+    const uint magnitude = max(ink_mag(a), ink_mag(b));
+    if (magnitude >= (27u << 23) || magnitude == 0) return a + b;
+    const float lifted = ink_gate_lift(a) + ink_gate_lift(b);
+    const uint bits = as_type<uint>(lifted), e = ink_mag(lifted) >> 23;
+    if (e > 32) return as_type<float>(bits - (32u << 23));
+    if (!e) return lifted;
+    return as_type<float>((bits & 0x80000000u) | (((bits & 0x7fffffu) | 0x800000u) >> (33u - e)));
+}
+
+kernel void inkling_state_gate_norm(
+        constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *msg [[buffer(2)]], device float *pair [[buffer(3)]],
+        uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    if (g / 2 >= rows) return;
+    threadgroup float s[144];
+    const uint offset = (t / 16) * 256 + t % 16;
+    device const float *src = ((g & 1) ? msg : x) + (g / 2) * 2304;
+    float squares = 0, y[16] = {};
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        y[k] = src[offset + 16*k];
+        squares += y[k] * y[k];
+    }
+    const float scale = ink_ordered_scale(squares, s, t);
+    if (t < 144) for (uint k = 0; k < 16; ++k)
+        pair[g * 2304 + offset + 16*k] = ink_gate_mul(y[k], scale);
+}
+
+inline float ink_gate_blend(float x, float msg, float forget, float gain, device const uint *table) {
+    const float a = ink_gate_tanh(forget, table), b = ink_gate_tanh(gain, table);
+    return ink_gate_add(ink_gate_mul(1.0f - a, x), ink_gate_mul(b, msg));
+}
+
+inline ushort ink_gate_round(float y, float scale, ushort gamma) {
+    const float g = as_type<float>(uint(gamma) << 16);
+    const uint u = as_type<uint>(ink_gate_mul(ink_gate_mul(y, scale), g));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return ushort((u >> 16) | 0x40u);
+    return ushort((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+kernel void inkling_state_gate_finish(
+        constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *msg [[buffer(2)]], device const float *forget [[buffer(3)]],
+        device const float *gain [[buffer(4)]], device const uint *table [[buffer(5)]],
+        device const ushort *gamma [[buffer(6)]], device ushort *dest [[buffer(7)]],
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    if (row >= rows) return;
+    threadgroup float s[144];
+    const uint offset = (t / 16) * 256 + t % 16;
+    float squares = 0, y[16] = {};
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        const uint i = row * 2304 + offset + 16*k;
+        y[k] = ink_gate_blend(x[i], msg[i], forget[i], gain[i], table);
+        squares += y[k] * y[k];
+    }
+    const float scale = ink_ordered_scale(squares, s, t);
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        const uint i = offset + 16*k;
+        dest[row * 2304 + i] = ink_gate_round(y[k], scale, gamma[i]);
+    }
+}
+
+// A single live row needs more parallelism in the tanh and rounding stages.
+// The RMS tree still uses the same 144 ordered partials as a prompt tile.
+kernel void inkling_state_gate_wide(
+        constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *msg [[buffer(2)]], device const float *forget [[buffer(3)]],
+        device const float *gain [[buffer(4)]], device const uint *table [[buffer(5)]],
+        device const ushort *gamma [[buffer(6)]], device ushort *dest [[buffer(7)]],
+        uint t [[thread_index_in_threadgroup]], uint size [[threads_per_threadgroup]]) {
+    if (rows != 1) return;
+    threadgroup float s[144], y[2304];
+    for (uint i = t; i < 2304; i += size)
+        y[i] = ink_gate_blend(x[i], msg[i], forget[i], gain[i], table);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint offset = (t / 16) * 256 + t % 16;
+    float squares = 0;
+    if (t < 144) for (uint k = 0; k < 16; ++k) {
+        const float z = y[offset + 16*k];
+        squares += z * z;
+    }
+    const float scale = ink_ordered_scale(squares, s, t);
+    for (uint i = t; i < 2304; i += size) dest[i] = ink_gate_round(y[i], scale, gamma[i]);
 }

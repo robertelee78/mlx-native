@@ -26,6 +26,9 @@ const MX_MV: &str = "inkling_expert_mxfp8_mv";
 const MX_MM: &str = "inkling_expert_mxfp8_mm";
 const NV_ORDERED_MV: &str = "inkling_expert_nvfp4_ordered_mv";
 const NV_ROW8: &str = "inkling_expert_nvfp4_row8";
+const PANEL_ROW8: &str = "inkling_expert_panel_row8";
+const PANEL_MIXED: &str = "inkling_expert_panel_mixed";
+const PANEL_GROUPED: &str = "inkling_expert_panel_packed";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
@@ -44,6 +47,9 @@ pub(crate) const KERNELS: &[&str] = &[
     MX_MM,
     NV_ORDERED_MV,
     NV_ROW8,
+    PANEL_ROW8,
+    PANEL_MIXED,
+    PANEL_GROUPED,
     NV_ORDERED_MM,
     MX_ORDERED_MV,
     MX_ORDERED_MM,
@@ -81,6 +87,23 @@ impl GroupedScratch<'_> {
 }
 
 /// Physical bank `U8[P,N,row_bytes]`, including the expert axis when P=1.
+///
+/// Ordered top-eight projections (including grouped dispatch) also accept
+/// four-column NVFP4 panels. Use contiguous, four-byte-aligned U8
+/// `[P,W/4,B,4]` with byte strides `[W*B,4*B,4,1]`. At each wire byte
+/// offset (including scales), the last axis holds four consecutive output
+/// columns. This is a byte transpose, not a change to K packing.
+///
+/// * [`Projection::W2`]: W=2304, B=648. Panel j holds columns 4j..4j+4.
+/// * [`Projection::W13Split`]: both weights must be panels, W=1152, B=1296.
+///   For each physical expert concatenate the panels in `gate` then `up`
+///   order. Global panel j holds `[gate(2j), up(2j), gate(2j+1), up(2j+1)]`.
+///   Thus **both** buffers contain both projections. Factors still belong
+///   to the logical projections: use `gate.factors[p]` on even columns and
+///   `up.factors[p]` on odd columns in either buffer. They may be shared.
+///
+/// Both halves and their factors use the same physical-to-logical expert
+/// map. The caller supplies this ordering; dispatch does not inspect bytes.
 #[derive(Clone, Copy)]
 pub enum Packed<'a> {
     /// Wire 40, 36 bytes per 64 values. Factors are direct binary32
@@ -270,11 +293,16 @@ fn encode(
     let mut grid = grid;
     let groups = if matches!(name, NV_GATHER | MX_GATHER) {
         4
-    } else if name == NV_ROW8 {
+    } else if name == PANEL_GROUPED {
+        // Grid width already counts four-column panels, not columns.
+        let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
+        grid.width = grid.width.div_ceil(groups);
+        groups
+    } else if matches!(name, NV_ROW8 | PANEL_ROW8) {
         let groups = 4.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(8 * groups);
         groups
-    } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM) {
+    } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM | PANEL_MIXED) {
         let n = grid
             .width
             .min(16)
@@ -295,7 +323,7 @@ fn encode(
 }
 
 impl<'a> Packed<'a> {
-    fn planes(self, nv: bool, shape: &[usize; 3]) -> Result<(Arg<'a>, Option<Arg<'a>>)> {
+    fn planes(self, nv: bool, shape: &[usize]) -> Result<(Arg<'a>, Option<Arg<'a>>)> {
         let (data, factor) = match self {
             Self::Nvfp4 { weights, factors } if nv => {
                 (weights, Some(arg(factors, DType::F32, &[shape[0]], false)?))
@@ -303,7 +331,11 @@ impl<'a> Packed<'a> {
             Self::Mxfp8(data) if !nv => (data, None),
             _ => return Err(invalid("inconsistent bank codecs")),
         };
-        Ok((arg(data, DType::U8, shape, false)?, factor))
+        let weights = arg(data, DType::U8, shape, false)?;
+        if shape.len() == 4 && (weights.range.0 % 4 != 0 || data.byte_offset() % 4 != 0) {
+            return Err(invalid("NVFP4 panel requires four-byte alignment"));
+        }
+        Ok((weights, factor))
     }
 }
 
@@ -563,19 +595,28 @@ impl Batch {
         };
         let a = if slotted { rows * slots } else { rows };
         let bytes = if nv { k / 64 * 36 } else { k / 32 * 33 };
-        let shape = [
-            expert_ids.len(),
-            if up.is_some() { n / 2 } else { n },
-            bytes,
-        ];
-        let (w, factor) = bank.planes(nv, &shape)?;
+        let panel = matches!(bank, Packed::Nvfp4 { weights, .. } if weights.shape().len() == 4);
+        let bank_width = if up.is_some() { n / 2 } else { n };
+        let shape: &[usize] = if panel {
+            if !ordered || slots != 8 || !(slotted || up.is_some()) {
+                return Err(invalid(
+                    "NVFP4 panels require ordered top-eight W13Split or W2",
+                ));
+            }
+            &[expert_ids.len(), bank_width / 4, bytes, 4]
+        } else {
+            &[expert_ids.len(), bank_width, bytes]
+        };
+        let (w, factor) = bank.planes(nv, shape)?;
         let (w_up, factor_up) = if let Some(up) = up {
-            let (w, f) = up.planes(nv, &shape)?;
+            let (w, f) = up.planes(nv, shape)?;
             (Some(w), f)
         } else {
             (None, None)
         };
         let name = match (ordered, nv, rows == 1) {
+            (true, true, true) if panel => PANEL_ROW8,
+            (true, true, false) if panel => PANEL_MIXED,
             (false, true, true) => NV_MV,
             (false, true, false) => NV_MM,
             (false, false, true) => MX_MV,
@@ -635,7 +676,13 @@ impl Batch {
             };
             // Resolve the consumer before encoding any scratch writes. The
             // gather validates the same bindings with stricter write access.
-            let consumer = if nv { NV_GROUPED } else { MX_GROUPED };
+            let consumer = if panel {
+                PANEL_GROUPED
+            } else if nv {
+                NV_GROUPED
+            } else {
+                MX_GROUPED
+            };
             checked_pipeline(r, d, consumer)?;
             encode(e, r, d, gather, &p, status, &args, grid)?;
             map.write = false;

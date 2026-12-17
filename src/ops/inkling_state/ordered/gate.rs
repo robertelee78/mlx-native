@@ -1,0 +1,513 @@
+//! Ordered rank-64 message gates. All rows are live. Retain buffers and
+//! tables until completion and validate finite results before publishing
+//! state. No dispatch submits work or reads device results on the host.
+use super::*;
+
+pub(in crate::ops::inkling_state) const PAIR: &str = "inkling_state_gate_pair";
+pub(in crate::ops::inkling_state) const FINISH: &str = "inkling_state_gate_finish";
+pub(in crate::ops::inkling_state) const WIDE: &str = "inkling_state_gate_wide";
+pub(in crate::ops::inkling_state) const PACK: &str = "inkling_state_gate_norm";
+pub(in crate::ops::inkling_state) const CHAIN_SCORES: &str = "inkling_state_chain_scores";
+pub(in crate::ops::inkling_state) const CHAIN_MIX: &str = "inkling_state_chain_mix";
+pub(in crate::ops::inkling_state) const CHAIN_NORM: &str = "inkling_state_chain_norm";
+pub(in crate::ops::inkling_state) const CHAIN_EXPAND: &str = "inkling_state_chain_expand";
+
+// Below 2^-13 tanh(x) rounds to x; at and above 16 it rounds to one.
+// Store the first word and two bit planes of 31 successive increments.
+const TANH_FIRST: u32 = 114 << 23;
+const TANH_LAST: u32 = 131 << 23;
+const TANH_WORDS: usize = ((TANH_LAST - TANH_FIRST) / 32 * 3) as usize;
+
+/// Immutable, device-local host exp and tanh maps. Share across submissions.
+pub struct Controller {
+    pub depth: Depth,
+    table: MlxBuffer,
+}
+
+/// A single-row instance of [`Controller::tile`]. Inputs and weights may
+/// be shared across paths. Each owned scratch/output view must be disjoint
+/// from all other bindings, including those of other paths.
+pub struct Path<'a> {
+    pub x: &'a MlxBuffer,
+    pub msg: &'a MlxBuffer,
+    pub gamma: &'a MlxBuffer,
+    pub down: &'a MlxBuffer,
+    pub forget_w: &'a MlxBuffer,
+    pub gain_w: &'a MlxBuffer,
+    pub pair: MlxBuffer,
+    pub mid: MlxBuffer,
+    pub forget: MlxBuffer,
+    pub gain: MlxBuffer,
+    pub output: MlxBuffer,
+}
+
+// One binding per logical buffer, marked writable if any stage writes it.
+// Read-after-write transitions are annotated separately during encoding.
+type Bindings<'a> = [Arg<'a>; 11];
+
+#[allow(clippy::too_many_arguments)]
+fn bindings<'a>(
+    rows: usize,
+    x: &'a MlxBuffer,
+    msg: &'a MlxBuffer,
+    pair: &'a MlxBuffer,
+    mid: &'a MlxBuffer,
+    forget: &'a MlxBuffer,
+    gain: &'a MlxBuffer,
+    gamma: &'a MlxBuffer,
+    down: &'a MlxBuffer,
+    forget_w: &'a MlxBuffer,
+    gain_w: &'a MlxBuffer,
+    output: &'a MlxBuffer,
+) -> Result<Bindings<'a>> {
+    let shape = [rows, W];
+    Ok([
+        f(x, &shape)?,
+        f(msg, &shape)?,
+        out(pair, &[rows, 2 * W])?.aligned(16)?,
+        out(mid, &[rows, 64])?.aligned(16)?,
+        out(forget, &shape)?,
+        out(gain, &shape)?,
+        b(gamma, &[W])?,
+        b(down, &[64, 2 * W])?.aligned(8)?,
+        b(forget_w, &[W, 64])?.aligned(8)?,
+        b(gain_w, &[W, 64])?.aligned(8)?,
+        bout(output, &shape)?,
+    ])
+}
+
+impl Path<'_> {
+    fn bindings(&self) -> Result<Bindings<'_>> {
+        bindings(
+            1,
+            self.x,
+            self.msg,
+            &self.pair,
+            &self.mid,
+            &self.forget,
+            &self.gain,
+            self.gamma,
+            self.down,
+            self.forget_w,
+            self.gain_w,
+            &self.output,
+        )
+    }
+}
+
+// Hold the preflighted pipeline handles across registry lookups. After
+// the first write, scheduling the rest of the group is infallible.
+struct GatePipelines {
+    down: metal::ComputePipelineState,
+    up: Option<metal::ComputePipelineState>,
+    finish: metal::ComputePipelineState,
+    threads: u64,
+}
+
+impl GatePipelines {
+    fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize, wide: bool) -> Result<Self> {
+        let down = pipeline(r, d, PROJECT1, 256, 0)?.clone();
+        let (name, _, threads) = projection_grid(rows, W);
+        let up = if name == PROJECT1 {
+            None
+        } else {
+            Some(pipeline(r, d, name, threads, 0)?.clone())
+        };
+        let (name, threads) = if wide { (WIDE, 768) } else { (FINISH, THREADS) };
+        let finish = pipeline(r, d, name, threads, 0)?.clone();
+        Ok(Self {
+            down,
+            up,
+            finish,
+            threads,
+        })
+    }
+
+    fn encode(&self, e: &mut CommandEncoder, group: &[Bindings<'_>], table: Arg<'_>, rows: usize) {
+        for &[_, _, pair, mid, _, _, _, down, ..] in group {
+            project_part(e, &self.down, &[pair.input(), down, mid]);
+        }
+        e.memory_barrier();
+        let up = self.up.as_ref().unwrap_or(&self.down);
+        for &[_, _, _, mid, forget, gain, _, _, fw, gw, _] in group {
+            project_part(e, up, &[mid.input(), fw, forget]);
+            project_part(e, up, &[mid.input(), gw, gain]);
+        }
+        e.memory_barrier();
+        for &[x, msg, _, _, forget, gain, gamma, _, _, _, output] in group {
+            encode_part(
+                e,
+                &self.finish,
+                &[
+                    x.input(),
+                    msg,
+                    forget.input(),
+                    gain.input(),
+                    table,
+                    gamma,
+                    output,
+                ],
+                &(rows as u32),
+                MTLSize::new(rows as u64, 1, 1),
+                self.threads,
+            );
+        }
+        e.memory_barrier();
+    }
+}
+
+impl Controller {
+    /// Size of the tanh allocation alone. The other allocation is [`Depth::TABLE_BYTES`].
+    pub const GATE_TABLE_BYTES: usize = TANH_WORDS * 4;
+    /// Combined table footprint, excluding scratch.
+    pub const TABLE_BYTES: usize = Depth::TABLE_BYTES + Self::GATE_TABLE_BYTES;
+
+    pub fn new(d: &MlxDevice) -> Result<Self> {
+        let mut table = d.alloc_buffer(Self::GATE_TABLE_BYTES, DType::U32, vec![TANH_WORDS])?;
+        for (block, dst) in table.as_mut_slice::<u32>()?.chunks_exact_mut(3).enumerate() {
+            let i = TANH_FIRST + block as u32 * 32;
+            let y = f32::from_bits(i).tanh().to_bits();
+            let mut prev = y;
+            let mut lo = 0;
+            let mut hi = 0;
+            for j in 1..32 {
+                let next = f32::from_bits(i + j).tanh().to_bits();
+                let delta = next.wrapping_sub(prev);
+                if delta > 3 {
+                    return Err(error("host tanh map increment out of range"));
+                }
+                lo |= (delta & 1) << (j - 1);
+                hi |= (delta >> 1) << (j - 1);
+                prev = next;
+            }
+            dst.copy_from_slice(&[y, lo, hi]);
+        }
+        Ok(Self {
+            depth: Depth::new(d)?,
+            table,
+        })
+    }
+
+    fn tanh_table(&self) -> Result<Arg<'_>> {
+        arg(&self.table, DType::U32, &[TANH_WORDS], false)
+    }
+
+    fn run(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        group: &[Bindings<'_>],
+        rows: usize,
+    ) -> Result<()> {
+        let table = self.tanh_table()?;
+        let args = group.as_flattened();
+        check(e, d, args)?;
+        check_more(e, d, &[table], args)?;
+        let gate = GatePipelines::new(r, d, rows, rows == 1)?;
+        let pack = pipeline(r, d, PACK, THREADS, 0)?;
+        for args in group {
+            encode_part(
+                e,
+                pack,
+                &args[..3],
+                &(rows as u32),
+                MTLSize::new(2 * rows as u64, 1, 1),
+                THREADS,
+            );
+        }
+        e.memory_barrier();
+        gate.encode(e, group, table, rows);
+        Ok(())
+    }
+
+    /// Schedule one or three independent single-row gates, with one barrier
+    /// per dependent stage rather than one per projection or path.
+    pub fn paths(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        paths: &[Path<'_>],
+    ) -> Result<()> {
+        match paths {
+            [p] => self.run(e, r, d, &[p.bindings()?], 1),
+            [p, q, v] => self.run(e, r, d, &[p.bindings()?, q.bindings()?, v.bindings()?], 1),
+            _ => Err(error("expected one or three message paths")),
+        }
+    }
+
+    /// Gate `R` live rows (1..=128). State, message, forget and gain are
+    /// F32 `[R,2304]`; pair and mid are F32 `[R,4608]` and `[R,64]`.
+    /// Gamma, down and both up weights are BF16 `[2304]`, `[64,4608]` and
+    /// `[2304,64]`. Pair/mid require 16-byte and matrix weights 8-byte
+    /// alignment. Only the learned RMS output `[R,2304]` rounds to BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tile(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        msg: &MlxBuffer,
+        pair: &MlxBuffer,
+        mid: &MlxBuffer,
+        forget: &MlxBuffer,
+        gain: &MlxBuffer,
+        gamma: &MlxBuffer,
+        down_w: &MlxBuffer,
+        forget_w: &MlxBuffer,
+        gain_w: &MlxBuffer,
+        dest: &MlxBuffer,
+    ) -> Result<()> {
+        let &[rows @ 1..=128, W] = x.shape() else {
+            return Err(error("invalid gate tile"));
+        };
+        let args = bindings(
+            rows, x, msg, pair, mid, forget, gain, gamma, down_w, forget_w, gain_w, dest,
+        )?;
+        self.run(e, r, d, &[args], rows)
+    }
+
+    /// Mix 2..=5 separate F32 `[1,2304]` planes. A single `[2304]` query
+    /// contracts 64 ordered chains; 2..=4 queries `[M,2304]` each use the
+    /// sequential contraction. F32 stats `[M,2*planes]` require 8-byte
+    /// alignment; F32 destination `[M,2304]` is not yet normalized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chain_mix(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &[&MlxBuffer],
+        query: &MlxBuffer,
+        stats: &MlxBuffer,
+        dest: &MlxBuffer,
+    ) -> Result<()> {
+        let n = x.len();
+        if !(2..=5).contains(&n) {
+            return Err(error("invalid chain plane count"));
+        }
+        let m = match query.shape() {
+            &[W] => 1,
+            &[m @ 2..=4, W] => m,
+            _ => return Err(error("invalid chain query shape")),
+        };
+        // Unused Metal slots need valid read-only bindings, not extra planes.
+        let mut planes = [f(x[0], &[1, W])?; 5];
+        for (slot, src) in planes[1..].iter_mut().zip(&x[1..]) {
+            *slot = f(src, &[1, W])?;
+        }
+        let [a, b, c, h, i] = planes;
+        let q = f(query, query.shape())?;
+        let st = out(stats, &[m, n * 2])?.aligned(8)?;
+        let table = arg(&self.depth.table, DType::U32, &[WORDS], false)?;
+        let dst = out(dest, &[m, W])?;
+        check(e, d, &[a, b, c, h, i, q, st, table, dst])?;
+        let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
+        let dims = [n as u32, m as u32];
+        encode(
+            e,
+            pipeline(r, d, CHAIN_SCORES, THREADS, 0)?,
+            &[a, b, c, h, i, q, st],
+            &dims,
+            MTLSize::new(n as u64, m as u64, 1),
+            THREADS,
+        );
+        encode(
+            e,
+            &mix,
+            &[a, b, c, h, i, st.input(), table, dst],
+            &dims,
+            MTLSize::new(m as u64, 1, 1),
+            THREADS,
+        );
+        Ok(())
+    }
+
+    /// Learned RMS on F32 `[1,2304]` with BF16 `[2304]` gamma to BF16 `[1,2304]`.
+    pub fn chain_norm(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        gamma: &MlxBuffer,
+        dest: &MlxBuffer,
+    ) -> Result<()> {
+        let args = [f(x, &[1, W])?, b(gamma, &[W])?, bout(dest, &[1, W])?];
+        check(e, d, &args)?;
+        encode(
+            e,
+            pipeline(r, d, CHAIN_NORM, THREADS, 0)?,
+            &args,
+            &1u32,
+            MTLSize::new(1, 1, 1),
+            THREADS,
+        );
+        Ok(())
+    }
+
+    /// Widen a BF16 `[1,2304]` row into a disjoint F32 row, preserving all bits.
+    pub fn chain_expand(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        dest: &MlxBuffer,
+    ) -> Result<()> {
+        let args = [b(x, &[1, W])?, out(dest, &[1, W])?];
+        check(e, d, &args)?;
+        encode(
+            e,
+            pipeline(r, d, CHAIN_EXPAND, 128, 0)?,
+            &args,
+            &(W as u32),
+            MTLSize::new(W as u64 / 128, 1, 1),
+            128,
+        );
+        Ok(())
+    }
+}
+
+/// Reusable single-row depth and message scratch. Do not update or inspect
+/// the host-visible buffers while an encoded use is outstanding.
+pub struct Work {
+    raw: MlxBuffer,
+    pair: MlxBuffer,
+    msg: MlxBuffer,
+    mid: MlxBuffer,
+    forget: MlxBuffer,
+    gain: MlxBuffer,
+    ready: bool,
+}
+
+impl Work {
+    pub fn new(d: &MlxDevice) -> Result<Self> {
+        let buf = |n| d.alloc_buffer(n * 4, DType::F32, vec![1, n]);
+        Ok(Self {
+            raw: buf(W)?,
+            pair: buf(2 * W)?,
+            msg: buf(W)?,
+            mid: buf(64)?,
+            forget: buf(W)?,
+            gain: buf(W)?,
+            ready: false,
+        })
+    }
+
+    /// Supply exactly 2304 raw and normalized message values. A failed
+    /// update invalidates the message, so a stale tail cannot be consumed.
+    pub fn message(&mut self, raw: &[f32], mut norm: impl Iterator<Item = f32>) -> Result<()> {
+        self.ready = false;
+        if raw.len() != W {
+            return Err(error("invalid raw message width"));
+        }
+        for dst in &mut self.pair.as_logical_mut_slice::<f32>()?[W..] {
+            *dst = norm
+                .next()
+                .ok_or_else(|| error("short normalized message"))?;
+        }
+        if norm.next().is_some() {
+            return Err(error("long normalized message"));
+        }
+        self.msg.as_logical_mut_slice::<f32>()?.copy_from_slice(raw);
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Mix a F32 `[blocks,1,2304]` bank and `[1,2304]` residual with a
+    /// `[2304]` query, then apply the gate using the prepared message.
+    /// Scratch is float2-aligned F32 `[1,blocks+1,2]`; output and weights
+    /// follow [`Controller::tile`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        ctl: &Controller,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        bank: &MlxBuffer,
+        residual: &MlxBuffer,
+        q: &MlxBuffer,
+        gamma: &MlxBuffer,
+        stats: &MlxBuffer,
+        output: &MlxBuffer,
+        down: &MlxBuffer,
+        forget: &MlxBuffer,
+        gain: &MlxBuffer,
+    ) -> Result<()> {
+        if !self.ready {
+            return Err(error("missing controller message"));
+        }
+        let &[blocks @ 1..=4, 1, W] = bank.shape() else {
+            return Err(error("invalid controller depth bank"));
+        };
+        let n = blocks + 1;
+        let bank = f(bank, &[blocks, 1, W])?;
+        let residual = f(residual, &[1, W])?;
+        let query = f(q, &[W])?;
+        let stat = out(stats, &[1, n, 2])?.aligned(8)?;
+        let table = arg(&ctl.depth.table, DType::U32, &[WORDS], false)?;
+        let lut = ctl.tanh_table()?;
+        let mut args = bindings(
+            1,
+            &self.raw,
+            &self.msg,
+            &self.pair,
+            &self.mid,
+            &self.forget,
+            &self.gain,
+            gamma,
+            down,
+            forget,
+            gain,
+            output,
+        )?;
+        args[0] = out(&self.raw, &[1, W])?;
+        check(e, d, &args)?;
+        check_more(e, d, &[bank, residual, query, stat, table, lut], &args)?;
+        let gate = GatePipelines::new(r, d, 1, false)?;
+        let pair = pipeline(r, d, PAIR, THREADS, 0)?.clone();
+        let dims = [n as u32, 1];
+        encode(
+            e,
+            pipeline(r, d, SCORE, THREADS, 0)?,
+            &[bank, residual, query, stat],
+            &dims,
+            MTLSize::new(n as u64, 1, 1),
+            THREADS,
+        );
+        encode(
+            e,
+            &pair,
+            &[bank, residual, args[0], stat.input(), table, args[2]],
+            &dims,
+            MTLSize::new(1, 1, 1),
+            THREADS,
+        );
+        gate.encode(e, &[args], lut, 1);
+        Ok(())
+    }
+
+    /// Inspect all internal F32 intermediates after command completion.
+    pub fn validate(&self) -> Result<()> {
+        if !self.ready {
+            return Err(error("missing controller message"));
+        }
+        for buf in [
+            &self.raw,
+            &self.pair,
+            &self.msg,
+            &self.mid,
+            &self.forget,
+            &self.gain,
+        ] {
+            if !buf.as_logical_slice::<f32>()?.iter().all(|v| v.is_finite()) {
+                return Err(error("nonfinite controller intermediate"));
+            }
+        }
+        Ok(())
+    }
+}

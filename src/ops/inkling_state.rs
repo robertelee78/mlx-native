@@ -46,6 +46,14 @@ pub(crate) const KERNELS: &[&str] = &[
     PROJECT8,
     ordered::SCORE,
     ordered::BLEND,
+    ordered::gate::PAIR,
+    ordered::gate::FINISH,
+    ordered::gate::WIDE,
+    ordered::gate::PACK,
+    ordered::gate::CHAIN_SCORES,
+    ordered::gate::CHAIN_MIX,
+    ordered::gate::CHAIN_NORM,
+    ordered::gate::CHAIN_EXPAND,
 ];
 pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_state.metal");
 const W: usize = 2304;
@@ -128,6 +136,23 @@ struct Arg<'a> {
     read: bool,
     write: bool,
 }
+impl Arg<'_> {
+    // A later stage reads a previously validated scratch output.
+    fn input(self) -> Self {
+        Self {
+            read: true,
+            write: false,
+            ..self
+        }
+    }
+
+    fn aligned(self, bytes: usize) -> Result<Self> {
+        if self.range.0 % bytes != 0 || self.buf.byte_offset() % bytes as u64 != 0 {
+            return Err(error("misaligned vector buffer"));
+        }
+        Ok(self)
+    }
+}
 fn arg<'a>(buf: &'a MlxBuffer, ty: DType, shape: &[usize], write: bool) -> Result<Arg<'a>> {
     let bytes = shape
         .iter()
@@ -179,6 +204,16 @@ fn bout<'a>(x: &'a MlxBuffer, s: &[usize]) -> Result<Arg<'a>> {
     arg(x, DType::BF16, s, true)
 }
 fn check(e: &CommandEncoder, d: &MlxDevice, args: &[Arg<'_>]) -> Result<()> {
+    check_more(e, d, args, &[])
+}
+
+// Check a further set of bindings against both itself and all prior stages.
+fn check_more(
+    e: &CommandEncoder,
+    d: &MlxDevice,
+    args: &[Arg<'_>],
+    prior: &[Arg<'_>],
+) -> Result<()> {
     let id = d.registry_id();
     if e.device_registry_id() != id {
         return Err(error("encoder device mismatch"));
@@ -187,7 +222,7 @@ fn check(e: &CommandEncoder, d: &MlxDevice, args: &[Arg<'_>]) -> Result<()> {
         if metal_device_registry_id(a.buf.metal_buffer().device()) != id {
             return Err(error("buffer device mismatch"));
         }
-        for other in &args[..i] {
+        for other in args[..i].iter().chain(prior) {
             if (a.write || other.write) && a.range.0 < other.range.1 && other.range.0 < a.range.1 {
                 return Err(error("overlapping mutable ranges"));
             }
@@ -231,6 +266,20 @@ fn encode(
     grid: MTLSize,
     threads: u64,
 ) {
+    encode_part(e, pipe, args, p, grid, threads);
+    e.memory_barrier();
+}
+
+// No intra-stage barrier. The caller checks the entire group for aliases
+// before scheduling it and issues one barrier after its last dispatch.
+fn encode_part(
+    e: &mut CommandEncoder,
+    pipe: &metal::ComputePipelineState,
+    args: &[Arg<'_>],
+    p: &impl bytemuck::Pod,
+    grid: MTLSize,
+    threads: u64,
+) {
     let mut bindings: [_; 13] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[])));
     bindings[0].1 = KernelArg::Bytes(bytemuck::bytes_of(p));
     for (slot, a) in bindings[1..].iter_mut().zip(args) {
@@ -243,7 +292,52 @@ fn encode(
         grid,
         MTLSize::new(threads, 1, 1),
     );
+}
+
+/// Dispatch 1..=8 independent one-row ordered projections with one output
+/// barrier. Each triple is F32 `[1,K]`, BF16 `[N,K]` and writable F32
+/// `[1,N]` or `[1,heads,width]` with `heads * width == N`. Inputs may be
+/// shared, but no output may overlap any other binding. Requires float4
+/// and ushort4 alignment, `K` a multiple of 64 up to 4608, `N` up to 3072.
+pub fn dispatch_row_group(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    ops: &[(&MlxBuffer, &MlxBuffer, &MlxBuffer)],
+) -> Result<()> {
+    fn row<'a>((x, w, y): (&'a MlxBuffer, &'a MlxBuffer, &'a MlxBuffer)) -> Result<[Arg<'a>; 3]> {
+        let &[n, k] = w.shape() else {
+            return Err(error("expected a rank-two row weight"));
+        };
+        let cols = match y.shape() {
+            &[1, cols] => Some(cols),
+            &[1, heads, width] => heads.checked_mul(width),
+            _ => None,
+        };
+        if !(1..=3072).contains(&n) || !(1..=4608).contains(&k) || k % 64 != 0 || cols != Some(n) {
+            return Err(error("invalid row projection dimensions"));
+        }
+        Ok([
+            f(x, &[1, k])?.aligned(16)?,
+            b(w, &[n, k])?.aligned(8)?,
+            out(y, y.shape())?,
+        ])
+    }
+    if !(1..=8).contains(&ops.len()) {
+        return Err(error("expected one to eight row projections"));
+    }
+    let mut group = [row(ops[0])?; 8];
+    let group = &mut group[..ops.len()];
+    for (args, &op) in group[1..].iter_mut().zip(&ops[1..]) {
+        *args = row(op)?;
+    }
+    check(e, d, group.as_flattened())?;
+    let pipe = pipeline(r, d, PROJECT1, 256, 0)?;
+    for args in group {
+        project_part(e, pipe, args);
+    }
     e.memory_barrier();
+    Ok(())
 }
 
 // Widen BF16 in registers. Keep the same 64 strided FMA chains and
@@ -332,30 +426,36 @@ pub fn dispatch_ordered_projection(
         out(output, &[rows, n])?,
     ];
     check(e, d, &args)?;
+    let (name, _, threads) = projection_grid(rows, n);
+    project_part(e, pipeline(r, d, name, threads, 0)?, &args);
+    e.memory_barrier();
+    Ok(())
+}
+
+fn projection_grid(rows: usize, n: usize) -> (&'static str, usize, u64) {
     // Keep the short sink and rank-64 grids wide. For wide matrices,
     // share weights across eight rows unless four avoid padding a tile.
-    let (name, tile, threads) = if n < 128 || rows < 4 {
+    if n < 128 || rows < 4 {
         (PROJECT1, 1, 256)
     } else if rows < 8 || matches!(rows % 8, 1..=4) {
         (PROJECT4, 4, 128)
     } else {
         (PROJECT8, 8, 128)
-    };
+    }
+}
+
+fn project_part(e: &mut CommandEncoder, pipe: &metal::ComputePipelineState, args: &[Arg<'_>; 3]) {
+    let rows = args[0].buf.shape()[0];
+    let weight = args[1].buf.shape();
+    let (n, k) = (weight[0], weight[1]);
+    let (_, tile, threads) = projection_grid(rows, n);
     let dims = [rows as u32, n as u32, k as u32];
     let grid = MTLSize::new(
         (n as u64 * 16).div_ceil(threads),
         rows.div_ceil(tile) as u64,
         1,
     );
-    encode(
-        e,
-        pipeline(r, d, name, threads, 0)?,
-        &args,
-        &dims,
-        grid,
-        threads,
-    );
-    Ok(())
+    encode_part(e, pipe, args, &dims, grid, threads);
 }
 
 impl Batch {
