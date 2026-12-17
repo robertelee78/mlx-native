@@ -81,8 +81,8 @@ kernel void inkling_expert_tensor_dot(
                     device const uchar *ptr = bank[j] + pos * 144;
                     const uchar s = ptr[4 * h];
                     const uint off = 16 + h * 32 + pack * 8;
-                    const half2 lo = half2(ie_panel_pair(ptr[off], s, 1.f, bad));
-                    const half2 hi = half2(ie_panel_pair(ptr[off + 4], s, 1.f, bad));
+                    const half2 lo = ie_panel_base(ptr[off], s, bad);
+                    const half2 hi = ie_panel_base(ptr[off + 4], s, bad);
                     b[j * 4] = lo.x;
                     b[j * 4 + 1] = lo.y;
                     b[j * 4 + 2] = hi.x;
