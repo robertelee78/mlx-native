@@ -127,6 +127,29 @@ inline float2 finish(float2 v, device const float *phase, uint col, bool before,
     }
     return after ? float2(bfloat2(v)) : v;
 }
+// Keep each split's maximum and sum in registers across the two passes.
+// Match the dynamic fold's reduction order, including empty splits.
+template<uint N>
+inline float2 merge_fixed(device const float *row, uint col, float sink, thread float &total) {
+    float m = sink;
+    float2 stats[N];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        stats[i] = *reinterpret_cast<device const packed_float2 *>(row + i * 514 + 512);
+        m = max(m, stats[i].x);
+    }
+    total = fast::exp(sink - m);
+    float2 v = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float w = stats[i].y > 0 ? fast::exp(stats[i].x - m) : 0.0f;
+        total = fma(stats[i].y, w, total);
+        float2 x = *reinterpret_cast<device const packed_float2 *>(row + i * 514 + col);
+        v = fma(x, float2(w), v);
+    }
+    return v;
+}
+
 } // namespace ds41_decode
 
 kernel void deepseek41_decode_split(
@@ -249,15 +272,23 @@ kernel void deepseek41_decode_merge(
     using namespace ds41_decode;
     uint head = group.y * 64 + group.x, col = tid * 2;
     device const float *row = scratch + head * 8 * 514;
-    float sink = sinks[group.x], m = sink;
-    for (uint i = 0; i < p.splits; ++i) m = max(m, row[i * 514 + 512]);
-    // The scalar one-part fold has already accumulated the sink.
-    float total = p.splits == 1 ? 0.f : fast::exp(sink - m);
-    float2 v = 0.0f;
-    for (uint i = 0; i < p.splits; ++i, row += 514) {
-        float w = row[513] > 0 ? fast::exp(row[512] - m) : 0.0f;
-        total = fma(row[513], w, total);
-        v = fma(float2(row[col], row[col + 1]), float2(w), v);
+    float sink = sinks[group.x], total;
+    float2 v;
+    if (p.splits == 8) {
+        v = merge_fixed<8>(row, col, sink, total);
+    } else if (p.splits == 4) {
+        v = merge_fixed<4>(row, col, sink, total);
+    } else {
+        float m = sink;
+        for (uint i = 0; i < p.splits; ++i) m = max(m, row[i * 514 + 512]);
+        // The scalar one-part fold has already accumulated the sink.
+        total = p.splits == 1 ? 0.f : fast::exp(sink - m);
+        v = 0.0f;
+        for (uint i = 0; i < p.splits; ++i, row += 514) {
+            float w = row[513] > 0 ? fast::exp(row[512] - m) : 0.0f;
+            total = fma(row[513], w, total);
+            v = fma(float2(row[col], row[col + 1]), float2(w), v);
+        }
     }
     v = finish(v / total, phases + group.y * 64, col, !p.fused, !p.fused);
     threadgroup uint bad[8];
