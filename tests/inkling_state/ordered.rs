@@ -1,4 +1,5 @@
 use super::*;
+use ordered::gate::{Controller, Path, Work};
 
 fn scale(row: &[f32]) -> f32 {
     let mut sums = [0f32; 16];
@@ -28,6 +29,433 @@ fn score(q: &[f32], row: &[f32], gain: f32) -> f32 {
         }
     }
     s[0] + s[1] + s[2] + s[3]
+}
+
+#[test]
+fn grouped_projection_checks_all_views_before_writing() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut e = d.command_encoder().unwrap();
+    let x = f(&d, &[1, 64], |i| (i as f32 - 31.) / 19.);
+    let w = bf(&d, &[64, 64], |i| ((i * 73 % 101) as f32 - 50.) / 31.);
+    let storage = f(&d, &[128], |_| f32::NAN);
+    let y = storage.slice_view(0, 64).with_shape(vec![1, 64]).unwrap();
+    let z = storage
+        .slice_view(256, 64)
+        .with_shape(vec![1, 8, 8])
+        .unwrap();
+    let overlap = storage.slice_view(252, 64).with_shape(vec![1, 64]).unwrap();
+    let shifted = storage.slice_view(4, 64).with_shape(vec![1, 64]).unwrap();
+    let misaligned = buf(&d, DType::BF16, &[4097])
+        .slice_view(2, 4096)
+        .with_shape(vec![64, 64])
+        .unwrap();
+    let wrong = z.with_shape(vec![2, 32]).unwrap();
+    let half = bf(&d, &[68], |i| (i as f32 - 35.) / 19.);
+    let short = half.slice_view(8, 64).with_shape(vec![1, 64]).unwrap();
+    let odd = half.slice_view(2, 64).with_shape(vec![1, 64]).unwrap();
+    let op = (&x, &w, &y);
+    e.start_capture();
+    assert!(dispatch_row_group(&mut e, &mut r, &d, &[]).is_err());
+    for other in [
+        (&x, &w, &overlap), // shifted write/write
+        (&y, &w, &z),       // reads a sibling's output
+        (&x, &w, &x),       // overwrites the shared input
+        (&x, &w, &wrong),
+        (&x, &misaligned, &z),
+        (&short, &w, &z),
+    ] {
+        assert!(dispatch_row_group(&mut e, &mut r, &d, &[op, other]).is_err());
+    }
+    assert!(dispatch_row_group(&mut e, &mut r, &d, &[(&shifted, &w, &x)]).is_err());
+    assert!(dispatch_row_group(&mut e, &mut r, &d, &[(&odd, &w, &y)]).is_err());
+    assert!(e.take_capture().unwrap().is_empty());
+    dispatch_row_group(&mut e, &mut r, &d, &[op, (&x, &w, &z)]).unwrap();
+    e.commit_and_wait().unwrap();
+    for (j, weights) in bs(&w).chunks_exact(64).enumerate() {
+        let v = weights.iter().map(|v| v.to_f32()).collect::<Vec<_>>();
+        let want = score(fs(&x), &v, 1.).to_bits();
+        assert_eq!(fs(&y)[j].to_bits(), want);
+        assert_eq!(fs(&z)[j].to_bits(), want);
+    }
+    let expanded = f(&d, &[1, 64], |i| bs(&short)[i].to_f32());
+    let mut e = d.command_encoder().unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&expanded, &w, &y)]).unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&short, &w, &z)]).unwrap();
+    e.commit_and_wait().unwrap();
+    assert_eq!(fs(&y), fs(&z));
+}
+
+fn chain_reference(q: &[f32], planes: &[&MlxBuffer], sequential: bool) -> (Vec<f32>, Vec<f32>) {
+    let mut stats = Vec::new();
+    let mut scores = Vec::new();
+    for plane in planes {
+        let row = fs(plane);
+        let norm = scale(row);
+        let dot = if sequential {
+            q.iter()
+                .zip(row)
+                .fold(0f32, |acc, (&w, &x)| w.mul_add(x * norm, acc))
+        } else {
+            score(q, row, norm)
+        };
+        stats.extend([norm, dot]);
+        scores.push(dot * (1. / 48.));
+    }
+    let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for v in &mut scores {
+        *v = (*v - peak).exp();
+    }
+    let inv = scores.iter().sum::<f32>().recip();
+    let mut mix = vec![0f32; W];
+    for (j, weight) in scores.into_iter().enumerate() {
+        for (dst, x) in mix.iter_mut().zip(fs(planes[j])) {
+            *dst = (weight * inv).mul_add(x * stats[j * 2], *dst);
+        }
+    }
+    (stats, mix)
+}
+
+// Both Metal input formats can flush a subnormal before multiplication.
+// Use independent CPU answers, not just agreement between GPU kernels.
+#[test]
+fn subnormal_inputs_can_produce_normal_projections_and_norms() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let tiny = f32::from_bits(1 << 16);
+    let large = 2f32.powi(30);
+    let x = bf(&d, &[1, W], |i| match i {
+        0 => tiny,
+        1 => -tiny,
+        2 => large,
+        _ => 0.,
+    });
+    let wide = f(&d, &[1, W], |i| bs(&x)[i].to_f32());
+    let w = bf(&d, &[3, W], |i| match i {
+        0 => large,
+        v if v == W + 1 => large,
+        v if v == 2 * W + 2 => tiny,
+        _ => 0.,
+    });
+    let gamma = bf(&d, &[W], |_| 1.0);
+    let row = f(&d, &[1, W], |i| match i {
+        0 => tiny,
+        1 => -tiny,
+        _ => 0.,
+    });
+    let norm = buf(&d, DType::BF16, &[1, W]);
+    let y = buf(&d, DType::F32, &[1, 3]);
+    let z = buf(&d, DType::F32, &[1, 3]);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&x, &w, &y)]).unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&wide, &w, &z)]).unwrap();
+    ctl.chain_norm(&mut e, &mut r, &d, &row, &gamma, &norm)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    let expected = [tiny * large, -tiny * large, tiny * large];
+    assert_eq!(fs(&y), expected);
+    assert_eq!(fs(&z), expected);
+    let gain = scale(fs(&row));
+    for (got, &input) in bs(&norm).iter().zip(fs(&row)) {
+        assert_eq!(got.to_bits(), bf16::from_f32(input * gain).to_bits());
+    }
+}
+
+fn gate_reference(p: &Path<'_>) -> Vec<bf16> {
+    let mut pair = [0f32; 2 * W];
+    for (dst, row) in pair.chunks_exact_mut(W).zip([fs(p.x), fs(p.msg)]) {
+        let norm = scale(row);
+        for (y, &x) in dst.iter_mut().zip(row) {
+            *y = x * norm;
+        }
+    }
+    assert_eq!(fs(&p.pair), pair);
+    let mut forget = [0f32; W];
+    let mut gain = [0f32; W];
+    controller_row(&pair, p.down, p.forget_w, p.gain_w, &mut forget, &mut gain).unwrap();
+    assert_eq!(fs(&p.forget), forget);
+    assert_eq!(fs(&p.gain), gain);
+    let blend: [f32; W] = std::array::from_fn(|i| {
+        (1. - forget[i].tanh()) * fs(p.x)[i] + gain[i].tanh() * fs(p.msg)[i]
+    });
+    let s = scale(&blend);
+    blend
+        .iter()
+        .zip(bs(p.gamma))
+        .map(|(&x, g)| bf16::from_f32(x * s * g.to_f32()))
+        .collect()
+}
+
+#[test]
+fn ordered_chain_and_gates_preserve_both_contractions_and_round_once() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let mut e = d.command_encoder().unwrap();
+    let gamma = bf(&d, &[W], |i| ((i * 11 % 67) as f32 - 33.) / 19.);
+    let bank = f(&d, &[4, 1, W], |i| ((i * 17 % 877) as f32 - 438.) / 551.);
+    let live = f(&d, &[1, W], |i| ((i * 103 % 997) as f32 - 498.) / 233.);
+    let plane = |i: usize| {
+        bank.slice_view((i * W * 4) as u64, W)
+            .with_shape(vec![1, W])
+            .unwrap()
+    };
+    let blocks = [plane(0), plane(1), plane(2), plane(3)];
+    let planes = [&blocks[0], &blocks[1], &blocks[2], &blocks[3], &live];
+    let q = f(&d, &[W], |i| ((i * 43 % 307) as f32 - 153.) / 127.);
+    let qs = f(&d, &[4, W], |i| ((i * 47 % 211) as f32 - 105.) / 119.);
+    let stats = buf(&d, DType::F32, &[1, 10]);
+    let multi = buf(&d, DType::F32, &[4, 4]);
+    let x = buf(&d, DType::F32, &[1, W]);
+    let messages = buf(&d, DType::F32, &[4, W]);
+    let norm = buf(&d, DType::BF16, &[1, W]);
+    let dest = buf(&d, DType::F32, &[1, W]);
+    let odd = buf(&d, DType::F32, &[11])
+        .slice_view(4, 10)
+        .with_shape(vec![1, 10])
+        .unwrap();
+    let mut unavailable = KernelRegistry::new();
+    unavailable.register_source("inkling_state_chain_mix", "invalid Metal source");
+    e.start_capture();
+    assert!(ctl
+        .chain_mix(&mut e, &mut unavailable, &d, &planes, &q, &stats, &x)
+        .is_err());
+    assert!(ctl
+        .chain_mix(&mut e, &mut r, &d, &planes, &q, &odd, &x)
+        .is_err());
+    assert!(ctl
+        .chain_mix(&mut e, &mut r, &d, &planes, &q, &stats, &live)
+        .is_err());
+    assert!(ctl
+        .chain_mix(&mut e, &mut r, &d, &planes, &x, &stats, &dest)
+        .is_err());
+    assert!(ctl
+        .chain_mix(&mut e, &mut r, &d, &[], &q, &stats, &x)
+        .is_err());
+    assert!(e.take_capture().unwrap().is_empty());
+    ctl.chain_mix(&mut e, &mut r, &d, &planes, &q, &stats, &x)
+        .unwrap();
+    ctl.chain_mix(&mut e, &mut r, &d, &planes[3..], &qs, &multi, &messages)
+        .unwrap();
+    ctl.chain_norm(&mut e, &mut r, &d, &x, &gamma, &norm)
+        .unwrap();
+    let down = bf(&d, &[64, 2 * W], |i| {
+        ((i * 137 % 1543) as f32 - 771.) / 65537.
+    });
+    let fw = bf(&d, &[W, 64], |i| ((i * 17 % 337) as f32 - 168.) / 335.);
+    let gw = bf(&d, &[W, 64], |i| ((i * 131 % 389) as f32 - 194.) / 500.);
+    let msg: [_; 3] = std::array::from_fn(|i| {
+        messages
+            .slice_view((i * W * 4) as u64, W)
+            .with_shape(vec![1, W])
+            .unwrap()
+    });
+    let mut paths = msg.each_ref().map(|m| Path {
+        x: &x,
+        msg: m,
+        gamma: &gamma,
+        down: &down,
+        forget_w: &fw,
+        gain_w: &gw,
+        pair: buf(&d, DType::F32, &[1, 2 * W]),
+        mid: buf(&d, DType::F32, &[1, 64]),
+        forget: buf(&d, DType::F32, &[1, W]),
+        gain: buf(&d, DType::F32, &[1, W]),
+        output: buf(&d, DType::BF16, &[1, W]),
+    });
+    unavailable.register_source("inkling_state_gate_wide", "invalid Metal source");
+    e.start_capture();
+    assert!(ctl.paths(&mut e, &mut unavailable, &d, &paths).is_err());
+    assert!(ctl.paths(&mut e, &mut r, &d, &paths[..2]).is_err());
+    let alias = paths[0].mid.with_shape(vec![1, 64]).unwrap();
+    let saved = std::mem::replace(&mut paths[2].mid, alias);
+    assert!(ctl.paths(&mut e, &mut r, &d, &paths).is_err());
+    paths[2].mid = saved;
+    let alias = paths[1].gain.with_shape(vec![1, W]).unwrap();
+    paths[2].x = &alias;
+    assert!(ctl.paths(&mut e, &mut r, &d, &paths).is_err());
+    paths[2].x = &x;
+    let shifted = buf(&d, DType::BF16, &[W * 64 + 1])
+        .slice_view(2, W * 64)
+        .with_shape(vec![W, 64])
+        .unwrap();
+    paths[2].gain_w = &shifted;
+    assert!(ctl.paths(&mut e, &mut r, &d, &paths).is_err());
+    paths[2].gain_w = &gw;
+    assert!(e.take_capture().unwrap().is_empty());
+    ctl.paths(&mut e, &mut r, &d, &paths).unwrap();
+    e.commit_and_wait().unwrap();
+    let (expected_stats, mix) = chain_reference(fs(&q), &planes, false);
+    assert_eq!(fs(&stats), expected_stats);
+    assert_eq!(fs(&x), mix);
+    let s = scale(&mix);
+    for (i, v) in mix.iter().enumerate() {
+        let expected = bf16::from_f32(v * s * bs(&gamma)[i].to_f32());
+        assert_eq!(bs(&norm)[i].to_bits(), expected.to_bits());
+    }
+    for (j, query) in fs(&qs).chunks_exact(W).enumerate() {
+        let (scores, expected) = chain_reference(query, &planes[3..], true);
+        assert_eq!(&fs(&multi)[j * 4..(j + 1) * 4], scores);
+        assert_eq!(&fs(&messages)[j * W..(j + 1) * W], expected);
+    }
+    for path in &paths {
+        for (actual, want) in bs(&path.output).iter().zip(gate_reference(path)) {
+            assert_eq!(actual.to_bits(), want.to_bits());
+        }
+    }
+
+    // Ragged tile: every row must agree with the corresponding independent
+    // path, even though the up-projections use a different grid.
+    let mut e = d.command_encoder().unwrap();
+    let xs = f(&d, &[5, W], |i| fs(&x)[i % W]);
+    let msgs = f(&d, &[5, W], |i| fs(&messages)[i % (3 * W)]);
+    let pair = buf(&d, DType::F32, &[5, 2 * W]);
+    let mid = buf(&d, DType::F32, &[5, 64]);
+    let forget = buf(&d, DType::F32, &[5, W]);
+    let gain = buf(&d, DType::F32, &[5, W]);
+    let result = buf(&d, DType::BF16, &[5, W]);
+    unavailable.register_source("inkling_state_project4", "invalid Metal source");
+    e.start_capture();
+    assert!(ctl
+        .tile(
+            &mut e,
+            &mut unavailable,
+            &d,
+            &xs,
+            &msgs,
+            &pair,
+            &mid,
+            &forget,
+            &gain,
+            &gamma,
+            &down,
+            &fw,
+            &gw,
+            &result
+        )
+        .is_err());
+    assert!(ctl
+        .tile(
+            &mut e, &mut r, &d, &xs, &msgs, &pair, &mid, &forget, &forget, &gamma, &down, &fw, &gw,
+            &result
+        )
+        .is_err());
+    assert!(e.take_capture().unwrap().is_empty());
+    ctl.tile(
+        &mut e, &mut r, &d, &xs, &msgs, &pair, &mid, &forget, &gain, &gamma, &down, &fw, &gw,
+        &result,
+    )
+    .unwrap();
+
+    let mut work = Work::new(&d).unwrap();
+    let st = buf(&d, DType::F32, &[1, 5, 2]);
+    let y = buf(&d, DType::BF16, &[1, W]);
+    let raw = fs(&msg[0]);
+    let scale = scale(raw);
+    let normalized = || raw.iter().map(|v| v * scale);
+    work.message(raw, normalized()).unwrap();
+    assert!(work.message(&raw[1..], normalized()).is_err());
+    assert!(work.message(raw, normalized().chain([0.])).is_err());
+    assert!(work.message(raw, normalized().skip(1)).is_err());
+    e.start_capture();
+    assert!(work
+        .encode(&ctl, &mut e, &mut r, &d, &bank, &live, &q, &gamma, &st, &y, &down, &fw, &gw)
+        .is_err());
+    work.message(raw, normalized()).unwrap();
+    let bad_bank = buf(&d, DType::F32, &[5, 1, W]);
+    let bad_st = buf(&d, DType::F32, &[1, 6, 2]);
+    assert!(work
+        .encode(
+            &ctl, &mut e, &mut r, &d, &bad_bank, &live, &q, &gamma, &bad_st, &y, &down, &fw, &gw
+        )
+        .is_err());
+    let weight_alias = gw.slice_view(0, W).with_shape(vec![1, W]).unwrap();
+    assert!(work
+        .encode(
+            &ctl,
+            &mut e,
+            &mut r,
+            &d,
+            &bank,
+            &live,
+            &q,
+            &gamma,
+            &st,
+            &weight_alias,
+            &down,
+            &fw,
+            &gw
+        )
+        .is_err());
+    assert!(work
+        .encode(&ctl, &mut e, &mut r, &d, &bank, &live, &q, &gamma, &st, &y, &down, &fw, &shifted)
+        .is_err());
+    assert!(e.take_capture().unwrap().is_empty());
+    work.encode(
+        &ctl, &mut e, &mut r, &d, &bank, &live, &q, &gamma, &st, &y, &down, &fw, &gw,
+    )
+    .unwrap();
+    e.commit_and_wait().unwrap();
+    // With zero gates even a subnormal state can survive learned RMS and
+    // round to a nonzero BF16 subnormal. Exercise both signs and zero.
+    let tiny = f(&d, &[1, W], |i| {
+        let sign = ((i & 1) as u32) << 31;
+        f32::from_bits(sign | (i / 2) as u32)
+    });
+    let zero_down = bf(&d, &[64, 2 * W], |_| 0.);
+    let unit = bf(&d, &[W], |_| 1.);
+    let mut e = d.command_encoder().unwrap();
+    let tiny_path = Path {
+        x: &tiny,
+        msg: &live,
+        gamma: &unit,
+        down: &zero_down,
+        forget_w: &fw,
+        gain_w: &gw,
+        pair: buf(&d, DType::F32, &[1, 2 * W]),
+        mid: buf(&d, DType::F32, &[1, 64]),
+        forget: buf(&d, DType::F32, &[1, W]),
+        gain: buf(&d, DType::F32, &[1, W]),
+        output: buf(&d, DType::BF16, &[1, W]),
+    };
+    ctl.paths(&mut e, &mut r, &d, std::slice::from_ref(&tiny_path))
+        .unwrap();
+    let projected = buf(&d, DType::F32, &[1, 64]);
+    let check = buf(&d, DType::F32, &[1, 64]);
+    let weights = bf(&d, &[64, W], |i| {
+        if i % W == i / W + 128 {
+            2f32.powi(30)
+        } else {
+            0.
+        }
+    });
+    dispatch_row_group(
+        &mut e,
+        &mut r,
+        &d,
+        &[(&tiny_path.output, &weights, &projected)],
+    )
+    .unwrap();
+    e.commit_and_wait().unwrap();
+    let tiny_scale = 1e-6f32.sqrt().recip();
+    for (i, (&v, &message)) in fs(&tiny).iter().zip(fs(&live)).enumerate() {
+        let expected = bf16::from_f32((v + 0. * message) * tiny_scale);
+        assert_eq!(bs(&tiny_path.output)[i].to_bits(), expected.to_bits());
+    }
+    let wide = f(&d, &[1, W], |i| bs(&tiny_path.output)[i].to_f32());
+    let mut e = d.command_encoder().unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&wide, &weights, &check)]).unwrap();
+    e.commit_and_wait().unwrap();
+    assert_eq!(fs(&projected), fs(&check));
+    work.validate().unwrap();
+    assert_eq!(fs(&st), fs(&stats));
+    for (i, row) in bs(&result).chunks_exact(W).chain([bs(&y)]).enumerate() {
+        let reference = if i == 5 { &paths[0] } else { &paths[i % 3] };
+        for (actual, want) in row.iter().zip(bs(&reference.output)) {
+            assert_eq!(actual.to_bits(), want.to_bits());
+        }
+    }
 }
 
 #[test]

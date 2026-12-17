@@ -1,8 +1,9 @@
-//! Ordered single-query depth mix and learned normalization, without a
-//! message controller. All rows are live. The residual may be the output
-//! of an earlier writer in the same encoder. This is not the multi-query
-//! contraction or a replacement for its reduction tree.
+//! Ordered depth mixes and learned normalization. All rows are live. The
+//! residual may be the output of an earlier writer in the same encoder.
+//! [`Depth`] uses the single-query reduction; [`gate`] also provides the
+//! separate multi-query contraction and rank-64 message controller.
 use super::*;
+pub mod gate;
 
 pub(super) const SCORE: &str = "inkling_state_ordered_scores";
 pub(super) const BLEND: &str = "inkling_state_ordered_blend";
@@ -93,15 +94,11 @@ impl Depth {
         let query = f(query, &[W])?;
         let gamma = b(gamma, &[W])?;
         let table = arg(&self.table, DType::U32, &[WORDS], false)?;
-        let stats = out(scratch, &shape)?;
-        if stats.range.0 % 8 != 0 {
-            return Err(error("unaligned ordered float2 scratch"));
-        }
-        let read = f(scratch, &shape)?;
+        let stats = out(scratch, &shape)?.aligned(8)?;
         let output = bout(output, &[rows, W])?;
         check(e, d, &[bank, residual, query, gamma, table, stats, output])?;
         // Never encode a scratch write if the consumer cannot be scheduled.
-        pipeline(r, d, BLEND, THREADS, 0)?;
+        let blend = pipeline(r, d, BLEND, THREADS, 0)?.clone();
         let dims = [n as u32, rows as u32];
         encode(
             e,
@@ -113,8 +110,8 @@ impl Depth {
         );
         encode(
             e,
-            pipeline(r, d, BLEND, THREADS, 0)?,
-            &[bank, residual, gamma, read, table, output],
+            &blend,
+            &[bank, residual, gamma, stats.input(), table, output],
             &dims,
             MTLSize::new(rows as u64, 1, 1),
             THREADS,

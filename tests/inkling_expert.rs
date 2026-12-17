@@ -124,6 +124,42 @@ fn full_router_masked_lanes_correction_and_unbiased_weights() {
 }
 
 #[test]
+fn router_retries_whole_simd_on_subnormal_in_a_ragged_tail() {
+    const K: usize = 65;
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut x = alloc(&d, DType::BF16, &[2, K]);
+    let mut matrix = alloc(&d, DType::BF16, &[8, K]);
+    let out = alloc(&d, DType::F32, &[2, 8]);
+    let status = alloc(&d, DType::U32, &[1]);
+    fill(&mut x, |i| {
+        if i == 2 * K - 1 {
+            bf16::from_bits(1)
+        } else {
+            bf16::from_f32(1.)
+        }
+    });
+    fill(&mut matrix, |i| match i % K {
+        0 => bf16::from_f32(8.),
+        32 => bf16::from_f32(-8.),
+        64 if i / K < 4 => bf16::from_bits(1 + (i / K) as u16),
+        64 => bf16::from_f32(-1.),
+        _ => bf16::from_bits(0x8000),
+    });
+    let mut e = d.command_encoder().unwrap();
+    Batch::new(2, &[2])
+        .unwrap()
+        .dispatch_router(&mut e, &mut r, &d, &x, &matrix, &out, &status)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    assert_eq!(u(&status), &[0]);
+    for (i, value) in f(&out).iter().enumerate() {
+        let want = b(&x)[i / 8 * K + 64].to_f32() * b(&matrix)[i % 8 * K + 64].to_f32();
+        assert_eq!(value.to_bits(), want.to_bits());
+    }
+}
+
+#[test]
 fn top8_eighth_boundary_ties_one_ulp_and_zero_mass() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();

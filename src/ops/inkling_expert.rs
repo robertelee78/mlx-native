@@ -26,7 +26,15 @@ const MX_MV: &str = "inkling_expert_mxfp8_mv";
 const MX_MM: &str = "inkling_expert_mxfp8_mm";
 const NV_ORDERED_MV: &str = "inkling_expert_nvfp4_ordered_mv";
 const NV_ROW8: &str = "inkling_expert_nvfp4_row8";
+const PANEL_ROW8: &str = "inkling_expert_panel_row8";
+const PANEL_ROWS8: &str = "inkling_expert_panel_rows8";
+const PANEL_MIXED: &str = "inkling_expert_panel_mixed";
+const PANEL_GROUPED: &str = "inkling_expert_panel_packed";
+const TILE_MAP: &str = "inkling_expert_tensor_gather";
+pub(crate) const TILE_DOT: &str = "inkling_expert_tensor_dot";
+const TILE_FIX: &str = "inkling_expert_tensor_repair";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
+const MX_ROWS4: &str = "inkling_expert_mxfp8_rows4";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
 const NV_GATHER: &str = "inkling_expert_nvfp4_gather";
@@ -44,7 +52,14 @@ pub(crate) const KERNELS: &[&str] = &[
     MX_MM,
     NV_ORDERED_MV,
     NV_ROW8,
+    PANEL_ROW8,
+    PANEL_ROWS8,
+    PANEL_MIXED,
+    PANEL_GROUPED,
+    TILE_MAP,
+    TILE_FIX,
     NV_ORDERED_MM,
+    MX_ROWS4,
     MX_ORDERED_MV,
     MX_ORDERED_MM,
     NV_GATHER,
@@ -54,7 +69,14 @@ pub(crate) const KERNELS: &[&str] = &[
     SWIGLU,
     REDUCE,
 ];
-pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_expert.metal");
+pub(crate) const SOURCE: &str = concat!(
+    include_str!("../shaders/inkling_expert.h"),
+    include_str!("../shaders/inkling_expert.metal")
+);
+pub(crate) const TENSOR_SOURCE: &str = concat!(
+    include_str!("../shaders/inkling_expert.h"),
+    include_str!("../shaders/inkling_expert_tensor.metal")
+);
 
 /// Activation codes are **not** GGUF rows. For A activation rows, NV uses
 /// U8 `[A,K/2]` (low nibble even), U8 `[A,K/16]`, F32 `[A]` outer; MX uses
@@ -70,9 +92,9 @@ pub struct Activation<'a> {
 /// One workspace can serve both projections in order, never concurrently.
 #[derive(Clone, Copy)]
 pub struct GroupedScratch<'a> {
-    /// U32[MAP_WORDS]: tile count plus up to 1024 (bank, count, four slots) entries.
+    /// U32[MAP_WORDS] scratch for tile and sorted slot routing.
     pub map: &'a MlxBuffer,
-    /// NV only: F32[R*8,1152] decoded in weight-byte K-pair order. MX uses no plane.
+    /// NV only: F32[R*8,1152] scratch for paired activations. MX uses no plane.
     pub pairs: Option<&'a MlxBuffer>,
 }
 
@@ -81,6 +103,23 @@ impl GroupedScratch<'_> {
 }
 
 /// Physical bank `U8[P,N,row_bytes]`, including the expert axis when P=1.
+///
+/// Ordered top-eight projections (including grouped dispatch) also accept
+/// four-column NVFP4 panels. Use contiguous, four-byte-aligned U8
+/// `[P,W/4,B,4]` with byte strides `[W*B,4*B,4,1]`. At each wire byte
+/// offset (including scales), the last axis holds four consecutive output
+/// columns. This is a byte transpose, not a change to K packing.
+///
+/// * [`Projection::W2`]: W=2304, B=648. Panel j holds columns 4j..4j+4.
+/// * [`Projection::W13Split`]: both weights must be panels, W=1152, B=1296.
+///   For each physical expert concatenate the panels in `gate` then `up`
+///   order. Global panel j holds `[gate(2j), up(2j), gate(2j+1), up(2j+1)]`.
+///   Thus **both** buffers contain both projections. Factors still belong
+///   to the logical projections: use `gate.factors[p]` on even columns and
+///   `up.factors[p]` on odd columns in either buffer. They may be shared.
+///
+/// Both halves and their factors use the same physical-to-logical expert
+/// map. The caller supplies this ordering; dispatch does not inspect bytes.
 #[derive(Clone, Copy)]
 pub enum Packed<'a> {
     /// Wire 40, 36 bytes per 64 values. Factors are direct binary32
@@ -195,7 +234,7 @@ fn checked_pipeline<'a>(
 ) -> Result<&'a metal::ComputePipelineState> {
     let metal = d.metal_device();
     let pipeline = r.get_pipeline(name, metal)?;
-    let min_threads = if matches!(name, NV_GATHER | MX_GATHER) {
+    let min_threads = if matches!(name, NV_GATHER | MX_GATHER | TILE_MAP) {
         128
     } else {
         32
@@ -263,18 +302,31 @@ fn encode(
                 )
                 .collect()
         };
-        e.set_pending_buffer_ranges(ranges(false), ranges(true));
+        let mut reads: Vec<_> = ranges(false);
+        if name == TILE_FIX {
+            // Repair reads the candidate's in-band flags before replacing them.
+            reads.push(args[8].unwrap().range);
+        }
+        e.set_pending_buffer_ranges(reads, ranges(true));
     }
-    // The single-row top-eight path shares an activation across four
+    // The row-wise top-eight path shares an activation across four
     // SIMD groups of eight columns. The gather needs one thread per expert.
     let mut grid = grid;
-    let groups = if matches!(name, NV_GATHER | MX_GATHER) {
+    let groups = if matches!(name, NV_GATHER | MX_GATHER | TILE_MAP) {
         4
-    } else if name == NV_ROW8 {
+    } else if name == MX_ROWS4 {
+        grid.width /= 4;
+        1
+    } else if matches!(name, PANEL_GROUPED | TILE_FIX) {
+        // Width counts SIMDs (four-column panels or eight repair slots).
+        let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
+        grid.width = grid.width.div_ceil(groups);
+        groups
+    } else if matches!(name, NV_ROW8 | PANEL_ROW8 | PANEL_ROWS8) {
         let groups = 4.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(8 * groups);
         groups
-    } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM) {
+    } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM | PANEL_MIXED) {
         let n = grid
             .width
             .min(16)
@@ -295,7 +347,7 @@ fn encode(
 }
 
 impl<'a> Packed<'a> {
-    fn planes(self, nv: bool, shape: &[usize; 3]) -> Result<(Arg<'a>, Option<Arg<'a>>)> {
+    fn planes(self, nv: bool, shape: &[usize]) -> Result<(Arg<'a>, Option<Arg<'a>>)> {
         let (data, factor) = match self {
             Self::Nvfp4 { weights, factors } if nv => {
                 (weights, Some(arg(factors, DType::F32, &[shape[0]], false)?))
@@ -303,7 +355,11 @@ impl<'a> Packed<'a> {
             Self::Mxfp8(data) if !nv => (data, None),
             _ => return Err(invalid("inconsistent bank codecs")),
         };
-        Ok((arg(data, DType::U8, shape, false)?, factor))
+        let weights = arg(data, DType::U8, shape, false)?;
+        if shape.len() == 4 && (weights.range.0 % 4 != 0 || data.byte_offset() % 4 != 0) {
+            return Err(invalid("NVFP4 panel requires four-byte alignment"));
+        }
+        Ok((weights, factor))
     }
 }
 
@@ -465,8 +521,9 @@ impl Batch {
         )
     }
 
-    /// Same ordered dot and slot layout as [`Self::dispatch_ordered_project`].
-    /// Gather up to four hits of one expert and process four columns per SIMD.
+    /// Same BF16 results and slot layout as [`Self::dispatch_ordered_project`].
+    /// Long NV panel prompts on M5 may use strict tensor contractions
+    /// with ordered recomputation at ambiguous rounding boundaries.
     /// Requires fully active W13/W2, top eight IDs and at most 128 rows.
     /// Retain all scratch buffers through completion like every output.
     #[allow(clippy::too_many_arguments)]
@@ -563,19 +620,35 @@ impl Batch {
         };
         let a = if slotted { rows * slots } else { rows };
         let bytes = if nv { k / 64 * 36 } else { k / 32 * 33 };
-        let shape = [
-            expert_ids.len(),
-            if up.is_some() { n / 2 } else { n },
-            bytes,
-        ];
-        let (w, factor) = bank.planes(nv, &shape)?;
+        let panel = matches!(bank, Packed::Nvfp4 { weights, .. } if weights.shape().len() == 4);
+        let bank_width = if up.is_some() { n / 2 } else { n };
+        let shape: &[usize] = if panel {
+            if !ordered || slots != 8 || !(slotted || up.is_some()) {
+                return Err(invalid(
+                    "NVFP4 panels require ordered top-eight W13Split or W2",
+                ));
+            }
+            &[expert_ids.len(), bank_width / 4, bytes, 4]
+        } else {
+            &[expert_ids.len(), bank_width, bytes]
+        };
+        let (w, factor) = bank.planes(nv, shape)?;
         let (w_up, factor_up) = if let Some(up) = up {
-            let (w, f) = up.planes(nv, &shape)?;
+            let (w, f) = up.planes(nv, shape)?;
             (Some(w), f)
         } else {
             (None, None)
         };
         let name = match (ordered, nv, rows == 1) {
+            (true, true, true) if panel => PANEL_ROW8,
+            // Packed joint decode and short prompt tails have no padded hits.
+            // Never route masked rows through the unmasked row kernel.
+            (true, true, false)
+                if panel && rows <= 4 && self.valid.iter().sum::<u32>() == self.rows =>
+            {
+                PANEL_ROWS8
+            }
+            (true, true, false) if panel => PANEL_MIXED,
             (false, true, true) => NV_MV,
             (false, true, false) => NV_MM,
             (false, false, true) => MX_MV,
@@ -583,6 +656,14 @@ impl Batch {
             (true, true, true) if slots == 8 && n % 8 == 0 => NV_ROW8,
             (true, true, true) => NV_ORDERED_MV,
             (true, true, false) => NV_ORDERED_MM,
+            (true, false, _)
+                if slots == 8
+                    && (slotted || up.is_some())
+                    && rows <= 4
+                    && self.valid.iter().sum::<u32>() == self.rows =>
+            {
+                MX_ROWS4
+            }
             (true, false, true) => MX_ORDERED_MV,
             (true, false, false) => MX_ORDERED_MM,
         };
@@ -633,9 +714,58 @@ impl Batch {
             } else {
                 (MX_GATHER, MTLSize::new(1, 1, 1))
             };
+            // A 16-hit tile pays for itself on long, fully live NV panels.
+            // A half4 activation load needs more alignment than F32 scratch.
+            if panel
+                && rows >= 96
+                && pairs.is_some_and(|a| a.range.0 % 8 == 0)
+                && d.metal_device().name().starts_with("Apple M5")
+                && super::dense_mm_capability::tensor_pipeline_available(
+                    super::dense_mm_capability::DenseMmBackend::Auto,
+                    TILE_DOT,
+                    r,
+                    d,
+                )?
+            {
+                checked_pipeline(r, d, TILE_DOT)?;
+                checked_pipeline(r, d, TILE_FIX)?;
+                encode(e, r, d, TILE_MAP, &p, status, &args, grid)?;
+                map.write = false;
+                args[9] = Some(map);
+                if let Some(plane) = &mut args[10] {
+                    plane.write = false;
+                }
+                let tiles = (rows * 8 + 15 * 128) / 16;
+                encode(
+                    e,
+                    r,
+                    d,
+                    TILE_DOT,
+                    &p,
+                    status,
+                    &args,
+                    MTLSize::new((n / 32) as u64, tiles as u64, 1),
+                )?;
+                return encode(
+                    e,
+                    r,
+                    d,
+                    TILE_FIX,
+                    &p,
+                    status,
+                    &args,
+                    MTLSize::new((rows * n) as u64, 1, 1),
+                );
+            }
             // Resolve the consumer before encoding any scratch writes. The
             // gather validates the same bindings with stricter write access.
-            let consumer = if nv { NV_GROUPED } else { MX_GROUPED };
+            let consumer = if panel {
+                PANEL_GROUPED
+            } else if nv {
+                NV_GROUPED
+            } else {
+                MX_GROUPED
+            };
             checked_pipeline(r, d, consumer)?;
             encode(e, r, d, gather, &p, status, &args, grid)?;
             map.write = false;

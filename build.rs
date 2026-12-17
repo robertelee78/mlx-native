@@ -216,6 +216,7 @@ fn main() {
             || stem == "grouped_delta"
             || stem == "inkling_activation"
             || stem == "inkling_expert"
+            || stem == "inkling_expert_tensor"
             || stem == "inkling_state"
             || stem == "ordered_mm"
             || stem == "qsa"
