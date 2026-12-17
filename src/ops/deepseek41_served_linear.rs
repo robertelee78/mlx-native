@@ -47,6 +47,11 @@ const OUTPUT_VERIFY: [&str; 5] = [
     "deepseek41_served_linear_output_mx_five",
     "deepseek41_served_linear_output_mx_six",
 ];
+const OUTPUT_MID: [&str; 3] = [
+    "deepseek41_served_linear_output_mid_four",
+    "deepseek41_served_linear_output_mid_five",
+    "deepseek41_served_linear_output_mid_six",
+];
 const ENGRAM: [&str; 6] = [
     "deepseek41_served_linear_engram_one",
     "deepseek41_served_linear_engram_two",
@@ -88,6 +93,7 @@ pub fn register(registry: &mut KernelRegistry) {
         .chain(INPUT_VERIFY)
         .chain(QUERY_VERIFY)
         .chain(OUTPUT_VERIFY)
+        .chain(OUTPUT_MID)
         .chain(ENGRAM)
         .chain(PAIR)
         .chain(ROTATED_VERIFY);
@@ -216,6 +222,8 @@ impl DeepSeek41DecodeWeights {
     /// Same arithmetic and ordering as the corresponding BF16 linear or
     /// grouped projection. Grouped O-A consumes all 64 heads per row.
     /// Engram KV accepts one row, or up to six on M5 Ultra.
+    /// For 4–6 rows on M5 Ultra, packed grouped O-A may write its rounded
+    /// output directly to BF16 and packed O-B may read that BF16 matrix.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
@@ -356,8 +364,10 @@ fn project(
         };
         (fixed(one, general, verify), columns, 128)
     };
+    let mid = fixed_verify && rows >= 4 && (k, n) == (8192, 5120) && x.dtype() == DType::BF16;
     let (name, columns, threads) = match (mode, k, n) {
         (Decode, 1280, 32768) => stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY, 8),
+        (Decode, 8192, 5120) if mid => (OUTPUT_MID[rows - 4], if rows == 6 { 2 } else { 4 }, 128),
         (Decode, 8192, 5120) => stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY, 4),
         (Decode, 5120, 1280 | 512) => (fixed(INPUT_ONE, INPUT_MX, &INPUT_VERIFY), 1, 640),
         (Decode, 6144, 25600) if rows == 1 || fixed_verify => (ENGRAM[rows - 1], 2, 64),
@@ -373,7 +383,8 @@ fn project(
         (Dense, 8192, 5120) => (OUTPUT, 4, 128),
         _ => return Err(error("unsupported projection geometry")),
     };
-    let input = validate(x, DType::F32, &[rows, k], false)?;
+    let dtype = if mid { DType::BF16 } else { DType::F32 };
+    let input = validate(x, dtype, &[rows, k], false)?;
     let weights = match mode {
         Decode => validate(w, DType::U8, &[n, k / 32 * 33], false)?,
         Dense if w.dtype() != DType::BF16 => validate(w, DType::F32, &[n, k], false)?,

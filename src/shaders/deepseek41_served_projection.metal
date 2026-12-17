@@ -47,9 +47,9 @@ inline void vector_head(device const packed_float4 *x, device const W *w,
 // group. Each lane fetches 16 channels at a time from the aligned bank;
 // input views still need only scalar alignment. Prefetch two columns for
 // pairs of rows, or all eight for the two three-row stripes at width six.
-template<uint R>
+template<uint R, typename Out>
 inline void verify(device const packed_float4 *input, device const uint4 *bank,
-                   device float *out, uint2 tile, uint lane, uint sg, threadgroup float *parts) {
+                   device Out *out, uint2 tile, uint lane, uint sg, threadgroup float *parts) {
     constexpr uint stripe = R == 6 ? 3 : 2;
     constexpr uint step = R == 6 ? 8 : 2;
     constexpr uint stride = 4096 / 16;
@@ -98,7 +98,7 @@ inline void verify(device const packed_float4 *input, device const uint4 *bank,
     if (tid < count) {
         float sum = 0.0f;
         for (uint h = 0; h < 8; ++h) sum += parts[h * count + tid];
-        out[(tid / 8) * 8192 + first + tid % 8] = float(bfloat(sum));
+        out[(tid / 8) * 8192 + first + tid % 8] = Out(bfloat(sum));
     }
 }
 
@@ -174,11 +174,12 @@ kernel void deepseek41_served_projection_mx_vector(
     ds41_oa::project(p, x, w, out, tile, lane, sg, parts);
 }
 
-kernel void deepseek41_served_projection_mx_verify(
+template<typename Out>
+kernel void ds41_projection_verify(
     constant ds41_oa::Params &p [[buffer(0)]],
     device const packed_float4 *x [[buffer(1)]],
     device const uint4 *w [[buffer(2)]],
-    device float *out [[buffer(3)]],
+    device Out *out [[buffer(3)]],
     uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -189,3 +190,8 @@ kernel void deepseek41_served_projection_mx_verify(
         case 6: ds41_oa::verify<6>(x, w, out, tile, lane, sg, parts); break;
     }
 }
+
+template [[host_name("deepseek41_served_projection_mx_verify")]]
+kernel decltype(ds41_projection_verify<float>) ds41_projection_verify<float>;
+template [[host_name("deepseek41_served_projection_mx_mid")]]
+kernel decltype(ds41_projection_verify<bfloat>) ds41_projection_verify<bfloat>;

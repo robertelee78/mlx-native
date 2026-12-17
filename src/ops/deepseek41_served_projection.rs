@@ -10,6 +10,7 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 const VECTOR: &str = "deepseek41_served_projection_vector";
 const MX_VECTOR: &str = "deepseek41_served_projection_mx_vector";
 const MX_VERIFY: &str = "deepseek41_served_projection_mx_verify";
+const MX_MID: &str = "deepseek41_served_projection_mx_mid";
 pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 1] = [VECTOR];
 pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_projection.metal");
@@ -17,7 +18,7 @@ pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
 pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_PROJECTION_KERNELS
         .into_iter()
-        .chain([MX_VECTOR, MX_VERIFY])
+        .chain([MX_VECTOR, MX_VERIFY, MX_MID])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE);
     }
@@ -89,7 +90,10 @@ pub(super) fn project(
     } else {
         validate(weight, DType::BF16, weight.shape(), false)?
     };
-    let out = validate(output, DType::F32, &[rows, width], true)?;
+    let verify = packed && rows >= 4 && device.name() == "Apple M5 Ultra";
+    let narrow = verify && output.dtype() == DType::BF16;
+    let dtype = if narrow { DType::BF16 } else { DType::F32 };
+    let out = validate(output, dtype, &[rows, width], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, out), (w, out)] {
         if a < d && c < b {
             return Err(error("matrix ranges overlap"));
@@ -97,10 +101,14 @@ pub(super) fn project(
     }
 
     let metal = device.metal_device();
-    let kernel = match (packed, rows) {
-        (true, 4..=6) if metal.name() == "Apple M5 Ultra" => MX_VERIFY,
-        (true, _) => MX_VECTOR,
-        (false, _) => VECTOR,
+    let kernel = if narrow {
+        MX_MID
+    } else if verify {
+        MX_VERIFY
+    } else if packed {
+        MX_VECTOR
+    } else {
+        VECTOR
     };
     let pipeline = registry.get_pipeline(kernel, metal)?;
     let threads = (k / DIM).min(8) as u64 * 32;

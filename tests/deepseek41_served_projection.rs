@@ -183,7 +183,21 @@ fn exact_grouped_pack_preserves_head_order_at_all_verify_widths() {
         let mut enc = d.command_encoder().unwrap();
         dispatch_deepseek41_served_projection(&mut enc, &mut reg, &d, &x, &w, &a).unwrap();
         packed.dispatch(&mut enc, &mut reg, &d, &x, &b).unwrap();
+        let mid = buffer(&d, DType::BF16, &[rows, 8192]);
+        let narrow = rows >= 4 && d.name() == "Apple M5 Ultra";
+        let result = packed.dispatch(&mut enc, &mut reg, &d, &x, &mid);
+        if narrow {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+        }
         enc.commit_and_wait().unwrap();
+        if narrow {
+            let expected = a.as_logical_slice::<u32>().unwrap();
+            for (&v, &bits) in mid.as_logical_slice::<u16>().unwrap().iter().zip(expected) {
+                assert_eq!(u32::from(v) << 16, bits);
+            }
+        }
         assert_eq!(
             a.as_logical_slice::<u32>().unwrap(),
             b.as_logical_slice::<u32>().unwrap()

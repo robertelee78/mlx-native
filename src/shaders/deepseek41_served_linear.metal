@@ -75,8 +75,8 @@ kernel void deepseek41_served_linear_pack_grouped(
     ds41_pack_weight(uint(src[i]) << 16, packed, failed, i, count, lane);
 }
 
-template<uint Packs, uint Width, uint Capacity>
-inline void ds41_linear_accumulate(device const packed_float4 *x,
+template<uint Packs, uint Width, uint Capacity, typename X>
+inline void ds41_linear_accumulate(device const X *x,
                                    thread const float4 (&weights)[Packs],
                                    uint rows, thread float (&acc)[Capacity]) {
     #pragma unroll
@@ -85,7 +85,7 @@ inline void ds41_linear_accumulate(device const packed_float4 *x,
             float dot = 0.0f;
             #pragma unroll
             for (uint p = 0; p < Packs; ++p) {
-                const float4 a = float4(x[r * (Width / 4) + p]);
+                const float4 a = ds41_linear_unpack(x[r * (Width / 4) + p]);
                 #pragma unroll
                 for (uint i = 0; i < 4; ++i) dot = fma(a[i], weights[p][i], dot);
             }
@@ -288,9 +288,9 @@ kernel void deepseek41_served_linear_wide_control(
 
 // Q-B uses a half SIMD per column; O-B uses the full SIMD. Accumulate the
 // ordered 16-wide dots locally across K before combining lanes.
-template<typename W, uint Width, uint Lanes, bool MX, uint FixedRows, bool Expand>
+template<typename W, uint Width, uint Lanes, bool MX, uint FixedRows, bool Expand, typename X>
 inline void ds41_striped(constant DS41ServedLinearDims &dims,
-        device const packed_float4 *x, device const W *w, device float *out,
+        device const X *x, device const W *w, device float *out,
         uint group, uint simd, uint lane, DS41ExpandOne hc) {
     const uint tid = group * 128 + simd * 32 + lane;
     const uint column = tid / Lanes;
@@ -335,10 +335,10 @@ inline void ds41_striped(constant DS41ServedLinearDims &dims,
     }
 }
 
-template<typename W, uint Width, uint Lanes, bool MX = false, uint FixedRows = 0>
+template<typename W, uint Width, uint Lanes, bool MX = false, uint FixedRows = 0, typename X = packed_float4>
 kernel void ds41_linear_striped(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
-        device const packed_float4 *x [[buffer(1)]],
+        device const X *x [[buffer(1)]],
         device const W *w [[buffer(2)]],
         device float *out [[buffer(3)]],
         uint group [[threadgroup_position_in_grid]],
@@ -431,6 +431,15 @@ template [[host_name("deepseek41_served_linear_output_mx_five")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 5>) ds41_linear_striped<uint, 8192, 32, true, 5>;
 template [[host_name("deepseek41_served_linear_output_mx_six")]]
 kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 6>) ds41_linear_striped<uint, 8192, 32, true, 6>;
+template [[host_name("deepseek41_served_linear_output_mid_four")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 4, packed_ushort4>)
+    ds41_linear_striped<uint, 8192, 32, true, 4, packed_ushort4>;
+template [[host_name("deepseek41_served_linear_output_mid_five")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 5, packed_ushort4>)
+    ds41_linear_striped<uint, 8192, 32, true, 5, packed_ushort4>;
+template [[host_name("deepseek41_served_linear_output_mid_six")]]
+kernel decltype(ds41_linear_striped<uint, 8192, 32, true, 6, packed_ushort4>)
+    ds41_linear_striped<uint, 8192, 32, true, 6, packed_ushort4>;
 
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
