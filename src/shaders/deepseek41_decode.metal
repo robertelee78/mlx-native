@@ -77,17 +77,15 @@ inline void scores(device const bfloat *q, device const bfloat *cache,
     }
 }
 
-// One output tile across the key list. Target probabilities pass through
-// two consecutive products per 16 keys: nearest half, then the signed error.
-template<typename P, typename V, bool draft, typename Weight>
-inline void product(threadgroup const Weight *weights, threadgroup const ulong *tags,
+// The draft retains full-precision probabilities in head-major order.
+inline void draft_product(threadgroup const float *weights, threadgroup const ulong *tags,
                     device const bfloat *cache, device const bfloat *block,
                     Lane lane, uint column, uint count, thread float *out) {
-    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, draft,
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, true,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
-    auto a = op.template get_left_input_cooperative_tensor<P, V, float>();
-    auto b = op.template get_right_input_cooperative_tensor<P, V, float>();
+    auto a = op.template get_left_input_cooperative_tensor<float, float, float>();
+    auto b = op.template get_right_input_cooperative_tensor<float, float, float>();
     auto acc = op.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
@@ -96,17 +94,11 @@ inline void product(threadgroup const Weight *weights, threadgroup const ulong *
             device const bfloat *v = key(cache, block, tags[k + lane.row + 8 * i]);
             for (uint j = 0; j < 8; ++j) {
                 uint e = (j / 4) * 8 + 4 * i + j % 4;
-                b[e] = v ? V(v[column + lane.c(e)]) : V(0);
+                b[e] = v ? float(v[column + lane.c(e)]) : 0.0f;
             }
         }
-        for (uint pass = 0; pass < (draft ? 1u : 2u); ++pass) {
-            for (uint e = 0; e < 8; ++e) {
-                auto w = weights[lane.r(e) * (draft ? 160 : 128) + k + lane.c(e)];
-                if constexpr (draft) a[e] = w;
-                else a[e] = w[pass];
-            }
-            op.run(a, b, acc);
-        }
+        for (uint e = 0; e < 8; ++e) a[e] = weights[lane.r(e) * 160 + k + lane.c(e)];
+        op.run(a, b, acc);
     }
     for (uint e = 0; e < 16; ++e) out[e] = acc[e];
 }
@@ -165,7 +157,9 @@ kernel void deepseek41_decode_split(
         uint i = (e / 4) % 2, k = offset + lane.c(e);
         float w = tags[k] >= 2 ? fast::exp(fma(score[e], scale, -maximum[i])) : 0.0f;
         half hi = half(w);
-        weights[lane.r(e) * 128 + k] = half2(hi, half(w - float(hi)));
+        // Each 16-key tile is stored in the PV operand's lane order.
+        uint tile = offset / 16 + e / 8;
+        weights[tile * 256 + id * 8 + e % 8] = half2(hi, half(w - float(hi)));
         sum[i] += tags[k] == 1 || (tags[k] >= 2 && !isfinite(score[e])) ? NAN : w;
     }
     for (uint i = 0; i < 2; ++i) {
@@ -182,12 +176,45 @@ kernel void deepseek41_decode_split(
             scratch[base + 513] = sums[0][h] + sums[1][h] + sums[2][h] + sums[3][h];
         }
     }
-    for (uint col = sg * 128; col < (sg + 1) * 128; col += 32) {
-        float tile[16];
-        product<half, bfloat, false>(weights, tags, cache, block, lane, col, count, tile);
+    // Keep two adjacent output tiles live across the same key walk. Each
+    // tile still accumulates the nearest half, then the signed remainder.
+    constexpr auto pv = matmul2d_descriptor(16, 32, 16, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv, execution_simdgroup> op;
+    auto high = op.template get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto low = op.template get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto b = op.template get_right_input_cooperative_tensor<half, bfloat, float>();
+    for (uint start = sg * 128; start < (sg + 1) * 128; start += 64) {
+        auto acc0 = op.template get_destination_cooperative_tensor<
+            remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
+        auto acc1 = op.template get_destination_cooperative_tensor<
+            remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
+        for (uint e = 0; e < 16; ++e) acc0[e] = acc1[e] = 0.0f;
+        for (uint k = 0; k < count; k += 16) {
+            device const bfloat *lo = key(cache, block, tags[k + lane.row]);
+            device const bfloat *hi = key(cache, block, tags[k + lane.row + 8]);
+            for (uint e = 0; e < 8; ++e) {
+                const half2 w = weights[k * 16 + id * 8 + e];
+                high[e] = w.x;
+                low[e] = w.y;
+            }
+            for (uint e = 0; e < 16; ++e) {
+                device const bfloat *v = (e & 4) ? hi : lo;
+                b[e] = v ? v[start + lane.c(e)] : bfloat(0);
+            }
+            op.run(high, b, acc0);
+            op.run(low, b, acc0);
+            for (uint e = 0; e < 16; ++e) {
+                device const bfloat *v = (e & 4) ? hi : lo;
+                b[e] = v ? v[start + 32 + lane.c(e)] : bfloat(0);
+            }
+            op.run(high, b, acc1);
+            op.run(low, b, acc1);
+        }
         for (uint e = 0; e < 16; ++e) {
-            uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
-            scratch[base + col + lane.c(e)] = tile[e];
+            uint base = ((head + lane.r(e)) * 8 + group.z) * 514 + start + lane.c(e);
+            scratch[base] = acc0[e];
+            scratch[base + 32] = acc1[e];
         }
     }
 }
@@ -290,7 +317,7 @@ kernel void deepseek41_decode_dspark(
     float tile[2][16];
     for (uint part = 0; part < 2; ++part) {
         uint col = sg * 64 + 32 * part;
-        product<float, float, true>(prob, tags, ring, block, lane, col, count, tile[part]);
+        draft_product(prob, tags, ring, block, lane, col, count, tile[part]);
         for (uint e = 0; e < 16; e += 2) {
             uint h = lane.r(e);
             float2 v = float2(tile[part][e], tile[part][e+1]) / denom[h];
