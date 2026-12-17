@@ -57,20 +57,21 @@ inline void head41_write(device float *dst, device atomic_uint *invalid, float v
 
 // Factor each column's affine correction into the lane's eight products
 // before the SIMD sum. Reuse the packed weights across verification rows.
-kernel void deepseek41_head_fast(
-        constant Head41Dims &p         [[buffer(0)]],
-        device const float *x          [[buffer(1)]],
-        device const uchar *codes      [[buffer(2)]],
-        device const bfloat *scales    [[buffer(3)]],
-        device const bfloat *biases    [[buffer(4)]],
-        device atomic_uint *invalid    [[buffer(5)]],
-        device float *output           [[buffer(6)]],
-        uint block                     [[threadgroup_position_in_grid]],
-        uint sg                        [[simdgroup_index_in_threadgroup]],
-        uint lane                      [[thread_index_in_simdgroup]]) {
+template<uint Rows>
+inline void head41_rows(
+        constant Head41Dims &p,
+        device const float *x,
+        device const uchar *codes,
+        device const bfloat *scales,
+        device const bfloat *biases,
+        device atomic_uint *invalid,
+        device float *output,
+        uint block,
+        uint sg,
+        uint lane) {
     const uint first = block * 8 + sg * 4;
     if (first >= p.n) return;
-    float sums[6][4] = {};
+    float sums[Rows][4] = {};
     for (ulong k = lane * 8; k < p.k; k += 256) {
         #pragma unroll
         for (uint c = 0; c < 4; ++c) {
@@ -80,7 +81,7 @@ kernel void deepseek41_head_fast(
             const auto q = reinterpret_cast<device const packed_uchar4 *>(codes + base);
             const float4 lo = float4(q[0]), hi = float4(q[1]);
             #pragma unroll
-            for (uint r = 0; r < 6; ++r) if (r < p.m) {
+            for (uint r = 0; r < Rows; ++r) {
                 const auto src = x + ulong(r) * p.k + k;
                 float dot = 0, total = 0;
                 #pragma unroll
@@ -94,13 +95,36 @@ kernel void deepseek41_head_fast(
         }
     }
     #pragma unroll
-    for (uint r = 0; r < 6; ++r) if (r < p.m) {
+    for (uint r = 0; r < Rows; ++r) {
         #pragma unroll
         for (uint c = 0; c < 4; ++c) {
             const float value = simd_sum(sums[r][c]);
             if (lane == 0 && first + c < p.n)
                 head41_write(output + ulong(r) * p.n + first + c, invalid, value);
         }
+    }
+}
+
+// The host sends only 1–6 rows here. Select once per grid, not inside the
+// reduction, so each width has fixed accumulators but shares a pipeline.
+kernel void deepseek41_head_fast(
+        constant Head41Dims &p         [[buffer(0)]],
+        device const float *x          [[buffer(1)]],
+        device const uchar *codes      [[buffer(2)]],
+        device const bfloat *scales    [[buffer(3)]],
+        device const bfloat *biases    [[buffer(4)]],
+        device atomic_uint *invalid    [[buffer(5)]],
+        device float *output           [[buffer(6)]],
+        uint block                     [[threadgroup_position_in_grid]],
+        uint sg                        [[simdgroup_index_in_threadgroup]],
+        uint lane                      [[thread_index_in_simdgroup]]) {
+    switch (p.m) {
+        case 1: return head41_rows<1>(p, x, codes, scales, biases, invalid, output, block, sg, lane);
+        case 2: return head41_rows<2>(p, x, codes, scales, biases, invalid, output, block, sg, lane);
+        case 3: return head41_rows<3>(p, x, codes, scales, biases, invalid, output, block, sg, lane);
+        case 4: return head41_rows<4>(p, x, codes, scales, biases, invalid, output, block, sg, lane);
+        case 5: return head41_rows<5>(p, x, codes, scales, biases, invalid, output, block, sg, lane);
+        case 6: return head41_rows<6>(p, x, codes, scales, biases, invalid, output, block, sg, lane);
     }
 }
 
