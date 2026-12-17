@@ -461,11 +461,66 @@ IE_PROJECT(inkling_expert_nvfp4_ordered_mm, true, 1, true, false)
 IE_PROJECT(inkling_expert_mxfp8_ordered_mv, false, 1, true, true)
 IE_PROJECT(inkling_expert_mxfp8_ordered_mm, false, 1, true, false)
 
-// Compact logical-expert tiles for fully active ordered NV W13/W2 batches.
+// Compact logical-expert tiles for fully active ordered W13/W2 batches.
 // One entry per four hits, at most one per hit. Destinations are slots
 // in logical-id order; retain the original score-order IDs for reduction.
 struct InkHits { uint bank, count, dst[4]; };
 struct InkMap { uint size; InkHits tiles[1024]; };
+
+struct InkRank { uchar rank[128][128]; uint start[128]; };
+
+inline void ie_map(constant InkExpert &p, device atomic_uint *status,
+        device const uint *ids, device InkMap &map, uint i, threadgroup InkRank &s) {
+    for (uint id = 0; id < 128; ++id) s.rank[id][i] = 0;
+    if (i < p.rows) {
+        device const uint *row = ids + i * 8;
+        for (uint j = 0; j < 8; ++j) {
+            const uint id = row[j];
+            if (id >= 128 || p.bank[id] >= p.experts || s.rank[id][i]) {
+                ie_error(status);
+                continue;
+            }
+            uint slot = 0;
+            for (uint k = 0; k < 8; ++k) slot += uint(row[k] < id);
+            s.rank[id][i] = uchar(slot + 1);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint count = 0;
+    for (uint j = 0; j < p.rows; ++j) count += uint(s.rank[i][j] != 0);
+    s.start[i] = (count + 3) / 4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i == 0) {
+        uint total = 0;
+        for (uint j = 0; j < 128; ++j) {
+            const uint n = s.start[j];
+            s.start[j] = total;
+            total += n;
+        }
+        map.size = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n = 0;
+    for (uint j = 0; j < p.rows; ++j) {
+        const uint one = s.rank[i][j];
+        if (!one) continue;
+        device InkHits &tile = map.tiles[s.start[i] + n / 4];
+        if (n % 4 == 0) {
+            tile.bank = p.bank[i];
+            tile.count = min(4u, count - n);
+        }
+        tile.dst[n % 4] = j * 8 + one - 1;
+        ++n;
+    }
+}
+
+kernel void inkling_expert_mxfp8_gather(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uint *ids [[buffer(9)]], device InkMap &map [[buffer(11)]],
+        uint i [[thread_index_in_threadgroup]]) {
+    threadgroup InkRank s;
+    ie_map(p, status, ids, map, i, s);
+}
 
 kernel void inkling_expert_nvfp4_gather(
         constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
@@ -473,8 +528,7 @@ kernel void inkling_expert_nvfp4_gather(
         device const float *outer [[buffer(4)]], device const uint *ids [[buffer(9)]],
         device InkMap &map [[buffer(11)]], device packed_float2 *prepared [[buffer(12)]],
         uint2 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
-    threadgroup uchar rank[128][128];
-    threadgroup uint start[128];
+    threadgroup InkRank s;
     if (g.y != 0) {
         // Decode each unique source row once, not once per hit or column.
         // Pair the two K positions sharing a byte in the weight bank.
@@ -492,48 +546,7 @@ kernel void inkling_expert_nvfp4_gather(
         if (bad) ie_error(status);
         return;
     }
-    if (g.x != 0) return;
-    for (uint id = 0; id < 128; ++id) rank[id][i] = 0;
-    if (i < p.rows) {
-        device const uint *row = ids + i * 8;
-        for (uint j = 0; j < 8; ++j) {
-            const uint id = row[j];
-            if (id >= 128 || p.bank[id] >= p.experts || rank[id][i]) {
-                ie_error(status);
-                continue;
-            }
-            uint slot = 0;
-            for (uint k = 0; k < 8; ++k) slot += uint(row[k] < id);
-            rank[id][i] = uchar(slot + 1);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint count = 0;
-    for (uint j = 0; j < p.rows; ++j) count += uint(rank[i][j] != 0);
-    start[i] = (count + 3) / 4;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i == 0) {
-        uint total = 0;
-        for (uint j = 0; j < 128; ++j) {
-            const uint n = start[j];
-            start[j] = total;
-            total += n;
-        }
-        map.size = total;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint n = 0;
-    for (uint j = 0; j < p.rows; ++j) {
-        const uint one = rank[i][j];
-        if (!one) continue;
-        device InkHits &tile = map.tiles[start[i] + n / 4];
-        if (n % 4 == 0) {
-            tile.bank = p.bank[i];
-            tile.count = min(4u, count - n);
-        }
-        tile.dst[n % 4] = j * 8 + one - 1;
-        ++n;
-    }
+    if (!g.x) ie_map(p, status, ids, map, i, s);
 }
 
 // Outside the normal lattice, evaluate each dot in original K order,
@@ -694,6 +707,88 @@ kernel void inkling_expert_nvfp4_grouped(
         for (uint j = 0; j < 16; ++j) result[j] += ie_pair_sum(accum[j]);
     }
     if (simd_any(bad) && !lane) ie_error(status);
+    if (!lane) for (uint j = 0; j < tile.count; ++j)
+        for (uint c = 0; c < 4; ++c)
+            out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);
+}
+
+// E4M3 values are exact half bit patterns after shifting the exponent bias.
+// Keep the scalar projection's normal lattice and retry rule for each tile.
+inline float ie_mx_normal(uint x, uint scale, thread bool &retry) {
+    retry |= (x & 127u) == 127u || scale - 80u > 94u;
+    const ushort b = ushort(((x & 127u) << 7u) | ((x & 128u) << 8u));
+    return float(as_type<half>(b)) * as_type<float>((scale + 8u) << 23u);
+}
+
+inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar *codes,
+        device const uchar *scales, uint lane, thread bool &bad) {
+    float result = 0;
+    for (uint base = 0; base < k; base += 2048) {
+        float lo = 0, hi = 0;
+        const uint end = min(base + 2048, k);
+        for (uint i = base + lane; i < end; i += 32) {
+            device const uchar *block = w + (i / 32) * 33;
+            const float weight = ie_mx(block[1 + lane], block[0], bad);
+            const float x = ie_mx(codes[i], scales[i / 32], bad);
+            if (i & 32u) hi = ie_ordered_mac(x, weight, hi);
+            else lo = ie_ordered_mac(x, weight, lo);
+        }
+        result = ie_add(result, ie_ordered_sum(lo, hi));
+    }
+    return result;
+}
+
+// A SIMD computes four columns for up to four hits. W13/W2 widths are
+// multiples of 64: adjacent blocks feed the independent lo and hi chains.
+kernel void inkling_expert_mxfp8_grouped(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
+        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]],
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (g.y >= map.size) return;
+    device const InkHits &tile = map.tiles[g.y];
+    device const uchar *bank[4];
+    uint offset[4];
+    const uint width = p.split ? p.n / 2 : p.n;
+    for (uint i = 0; i < 4; ++i) {
+        const uint col = g.x * 4 + i;
+        const bool upper = p.split && (col & 1u);
+        bank[i] = (upper ? up : weights) +
+            (tile.bank * width + (p.split ? col / 2 : col)) * (p.k / 32) * 33;
+        const uint hit = tile.dst[i < tile.count ? i : 0];
+        offset[i] = (p.slotted ? hit : hit / 8) * p.k;
+    }
+    bool retry = false;
+    float result[16] = {};
+    for (uint base = 0; base < p.k / 32; base += 64) {
+        float2 acc[16] = {};
+        const uint end = min(base + 64, p.k / 32);
+        for (uint b = base; b < end; b += 2) {
+            float2 weight[4];
+            for (uint i = 0; i < 4; ++i) {
+                device const uchar *a = bank[i] + b * 33;
+                weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], retry),
+                                   ie_mx_normal(a[34 + lane], a[33], retry));
+            }
+            for (uint j = 0; j < 4; ++j) {
+                const uint at = offset[j] + b * 32 + lane;
+                const float2 x = float2(ie_mx_normal(codes[at], scales[at / 32], retry),
+                                        ie_mx_normal(codes[at + 32], scales[at / 32 + 1], retry));
+                for (uint c = 0; c < 4; ++c)
+                    acc[j * 4 + c] = fma(x, weight[c], acc[j * 4 + c]);
+            }
+        }
+        for (uint i = 0; i < 16; ++i) result[i] += ie_normal_sum(acc[i].x, acc[i].y);
+    }
+    if (simd_any(retry)) {
+        bool bad = false;
+        for (uint j = 0; j < tile.count; ++j)
+            for (uint c = 0; c < 4; ++c)
+                result[j * 4 + c] = ie_mx_ordered_dot(p.k, bank[c], codes + offset[j],
+                                                      scales + offset[j] / 32, lane, bad);
+        if (simd_any(bad) && !lane) ie_error(status);
+    }
     if (!lane) for (uint j = 0; j < tile.count; ++j)
         for (uint c = 0; c < 4; ++c)
             out[tile.dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);

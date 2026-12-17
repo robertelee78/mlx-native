@@ -401,14 +401,28 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
     const ROWS: usize = 10;
     let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
     let pairs = alloc(&d, DType::F32, &[ROWS * 8, N / 2]);
-    for (k, split) in [(N, true), (N, false), (N / 2, false)] {
-        let mut case = Case::new(&d, true, k, split, 5, &[5, 5], 8);
-        for (i, factor) in [f32::from_bits(0x40000), 0.0, 2f32.powi(-25), 2f32.powi(-24)]
-            .into_iter()
-            .enumerate()
-        {
-            case.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap()[i] = factor;
-            case.inputs[i].factor = factor;
+    for (nv, k, split) in [true, false]
+        .into_iter()
+        .flat_map(|nv| [(nv, N, true), (nv, N, false), (nv, N / 2, false)])
+    {
+        let mut case = Case::new(&d, nv, k, split, 5, &[5, 5], 8);
+        if let Some(outer) = &mut case.outer {
+            for (i, factor) in [f32::from_bits(0x40000), 0.0, 2f32.powi(-25), 2f32.powi(-24)]
+                .into_iter()
+                .enumerate()
+            {
+                outer.as_mut_slice::<f32>().unwrap()[i] = factor;
+                case.inputs[i].factor = factor;
+            }
+        } else {
+            // Force the whole first row onto the gradual-underflow path.
+            // Mixed and ordinary tiles must still scatter in logical order.
+            let row = &mut case.inputs[0];
+            for (i, s) in row.scales.iter_mut().enumerate() {
+                *s = (i % 2) as u8;
+            }
+            case.scales.as_mut_slice::<u8>().unwrap()[..row.scales.len()]
+                .copy_from_slice(&row.scales);
         }
         let project = |c: &Case, batch: Batch, r: &mut KernelRegistry, e: &mut CommandEncoder| {
             let bank = c.first.packed();
@@ -436,7 +450,7 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
                 &c.status,
                 GroupedScratch {
                     map: &map,
-                    pairs: &pairs,
+                    pairs: nv.then_some(&pairs),
                 },
             )
         };
@@ -444,9 +458,23 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
         assert!(project(&case, Batch::new(5, &[4, 5]).unwrap(), &mut r, &mut e).is_err());
         project(&case, case.batch, &mut r, &mut e).unwrap();
         e.commit_and_wait().unwrap();
-        origin(&r, "inkling_expert_nvfp4_gather");
-        origin(&r, "inkling_expert_nvfp4_grouped");
-        case.check_values("grouped NV", true);
+        if nv {
+            origin(&r, "inkling_expert_nvfp4_gather");
+            origin(&r, "inkling_expert_nvfp4_grouped");
+        } else {
+            origin(&r, "inkling_expert_mxfp8_gather");
+            origin(&r, "inkling_expert_mxfp8_grouped");
+        }
+        case.check_values("grouped projection", true);
+        if !nv {
+            let prev = case.scales.as_slice::<u8>().unwrap()[0];
+            case.scales.as_mut_slice::<u8>().unwrap()[0] = 255;
+            let mut e = d.command_encoder().unwrap();
+            project(&case, case.batch, &mut r, &mut e).unwrap();
+            e.commit_and_wait().unwrap();
+            assert_ne!(u(&case.status)[0], 0, "accepted invalid MX exponent");
+            case.scales.as_mut_slice::<u8>().unwrap()[0] = prev;
+        }
         // A malformed expert cannot index the bank or produce a clean status.
         for id in [u(&case.ids)[1], 128, 82] {
             case.status.as_mut_slice::<u32>().unwrap()[0] = 0;

@@ -30,6 +30,8 @@ const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
 const NV_GATHER: &str = "inkling_expert_nvfp4_gather";
+const MX_GATHER: &str = "inkling_expert_mxfp8_gather";
+const MX_GROUPED: &str = "inkling_expert_mxfp8_grouped";
 const NV_GROUPED: &str = "inkling_expert_nvfp4_grouped";
 const SWIGLU: &str = "inkling_expert_swiglu";
 const REDUCE: &str = "inkling_expert_reduce";
@@ -47,6 +49,8 @@ pub(crate) const KERNELS: &[&str] = &[
     MX_ORDERED_MM,
     NV_GATHER,
     NV_GROUPED,
+    MX_GATHER,
+    MX_GROUPED,
     SWIGLU,
     REDUCE,
 ];
@@ -62,14 +66,14 @@ pub struct Activation<'a> {
     pub outer: Option<&'a MlxBuffer>,
 }
 
-/// Reusable storage for a fully active top-eight NV W13 or W2 projection.
+/// Reusable storage for a fully active top-eight W13 or W2 projection.
 /// One workspace can serve both projections in order, never concurrently.
 #[derive(Clone, Copy)]
 pub struct GroupedScratch<'a> {
     /// U32[MAP_WORDS]: tile count plus up to 1024 (bank, count, four slots) entries.
     pub map: &'a MlxBuffer,
-    /// F32[R*8,1152]: decoded activations in the weight byte's K-pair order.
-    pub pairs: &'a MlxBuffer,
+    /// NV only: F32[R*8,1152] decoded in weight-byte K-pair order. MX uses no plane.
+    pub pairs: Option<&'a MlxBuffer>,
 }
 
 impl GroupedScratch<'_> {
@@ -250,7 +254,7 @@ fn encode(
     // The single-row top-eight path shares an activation across four
     // SIMD groups of eight columns. The gather needs one thread per expert.
     let mut grid = grid;
-    let groups = if name == NV_GATHER {
+    let groups = if matches!(name, NV_GATHER | MX_GATHER) {
         if pipeline.max_total_threads_per_threadgroup() < 128 {
             return Err(invalid("expert gather requires 128 threads"));
         }
@@ -452,8 +456,8 @@ impl Batch {
 
     /// Same ordered dot and slot layout as [`Self::dispatch_ordered_project`].
     /// Gather up to four hits of one expert and process four columns per SIMD.
-    /// Requires fully active NV W13/W2, top eight IDs and at most 128 rows.
-    /// Retain both scratch buffers through completion like every output.
+    /// Requires fully active W13/W2, top eight IDs and at most 128 rows.
+    /// Retain all scratch buffers through completion like every output.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_grouped_project(
         &self,
@@ -593,41 +597,44 @@ impl Batch {
             None,
         ];
         if let Some(scratch) = grouped {
-            if !nv
+            if nv != scratch.pairs.is_some()
                 || matches!(projection, Projection::Linear(_))
                 || rows > 128
                 || self.valid.iter().sum::<u32>() != self.rows
             {
                 return Err(invalid(
-                    "grouped projection requires 1..=128 fully active NV W13/W2 rows",
+                    "grouped W13/W2 needs matching scratch and 1..=128 fully active rows",
                 ));
             }
             let mut map = arg(scratch.map, DType::U32, &[GroupedScratch::MAP_WORDS], true)?;
-            let mut pairs = arg(scratch.pairs, DType::F32, &[rows * 8, 1152], true)?;
+            let pairs = scratch
+                .pairs
+                .map(|x| arg(x, DType::F32, &[rows * 8, 1152], true))
+                .transpose()?;
             args[9] = Some(map);
-            args[10] = Some(pairs);
+            args[10] = pairs;
             // Validate the whole chain for mutable aliases before the first dispatch.
-            encode(
-                e,
-                r,
-                d,
-                NV_GATHER,
-                &p,
-                status,
-                &args,
-                MTLSize::new(k.div_ceil(256) as u64, (1 + a) as u64, 1),
-            )?;
+            let (gather, grid) = if nv {
+                (
+                    NV_GATHER,
+                    MTLSize::new(k.div_ceil(256) as u64, (1 + a) as u64, 1),
+                )
+            } else {
+                (MX_GATHER, MTLSize::new(1, 1, 1))
+            };
+            encode(e, r, d, gather, &p, status, &args, grid)?;
             map.write = false;
-            pairs.write = false;
             args[9] = Some(map);
-            args[10] = Some(pairs);
+            if let Some(x) = &mut args[10] {
+                x.write = false;
+            }
             // Sum ceil(hits[e]/4) <= floor((8R + 3*128)/4), also <= 8R.
             let tiles = (rows * 8).min((rows * 8 + 3 * 128) / 4);
             return encode(
                 e,
                 r,
                 d,
-                NV_GROUPED,
+                if nv { NV_GROUPED } else { MX_GROUPED },
                 &p,
                 status,
                 &args,
