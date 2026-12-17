@@ -80,7 +80,7 @@ template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_de
 // Compact inputs are wide, single-partition BF16 products. Pair consecutive
 // K16 fragments in registers, but keep the original F32 accumulation order.
 // Every SIMD reaches the K256 rendezvous, including the last partial row tile.
-template <typename T, uint Interval = 64, uint Groups = 2, uint Stripe = 1>
+template <typename T, uint Interval = 64, uint Groups = 2, uint Stripe = 1, bool Split = false>
 kernel void served_dense_compact(
     constant ServedDense &p [[buffer(0)]], device const packed_bfloat4 *x [[buffer(1)]],
     device const packed_bfloat4 *w [[buffer(2)]], device T *y [[buffer(3)]],
@@ -108,35 +108,50 @@ kernel void served_dense_compact(
     x += (ulong(min(first + r, p.m - 1)) * p.groups + tile.z) * stride + pack;
     const uint last = p.m - 1 - min(first + r, p.m - 1);
     w += ulong(col + r) * stride + pack;
+    // Short suffixes can require two or four independent K sums. The host
+    // guarantees whole K32 pairs per partition on that path. Never fold a
+    // partial into the next matrix multiply, even for BF16 output.
+    const uint span = Split ? p.span : stride;
+    float total[32] = {};
+    for (uint start = 0; start < paired; start += span) {
+        const uint end = Split ? start + span : paired;
 #pragma clang loop unroll(disable)
-    for (uint base = 0; base < paired; base += Interval) {
-        threadgroup_barrier(mem_flags::mem_none);
+        for (uint base = start; base < end; base += Interval) {
+            threadgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(disable)
-        for (uint k = base; k < min(base + Interval, paired); k += 8) {
-            bfloat left[2][16], right[2][16];
+            for (uint k = base; k < min(base + Interval, end); k += 8) {
+                bfloat left[2][16], right[2][16];
 #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
+                for (uint j = 0; j < 4; ++j) {
 #pragma unroll
-                for (uint t = 0; t < 2; ++t) {
-                    const uint step = k + t * 4;
-                    const bfloat4 vx = x[min(j * 8, last) * p.groups * stride + step];
-                    const bfloat4 vw = w[j * 8 * stride + step];
-                    for (uint i = 0; i < 4; ++i) {
-                        left[t][j * 4 + i] = vx[i];
-                        right[t][j * 4 + i] = vw[i];
+                    for (uint t = 0; t < 2; ++t) {
+                        const uint step = k + t * 4;
+                        const bfloat4 vx = x[min(j * 8, last) * p.groups * stride + step];
+                        const bfloat4 vw = w[j * 8 * stride + step];
+                        for (uint i = 0; i < 4; ++i) {
+                            left[t][j * 4 + i] = vx[i];
+                            right[t][j * 4 + i] = vw[i];
+                        }
                     }
                 }
-            }
 #pragma unroll
-            for (uint t = 0; t < 2; ++t) {
+                for (uint t = 0; t < 2; ++t) {
 #pragma unroll
-                for (uint i = 0; i < 16; ++i) {
-                    a[i] = left[t][i];
-                    b[i] = right[t][i];
+                    for (uint i = 0; i < 16; ++i) {
+                        a[i] = left[t][i];
+                        b[i] = right[t][i];
+                    }
+                    for (uint i = 0; i < 32; ++i) acc[i] = sums[i];
+                    op.run(a, b, acc);
+                    for (uint i = 0; i < 32; ++i) sums[i] = acc[i];
                 }
-                for (uint i = 0; i < 32; ++i) acc[i] = sums[i];
-                op.run(a, b, acc);
-                for (uint i = 0; i < 32; ++i) sums[i] = acc[i];
+            }
+        }
+        if constexpr (Split) {
+#pragma unroll
+            for (uint i = 0; i < 32; ++i) {
+                total[i] += sums[i];
+                sums[i] = 0.0f;
             }
         }
     }
@@ -159,11 +174,13 @@ kernel void served_dense_compact(
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         const auto pos = acc.get_multidimensional_index(i);
         const uint row = first + pos[1];
-        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(sums[i]));
+        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(Split ? total[i] : sums[i]));
     }
 }
 
 template [[host_name("deepseek41_served_dense_compact")]] kernel decltype(served_dense_compact<float>) served_dense_compact<float>;
+template [[host_name("deepseek41_served_dense_compact_split")]]
+kernel decltype(served_dense_compact<float, 64, 2, 1, true>) served_dense_compact<float, 64, 2, 1, true>;
 template [[host_name("deepseek41_served_dense_compact_bf16")]] kernel decltype(served_dense_compact<bfloat>) served_dense_compact<bfloat>;
 template [[host_name("deepseek41_served_dense_ultra_output_b")]]
 kernel decltype(served_dense_compact<float, 128, 2, 1>) served_dense_compact<float, 128, 2, 1>;

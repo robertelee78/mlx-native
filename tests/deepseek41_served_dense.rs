@@ -219,6 +219,52 @@ fn compact_output_requires_wide_disjoint_bf16_matrices() {
 }
 
 #[test]
+fn ultra_compact_suffix_preserves_joined_partitions_and_ragged_rows() {
+    let device = MlxDevice::new().unwrap();
+    if device.name() != "Apple M5 Ultra" {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    // Joined Q-A/KV width 1792 gives four, two and one partition respectively.
+    let (n, k) = (512, 5120);
+    for (m, parts) in [(43, 4), (160, 2), (317, 1)] {
+        let mut x = buffer(&device, DType::BF16, &[m, k]);
+        let mut f = buffer(&device, DType::F32, &[m, k]);
+        let mut w = buffer(&device, DType::BF16, &[n, k]);
+        for b in [&mut x, &mut w] {
+            for (i, v) in b.as_mut_slice::<bf16>().unwrap().iter_mut().enumerate() {
+                *v = bf16::from_f32(((i * 31 + i / k * 7) % 251) as f32 / 113. - 1.);
+            }
+        }
+        x.as_mut_slice::<bf16>().unwrap()[..k].fill(bf16::ONE);
+        let col = &mut w.as_mut_slice::<bf16>().unwrap()[..k];
+        col.fill(bf16::ZERO);
+        let cut = k / parts.max(2);
+        col[0] = bf16::from_f32(67_108_864.);
+        col[cut] = -col[0];
+        col[cut + 16] = bf16::ONE;
+        let src = x.as_logical_slice::<bf16>().unwrap();
+        for (dst, v) in f.as_mut_slice::<f32>().unwrap().iter_mut().zip(src) {
+            *dst = v.to_f32();
+        }
+        let mut y = buffer(&device, DType::F32, &[m, n]);
+        y.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let reference = buffer(&device, DType::F32, &[m, n]);
+        let mut enc = device.command_encoder().unwrap();
+        let project = dispatch_deepseek41_served_dense_slice::<1792>;
+        project(&mut enc, &mut registry, &device, &f, &w, &reference).unwrap();
+        project(&mut enc, &mut registry, &device, &x, &w, &y).unwrap();
+        enc.commit_and_wait().unwrap();
+        let actual = y.as_logical_slice::<f32>().unwrap();
+        assert_eq!(actual[0], if parts == 1 { 1. } else { 0. });
+        let expected = reference.as_logical_slice::<f32>().unwrap();
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+}
+
+#[test]
 fn short_prefill_preserves_partition_rounding_before_narrowing() {
     let device = MlxDevice::new().unwrap();
     if !device.name().starts_with("Apple M5") {

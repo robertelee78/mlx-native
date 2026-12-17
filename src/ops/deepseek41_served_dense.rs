@@ -13,6 +13,7 @@ const ROWS_BF16: &str = "deepseek41_served_dense_rows_bf16";
 const ROWS_F32: &str = "deepseek41_served_dense_rows_f32";
 const THIN: &str = "deepseek41_served_dense_thin";
 const COMPACT: &str = "deepseek41_served_dense_compact";
+const COMPACT_SPLIT: &str = "deepseek41_served_dense_compact_split";
 const COMPACT_BF16: &str = "deepseek41_served_dense_compact_bf16";
 const OUTPUT_B: &str = "deepseek41_served_dense_ultra_output_b";
 const SHARED: &str = "deepseek41_served_dense_ultra_shared";
@@ -22,6 +23,7 @@ const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
     registry.register_source(COMPACT, SOURCE);
+    registry.register_source(COMPACT_SPLIT, SOURCE);
     registry.register_source(COMPACT_BF16, SOURCE);
     registry.register_source(OUTPUT_B, SOURCE);
     registry.register_source(SHARED, SOURCE);
@@ -49,8 +51,9 @@ fn partitions(m: usize, n: usize, k: usize) -> usize {
     count
 }
 
-/// `input [M,G*K]` is F32, or BF16 for wide products (M >= 2048, N a
-/// multiple of 64, BF16 weights). `output [M,G*N]` is F32. Weight `[G*N,K]`
+/// `input [M,G*K]` is F32, or BF16 with BF16 weights and N divisible by 64
+/// for M >= 2048, or for M5 Ultra single-group suffixes (32 <= M < 2048,
+/// K divisible by 128). `output [M,G*N]` is F32. Weight `[G*N,K]`
 /// or `[G,N,K]` is decoded FP8 in F32 or BF16 storage for a single
 /// group. Grouped output heads are dense BF16 without split K. Each
 /// group is independent. Round both inputs and the final result to BF16;
@@ -236,7 +239,22 @@ fn dispatch(
         _ => 0,
     };
     let striped = (6..=16).contains(&m) && logical_n >= 1024 && k >= 1024 && k % 128 == 0;
-    let tile = if m >= 2048 && n % 64 == 0 { 64 } else { 32 };
+    let parts = if !striped && logical_n != 0 {
+        partitions(m, logical_n, k)
+    } else {
+        1
+    };
+    // At most four partitions, each a whole number of K32 pairs.
+    let suffix = (32..2048).contains(&m)
+        && logical_n != 0
+        && k % 128 == 0
+        && input.dtype() == DType::BF16
+        && device.name() == "Apple M5 Ultra";
+    let tile = if (m >= 2048 || suffix) && n % 64 == 0 {
+        64
+    } else {
+        32
+    };
     let compact_output = matches!(product, Product::Compact);
     if compact_output && (tile != 64 || weight.dtype() != DType::BF16) {
         return Err(err("BF16 output requires wide BF16 weights"));
@@ -248,7 +266,11 @@ fn dispatch(
                 && tile == 64
                 && matches!(product, Product::Dense | Product::Slice(_)) =>
         {
-            COMPACT
+            if parts == 1 {
+                COMPACT
+            } else {
+                COMPACT_SPLIT
+            }
         }
         DType::BF16 if striped => ROWS_BF16,
         DType::F32 if striped => ROWS_F32,
@@ -257,7 +279,7 @@ fn dispatch(
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
         _ => return Err(err("invalid matrix type")),
     };
-    let storage = if name == COMPACT || compact_output {
+    let storage = if name == COMPACT || name == COMPACT_SPLIT || compact_output {
         DType::BF16
     } else {
         DType::F32
@@ -334,8 +356,7 @@ fn dispatch(
             (span, true)
         }
         Product::Compact => (k, true),
-        Product::Dense | Product::Slice(_) if striped || groups > 1 => (k, true),
-        Product::Dense | Product::Slice(_) => (k / partitions(m, logical_n, k), true),
+        Product::Dense | Product::Slice(_) => (k / parts, true),
     };
     let params = [
         m as u32,
