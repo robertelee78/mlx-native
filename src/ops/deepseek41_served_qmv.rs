@@ -11,11 +11,12 @@ const SINGLE_BF16: &str = "deepseek41_served_qmv_single_bf16";
 const SINGLE_F32: &str = "deepseek41_served_qmv_single_f32";
 const WIDE_BF16: &str = "deepseek41_served_qmv_wide_bf16";
 const WIDE_F32: &str = "deepseek41_served_qmv_wide_f32";
-const KV_BF16: [&str; 4] = [
+const KV_BF16: [&str; 5] = [
     "deepseek41_served_qmv_kv_two",
     "deepseek41_served_qmv_kv_three",
     "deepseek41_served_qmv_kv_four",
     "deepseek41_served_qmv_kv_five",
+    "deepseek41_served_qmv_kv_six",
 ];
 const THREADS: u64 = 64;
 
@@ -87,10 +88,12 @@ pub fn dispatch_deepseek41_served_qmv(
     let single =
         m == 1 || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
     let name = match (single, weight.dtype()) {
-        // The narrow draft window has only 64 groups. Eliminate the
-        // per-row predicates without switching to a different reduction.
+        // Draft FC and the three KV windows share the same per-row fold.
+        // Use the fixed row count without packing another weight bank.
         (true, DType::BF16)
-            if n == 512 && (2..=5).contains(&m) && device.name() == "Apple M5 Ultra" =>
+            if matches!((k, n), (5120, 512) | (15360, 5120))
+                && (2..=6).contains(&m)
+                && device.name() == "Apple M5 Ultra" =>
         {
             KV_BF16[m - 2]
         }
