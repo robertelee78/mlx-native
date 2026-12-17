@@ -462,3 +462,76 @@ fn malformed_metadata_and_overlaps_are_rejected_before_encoding() {
     assert_eq!(u(&status), &[0]);
     assert_eq!(b(&out), &[bf16::ZERO]);
 }
+
+#[test]
+fn ordered_nv_last_column_reads_the_final_activation_and_reports_bad_scales() {
+    // Seventeen columns leave one SIMD active in the second tile. The last
+    // K element is decoded by another SIMD. Both the half-unit level and
+    // the smallest block scale exercise exponent-zero widening.
+    const N: usize = 17;
+    const K: usize = 2304;
+    const BYTES: usize = K / 64 * 36;
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let batch = Batch::new(1, &[1]).unwrap();
+    let mut codes = alloc(&d, DType::U8, &[1, K / 2]);
+    let mut scales = alloc(&d, DType::U8, &[1, K / 16]);
+    let mut factor = alloc(&d, DType::F32, &[1]);
+    let mut data = alloc(&d, DType::U8, &[1, N, BYTES]);
+    let mut out = alloc(&d, DType::BF16, &[1, N]);
+    let mut status = alloc(&d, DType::U32, &[1]);
+    fill(&mut codes, |_| 0u8);
+    fill(&mut scales, |_| 0u8);
+    fill(&mut data, |_| 0u8);
+    fill(&mut factor, |_| 1.0f32);
+    codes.as_mut_slice::<u8>().unwrap()[K / 2 - 1] = 0x10;
+    for (j, row) in data
+        .as_mut_slice::<u8>()
+        .unwrap()
+        .chunks_exact_mut(BYTES)
+        .enumerate()
+    {
+        row[BYTES - 36 + 3] = 1;
+        row[BYTES - 1] = if j == N - 1 { 0x10 } else { 0x20 };
+    }
+    for scale in [1, 127] {
+        scales.as_mut_slice::<u8>().unwrap()[K / 16 - 1] = scale;
+        fill(&mut out, |_| bf16::NAN);
+        fill(&mut status, |_| 0u32);
+        let mut e = d.command_encoder().unwrap();
+        batch
+            .dispatch_ordered_project(
+                &mut e,
+                &mut r,
+                &d,
+                Projection::Linear(Packed::Nvfp4 {
+                    weights: &data,
+                    factors: &factor,
+                }),
+                &[3],
+                Routing::Single(3),
+                Activation {
+                    codes: &codes,
+                    scales: &scales,
+                    outer: Some(&factor),
+                },
+                &out,
+                &status,
+            )
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        if scale == 1 {
+            assert_eq!(u(&status)[0], 0);
+            for (i, x) in b(&out).iter().take(N).enumerate() {
+                let expected = if i == N - 1 {
+                    1.0 / 1048576.0
+                } else {
+                    1.0 / 524288.0
+                };
+                assert_eq!(*x, bf16::from_f32(expected), "column {i}");
+            }
+        } else {
+            assert_ne!(u(&status)[0], 0);
+        }
+    }
+}

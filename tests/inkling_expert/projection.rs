@@ -311,12 +311,16 @@ impl Case {
             (false, true, false) => "inkling_expert_nvfp4_mm",
             (false, false, true) => "inkling_expert_mxfp8_mv",
             (false, false, false) => "inkling_expert_mxfp8_mm",
+            (true, true, true) if self.slots == 8 => "inkling_expert_nvfp4_row8",
             (true, true, true) => "inkling_expert_nvfp4_ordered_mv",
             (true, true, false) => "inkling_expert_nvfp4_ordered_mm",
             (true, false, true) => "inkling_expert_mxfp8_ordered_mv",
             (true, false, false) => "inkling_expert_mxfp8_ordered_mm",
         };
         origin(r, name);
+        self.check_values(name, ordered);
+    }
+    fn check_values(&self, name: &str, ordered: bool) {
         assert_eq!(u(&self.status), &[0], "{name}");
         let oracle = if ordered {
             Source::ordered_dot
@@ -391,19 +395,157 @@ fn packed_matrices_decode_four_lane_verify_and_prefill() {
 }
 
 #[test]
+fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    const ROWS: usize = 10;
+    let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
+    let pairs = alloc(&d, DType::F32, &[ROWS * 8, N / 2]);
+    for (nv, k, split) in [true, false]
+        .into_iter()
+        .flat_map(|nv| [(nv, N, true), (nv, N, false), (nv, N / 2, false)])
+    {
+        let mut case = Case::new(&d, nv, k, split, 5, &[5, 5], 8);
+        if let Some(outer) = &mut case.outer {
+            for (i, factor) in [f32::from_bits(0x40000), 0.0, 2f32.powi(-25), 2f32.powi(-24)]
+                .into_iter()
+                .enumerate()
+            {
+                outer.as_mut_slice::<f32>().unwrap()[i] = factor;
+                case.inputs[i].factor = factor;
+            }
+        } else {
+            // Force the whole first row onto the gradual-underflow path.
+            // Mixed and ordinary tiles must still scatter in logical order.
+            let row = &mut case.inputs[0];
+            for (i, s) in row.scales.iter_mut().enumerate() {
+                *s = (i % 2) as u8;
+            }
+            case.scales.as_mut_slice::<u8>().unwrap()[..row.scales.len()]
+                .copy_from_slice(&row.scales);
+        }
+        let project = |c: &Case, batch: Batch, r: &mut KernelRegistry, e: &mut CommandEncoder| {
+            let bank = c.first.packed();
+            let projection = match &c.up {
+                Some(up) => Projection::W13Split {
+                    gate: bank,
+                    up: up.packed(),
+                },
+                None if k == N => Projection::W13(bank),
+                None => Projection::W2(bank),
+            };
+            batch.dispatch_grouped_project(
+                e,
+                r,
+                &d,
+                projection,
+                &BANK,
+                &c.ids,
+                Activation {
+                    codes: &c.codes,
+                    scales: &c.scales,
+                    outer: c.outer.as_ref(),
+                },
+                &c.out,
+                &c.status,
+                GroupedScratch {
+                    map: &map,
+                    pairs: nv.then_some(&pairs),
+                },
+            )
+        };
+        let mut e = d.command_encoder().unwrap();
+        assert!(project(&case, Batch::new(5, &[4, 5]).unwrap(), &mut r, &mut e).is_err());
+        let status = std::mem::replace(&mut case.status, map.slice_view(0, 1));
+        let err = project(&case, case.batch, &mut r, &mut e).unwrap_err();
+        assert!(err.to_string().contains("overlapping mutable ranges"));
+        case.status = status;
+        project(&case, case.batch, &mut r, &mut e).unwrap();
+        e.commit_and_wait().unwrap();
+        if nv {
+            origin(&r, "inkling_expert_nvfp4_gather");
+            origin(&r, "inkling_expert_nvfp4_grouped");
+        } else {
+            origin(&r, "inkling_expert_mxfp8_gather");
+            origin(&r, "inkling_expert_mxfp8_grouped");
+        }
+        case.check_values("grouped projection", true);
+        if !nv {
+            let prev = case.scales.as_slice::<u8>().unwrap()[0];
+            case.scales.as_mut_slice::<u8>().unwrap()[0] = 255;
+            let mut e = d.command_encoder().unwrap();
+            project(&case, case.batch, &mut r, &mut e).unwrap();
+            e.commit_and_wait().unwrap();
+            assert_ne!(u(&case.status)[0], 0, "accepted invalid MX exponent");
+            case.scales.as_mut_slice::<u8>().unwrap()[0] = prev;
+        }
+        // A malformed expert cannot index the bank or produce a clean status.
+        for id in [u(&case.ids)[1], 128, 82] {
+            case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+            case.ids.as_mut_slice::<u32>().unwrap()[0] = id;
+            let mut e = d.command_encoder().unwrap();
+            project(&case, case.batch, &mut r, &mut e).unwrap();
+            e.commit_and_wait().unwrap();
+            assert_ne!(u(&case.status)[0], 0, "accepted invalid route {id}");
+        }
+    }
+}
+
+#[test]
+fn single_row_w2_keeps_exceptional_factors_in_sorted_slots() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut case = Case::new(&d, true, N / 2, false, 1, &[1], 8);
+    let factors = case.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap();
+    for (i, factor) in [
+        0.,
+        f32::from_bits(0x40000),
+        2f32.powi(-25),
+        2f32.powi(-24),
+        2f32.powi(24),
+        2f32.powi(25),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        factors[i] = factor;
+        case.inputs[i].factor = factor;
+    }
+    let mut e = d.command_encoder().unwrap();
+    case.encode(&d, &mut e, &mut r, true);
+    e.commit_and_wait().unwrap();
+    case.check(&r, true);
+    for id in [u(&case.ids)[1], 128, 82] {
+        case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+        case.ids.as_mut_slice::<u32>().unwrap()[0] = id;
+        let mut e = d.command_encoder().unwrap();
+        case.encode(&d, &mut e, &mut r, true);
+        e.commit_and_wait().unwrap();
+        assert_ne!(u(&case.status)[0], 0, "accepted invalid route {id}");
+    }
+}
+
+#[test]
 fn ordered_packed_matrices_match_logical_rows_and_masked_tiles() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
     for nv in [true, false] {
         for k in [N, N / 2] {
-            // Six rows cross a lane boundary and end in a partial four-row tile.
+            // Cross a lane boundary and mask the tail. A finite outer factor
+            // on the first padded row must not expose its invalid scales.
             for (stride, valid, slots, split) in [
                 (1, &[1][..], 1, false),
                 (1, &[1][..], 8, k == N),
                 (3, &[1, 2][..], 1, k == N),
                 (3, &[1, 2][..], 8, false),
             ] {
-                let case = Case::new(&d, nv, k, split, stride, valid, slots);
+                let mut case = Case::new(&d, nv, k, split, stride, valid, slots);
+                if stride == 3 {
+                    if let Some(outer) = &mut case.outer {
+                        let per = if k == N { 1 } else { slots };
+                        outer.as_mut_slice::<f32>().unwrap()[per..2 * per].fill(1.0);
+                    }
+                }
                 let mut e = d.command_encoder().unwrap();
                 case.encode(&d, &mut e, &mut r, true);
                 e.commit_and_wait().unwrap();

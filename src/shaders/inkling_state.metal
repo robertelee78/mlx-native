@@ -333,3 +333,44 @@ kernel void inkling_state_norm(
         out[dest + i] = pack ? value : ink_b(value * float(gamma[a * 2304 + i]));
     }
 }
+
+struct InkProjection { uint rows, n, k; };
+
+// A half SIMD owns a column for R tokens. The four consecutive values
+// in each lane are independent strided accumulators. Folding across 8,
+// 4, 2 and 1 lanes therefore folds K distances 32, 16, 8 and 4, before
+// the prescribed left fold. Never let a masked lane skip a shuffle.
+template<uint R>
+inline void ink_project(constant InkProjection &p, device const float4 *x,
+                        device const ushort4 *w, device float *out, uint2 pos, uint lane) {
+    const uint col = pos.x / 16, first = pos.y * R, sub = lane & 15;
+    const uint stride = p.k / 4;
+    const uint channel = min(col, p.n - 1);
+    float4 acc[R] = {};
+    for (uint i = sub; i < stride; i += 16) {
+        const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
+        for (uint j = 0; j < R; ++j) {
+            const uint row = R == 1 ? first : min(first + j, p.rows - 1);
+            acc[j] = fma(x[row * stride + i], weight, acc[j]);
+        }
+    }
+    for (uint j = 0; j < R; ++j) {
+        float4 t = acc[j];
+        t += simd_shuffle_xor(t, 8);
+        t += simd_shuffle_xor(t, 4);
+        t += simd_shuffle_xor(t, 2);
+        t += simd_shuffle_xor(t, 1);
+        if (!sub && col < p.n && first + j < p.rows)
+            out[(first + j) * p.n + col] = ((t.x + t.y) + t.z) + t.w;
+    }
+}
+
+#define INK_PROJECT(NAME, R) \
+kernel void NAME(constant InkProjection &p [[buffer(0)]], device const float4 *x [[buffer(1)]], \
+                 device const ushort4 *w [[buffer(2)]], device float *out [[buffer(3)]], \
+                 uint2 pos [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    ink_project<R>(p, x, w, out, pos, lane); \
+}
+INK_PROJECT(inkling_state_project1, 1)
+INK_PROJECT(inkling_state_project4, 4)
+INK_PROJECT(inkling_state_project8, 8)

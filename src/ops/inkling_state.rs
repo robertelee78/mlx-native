@@ -28,7 +28,12 @@ const WRITE: &str = "inkling_state_writer";
 const COMMIT: &str = "inkling_state_commit";
 const DEPTH: &str = "inkling_state_depth";
 const NORM: &str = "inkling_state_norm";
-pub(crate) const KERNELS: &[&str] = &[Q, KV, ATTN, WRITE, COMMIT, DEPTH, NORM];
+const PROJECT1: &str = "inkling_state_project1";
+const PROJECT4: &str = "inkling_state_project4";
+const PROJECT8: &str = "inkling_state_project8";
+pub(crate) const KERNELS: &[&str] = &[
+    Q, KV, ATTN, WRITE, COMMIT, DEPTH, NORM, PROJECT1, PROJECT4, PROJECT8,
+];
 pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_state.metal");
 const W: usize = 2304;
 const K: usize = 1024;
@@ -209,7 +214,7 @@ fn encode(
     e: &mut CommandEncoder,
     pipe: &metal::ComputePipelineState,
     args: &[Arg<'_>],
-    p: &Params,
+    p: &impl bytemuck::Pod,
     grid: MTLSize,
     threads: u64,
 ) {
@@ -226,6 +231,118 @@ fn encode(
         MTLSize::new(threads, 1, 1),
     );
     e.memory_barrier();
+}
+
+// Widen BF16 in registers. Keep the same 64 strided FMA chains and
+// left fold as the ordered one-row Metal projection.
+fn ordered_row<const K: usize>(x: &[f32], weights: &[u16], y: &mut [f32]) {
+    let input: &[f32; K] = x.try_into().unwrap();
+    assert_eq!(weights.len(), K * y.len());
+    for (dst, w) in y.iter_mut().zip(weights.chunks_exact(K)) {
+        let mut acc = [0.0f32; 64];
+        for (a, b) in input.chunks_exact(64).zip(w.chunks_exact(64)) {
+            for i in 0..64 {
+                let v = f32::from_bits((b[i] as u32) << 16);
+                acc[i] = a[i].mul_add(v, acc[i]);
+            }
+        }
+        for n in [32, 16, 8, 4] {
+            for i in 0..n {
+                acc[i] += acc[i + n];
+            }
+        }
+        *dst = ((acc[0] + acc[1]) + acc[2]) + acc[3];
+    }
+}
+
+/// One host-resident controller. Inputs are the two normalized streams;
+/// weights must be immutable CPU-readable BF16, with all producers retired.
+/// As in [`dispatch_ordered_projection`], no intermediate BF16 rounding.
+/// The two outputs are pre-tanh, not normalized or residual-added.
+pub fn controller_row(
+    input: &[f32; 2 * W],
+    down: &MlxBuffer,
+    forget: &MlxBuffer,
+    gain: &MlxBuffer,
+    state: &mut [f32; W],
+    gains: &mut [f32; W],
+) -> Result<()> {
+    fn words<'a>(weight: &'a MlxBuffer, shape: &[usize]) -> Result<&'a [u16]> {
+        b(weight, shape)?;
+        Ok(bytemuck::cast_slice(
+            weight.as_logical_slice::<half::bf16>()?,
+        ))
+    }
+    let down = words(down, &[64, 2 * W])?;
+    let forget = words(forget, &[W, 64])?;
+    let gain = words(gain, &[W, 64])?;
+    let mut mid = [0.; 64];
+    ordered_row::<{ 2 * W }>(input, down, &mut mid);
+    ordered_row::<64>(&mid, forget, state);
+    ordered_row::<64>(&mid, gain, gains);
+    Ok(())
+}
+
+/// F32 `[rows,K]` × BF16 `[N,K]`ᵀ to F32 `[rows,N]`. Same 64-strided FMA
+/// and ordered reduction as the reference vector operation, with no BF16
+/// rounding at the output. Each input row is independent and must be live.
+/// F32 weights, the vocabulary head and non-vector views use the original dot.
+pub fn dispatch_ordered_projection(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    x: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    let (&[rows, k], &[n, _]) = (x.shape(), weight.shape()) else {
+        return Err(error("expected rank-two projection matrices"));
+    };
+    if weight.dtype() != DType::BF16
+        || k % 64 != 0
+        || k > 4608
+        || n > 3072
+        || rows > 4 * 4096
+        || x.byte_offset() % 16 != 0
+        || weight.byte_offset() % 8 != 0
+    {
+        return super::deepseek41_projection::dispatch_deepseek41_projection(
+            e, r, d, x, weight, output,
+        );
+    }
+    if rows == 0 || n == 0 || k == 0 {
+        return Err(error("empty projection"));
+    }
+    let args = [
+        f(x, &[rows, k])?,
+        b(weight, &[n, k])?,
+        out(output, &[rows, n])?,
+    ];
+    check(e, d, &args)?;
+    // Keep the short sink and rank-64 grids wide. For wide matrices,
+    // share weights across eight rows unless four avoid padding a tile.
+    let (name, tile, threads) = if n < 128 || rows < 4 {
+        (PROJECT1, 1, 256)
+    } else if rows < 8 || matches!(rows % 8, 1..=4) {
+        (PROJECT4, 4, 128)
+    } else {
+        (PROJECT8, 8, 128)
+    };
+    let dims = [rows as u32, n as u32, k as u32];
+    let grid = MTLSize::new(
+        (n as u64 * 16).div_ceil(threads),
+        rows.div_ceil(tile) as u64,
+        1,
+    );
+    encode(
+        e,
+        pipeline(r, d, name, threads, 0)?,
+        &args,
+        &dims,
+        grid,
+        threads,
+    );
+    Ok(())
 }
 
 impl Batch {
