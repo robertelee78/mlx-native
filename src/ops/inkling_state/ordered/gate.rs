@@ -119,7 +119,7 @@ impl GatePipelines {
             pipeline(r, d, PROJECT1, 256, 0)?
         }
         .clone();
-        let (name, _, threads) = projection_grid(rows, W, false);
+        let (name, _, threads) = projection_grid(rows, W, 64, false);
         let up = if rows != 1 && name == PROJECT1 {
             None
         } else {

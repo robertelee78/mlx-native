@@ -189,7 +189,7 @@ fn gate_projection_matches_widened_inputs() {
         "inkling_state_project1_bf",
         "inkling_state_project4_bf",
         "inkling_state_project8_bf",
-        "inkling_state_project4x3_bf",
+        "inkling_state_project4x6_bf",
     ] {
         origin(&r, name);
     }
@@ -209,7 +209,7 @@ fn ordered_projection_folds_and_ragged_tiles() {
         (4, 129, 2304, "inkling_state_project4"),
         (11, 131, 2304, "inkling_state_project4"),
         (15, 137, 3072, "inkling_state_project8"),
-        (31, 137, 3072, "inkling_state_project4x3"),
+        (31, 137, 3072, "inkling_state_project4x6"),
         (96, 257, 64, "inkling_state_project4x3"),
     ] {
         let x = f(&d, &[rows, k], |i| ((i * 127 % 1031) as f32 - 515.) / 107.);

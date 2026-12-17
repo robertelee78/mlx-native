@@ -336,10 +336,10 @@ kernel void inkling_state_norm(
 
 struct InkProjection { uint rows, n, k; };
 
-// A half SIMD owns C columns for R tokens. The four consecutive values
-// in each lane are independent strided accumulators. Folding across 8,
-// 4, 2 and 1 lanes therefore folds K distances 32, 16, 8 and 4, before
-// the prescribed left fold. Never let a masked lane skip a shuffle.
+// Each lane carries four terms in a half SIMD or two terms in a full
+// SIMD. The latter doubles column reuse at the same accumulator count.
+inline float2 ink_proj_input(float2 x) { return x; }
+inline float2 ink_proj_input(ushort2 x) { return as_type<float2>(uint2(x) << 16); }
 inline float4 ink_proj_input(float4 x) { return x; }
 inline float4 ink_proj_input(ushort4 x) { return as_type<float4>(uint4(x) << 16); }
 
@@ -367,44 +367,69 @@ inline float4 ink_project_mac(float4 x, float4 w, float4 acc) {
     return fma(x, w, acc);
 }
 
-template<uint R, uint C, typename Input>
+inline float2 ink_project_mac(float2 x, float2 w, float2 acc) {
+    return ink_project_mac(float4(x, 0, 0), float4(w, 0, 0), float4(acc, 0, 0)).xy;
+}
+
+// Fold K distances 32, 16, 8 and 4, then left-fold the four remaining
+// terms. All lanes, including masked tails, must participate in shuffles.
+inline float ink_project_fold(float4 t) {
+    t += simd_shuffle_xor(t, 8);
+    t += simd_shuffle_xor(t, 4);
+    t += simd_shuffle_xor(t, 2);
+    t += simd_shuffle_xor(t, 1);
+    return ((t.x + t.y) + t.z) + t.w;
+}
+inline float ink_project_fold(float2 t) {
+    t += simd_shuffle_xor(t, 16);
+    t += simd_shuffle_xor(t, 8);
+    t += simd_shuffle_xor(t, 4);
+    t += simd_shuffle_xor(t, 2);
+    const float2 other = simd_shuffle(t, 1);
+    return ((t.x + t.y) + other.x) + other.y;
+}
+
+template<uint R, uint C, int V, typename Input>
 inline void ink_project(constant InkProjection &p, device const Input *x,
-                        device const ushort4 *w, device float *out, uint2 pos, uint lane) {
-    const uint col = pos.x / 16 * C, first = pos.y * R, sub = lane & 15;
-    const uint stride = p.k / 4;
-    float4 acc[R * C] = {};
+                        device const vec<ushort, V> *w, device float *out, uint2 pos, uint lane) {
+    using Float = vec<float, V>;
+    using UInt = vec<uint, V>;
+    constexpr uint lanes = 64 / V;
+    const uint col = pos.x / lanes * C, first = pos.y * R, sub = lane % lanes;
+    const uint stride = p.k / V;
+    Float acc[R * C] = {};
     // Multi-row tiles amortize a floating minimum. FTZ can only widen
     // this screen: recheck all zeros by their bits before a replay.
-    uint4 low = ~uint4(0u);
-    float4 magnitude = 1.0f;
-    for (uint i = sub; i < stride; i += 16) {
-        float4 weight[C];
+    UInt low = ~UInt(0u);
+    Float magnitude = 1.0f;
+    for (uint i = sub; i < stride; i += lanes) {
+        Float weight[C];
         for (uint c = 0; c < C; ++c) {
             const uint channel = min(col + c, p.n - 1);
-            weight[c] = as_type<float4>(uint4(w[channel * stride + i]) << 16);
-            if (R == 1) low = min(low, (as_type<uint4>(weight[c]) - 1u) & 0x7fffffffu);
+            weight[c] = as_type<Float>(UInt(w[channel * stride + i]) << 16);
+            if (R == 1) low = min(low, (as_type<UInt>(weight[c]) - 1u) & 0x7fffffffu);
             else magnitude = min(magnitude, abs(weight[c]));
         }
         for (uint j = 0; j < R; ++j) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
-            const float4 v = ink_proj_input(x[row * stride + i]);
-            if (R == 1) low = min(low, (as_type<uint4>(v) - 1u) & 0x7fffffffu);
+            const Float v = ink_proj_input(x[row * stride + i]);
+            if (R == 1) low = min(low, (as_type<UInt>(v) - 1u) & 0x7fffffffu);
             else magnitude = min(magnitude, abs(v));
             for (uint c = 0; c < C; ++c)
                 acc[j*C+c] = fma(v, weight[c], acc[j*C+c]);
         }
     }
     if (R > 1 && any(magnitude < 0x1p-126f)) {
-        for (uint i = sub; i < stride; i += 16) {
+        for (uint i = sub; i < stride; i += lanes) {
             for (uint c = 0; c < C; ++c) {
                 const uint channel = min(col + c, p.n - 1);
-                const uint4 words = uint4(w[channel * stride + i]) << 16;
+                const UInt words = UInt(w[channel * stride + i]) << 16;
                 low = min(low, (words - 1u) & 0x7fffffffu);
             }
             for (uint j = 0; j < R; ++j) {
                 const uint row = min(first + j, p.rows - 1);
-                const float4 v = ink_proj_input(x[row * stride + i]);
-                low = min(low, (as_type<uint4>(v) - 1u) & 0x7fffffffu);
+                const Float v = ink_proj_input(x[row * stride + i]);
+                low = min(low, (as_type<UInt>(v) - 1u) & 0x7fffffffu);
             }
         }
     }
@@ -412,39 +437,38 @@ inline void ink_project(constant InkProjection &p, device const Input *x,
         for (uint j = 0; j < R; ++j) for (uint c = 0; c < C; ++c) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
             const uint channel = min(col + c, p.n - 1);
-            float4 sum = 0;
-            for (uint i = sub; i < stride; i += 16) {
-                const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
+            Float sum = 0;
+            for (uint i = sub; i < stride; i += lanes) {
+                const Float weight = as_type<Float>(UInt(w[channel * stride + i]) << 16);
                 sum = ink_project_mac(ink_proj_input(x[row * stride + i]), weight, sum);
             }
             acc[j*C+c] = sum;
         }
     }
     for (uint j = 0; j < R; ++j) for (uint c = 0; c < C; ++c) {
-        float4 t = acc[j*C+c];
-        t += simd_shuffle_xor(t, 8);
-        t += simd_shuffle_xor(t, 4);
-        t += simd_shuffle_xor(t, 2);
-        t += simd_shuffle_xor(t, 1);
+        const float result = ink_project_fold(acc[j*C+c]);
         if (!sub && col + c < p.n && first + j < p.rows)
-            out[(first + j) * p.n + col + c] = ((t.x + t.y) + t.z) + t.w;
+            out[(first + j) * p.n + col + c] = result;
     }
 }
 
-#define INK_PROJECT(NAME, R, C, TYPE) \
+#define INK_PROJECT(NAME, R, C, TYPE, V) \
 kernel void NAME(constant InkProjection &p [[buffer(0)]], device const TYPE *x [[buffer(1)]], \
-                 device const ushort4 *w [[buffer(2)]], device float *out [[buffer(3)]], \
+                 device const vec<ushort, V> *w [[buffer(2)]], device float *out [[buffer(3)]], \
                  uint2 pos [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
-    ink_project<R, C>(p, x, w, out, pos, lane); \
+    ink_project<R, C, V>(p, x, w, out, pos, lane); \
 }
-INK_PROJECT(inkling_state_project1, 1, 1, float4)
-INK_PROJECT(inkling_state_project1_bf, 1, 1, ushort4)
-INK_PROJECT(inkling_state_project4, 4, 1, float4)
-INK_PROJECT(inkling_state_project4_bf, 4, 1, ushort4)
-INK_PROJECT(inkling_state_project8, 8, 1, float4)
-INK_PROJECT(inkling_state_project8_bf, 8, 1, ushort4)
-INK_PROJECT(inkling_state_project4x3, 4, 3, float4)
-INK_PROJECT(inkling_state_project4x3_bf, 4, 3, ushort4)
+INK_PROJECT(inkling_state_project1, 1, 1, float4, 4)
+INK_PROJECT(inkling_state_project1_bf, 1, 1, ushort4, 4)
+INK_PROJECT(inkling_state_project4, 4, 1, float4, 4)
+INK_PROJECT(inkling_state_project4_bf, 4, 1, ushort4, 4)
+INK_PROJECT(inkling_state_project8, 8, 1, float4, 4)
+INK_PROJECT(inkling_state_project8_bf, 8, 1, ushort4, 4)
+INK_PROJECT(inkling_state_project4x3, 4, 3, float4, 4)
+INK_PROJECT(inkling_state_project4x3_bf, 4, 3, ushort4, 4)
+
+INK_PROJECT(inkling_state_project4x6, 4, 6, float2, 2)
+INK_PROJECT(inkling_state_project4x6_bf, 4, 6, ushort2, 2)
 
 // Nine chunks of 256. Each chunk has 16 ordered chains, one per thread.
 // Carry across chunks first, then fold the four vectors, then their lanes.
