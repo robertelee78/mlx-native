@@ -37,11 +37,12 @@ const COMPACT_GATE_BY_ROWS: [&str; 6] = [
 ];
 const DECODE_SHARED_ONE: &str = "deepseek41_served_dense_decode_shared_one";
 const DECODE_DOWN_MX_COMPACT: &str = "deepseek41_served_dense_decode_down_mx_compact";
-const COMPACT_DOWN_STRIPES: [&str; 4] = [
+const COMPACT_DOWN_STRIPES: [&str; 5] = [
     "deepseek41_served_dense_decode_down_mx_compact_two",
     "deepseek41_served_dense_decode_down_mx_compact_three",
     "deepseek41_served_dense_decode_down_mx_compact_four",
     "deepseek41_served_dense_decode_down_mx_compact_five",
+    "deepseek41_served_dense_decode_down_mx_compact_six",
 ];
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
 
@@ -563,19 +564,20 @@ fn decode(
     if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 32 {
         return Err(error("unsupported SIMD geometry"));
     }
-    // Six rows would need 37 SIMD groups. Use two full stripes of three;
-    // every other width fits in one group on Ultra. Never submit a ragged tile.
-    let mut schedule = (down_kernel, 1, 224);
+    // Five and six rows pair routed columns with two shared SIMD groups.
+    // Six rows exceed the thread limit, so issue two stripes of three.
+    let mut schedule = (down_kernel, 1, 4, 224);
     if compact_ultra && m > 1 {
         let rows = if m == 6 { 3 } else { m };
-        let name = COMPACT_DOWN_STRIPES[rows - 2];
-        let threads = (6 * rows + 1) as u64 * 32;
+        let name = COMPACT_DOWN_STRIPES[m - 2];
+        let cols = if m >= 5 { 8 } else { 4 };
+        let threads = (6 * rows + cols / 4) as u64 * 32;
         let p = registry.get_pipeline(name, metal)?;
         if p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= threads {
-            schedule = (name, rows, threads);
+            schedule = (name, rows, cols, threads);
         }
     }
-    let (down_kernel, stripe, threads) = schedule;
+    let (down_kernel, stripe, cols, threads) = schedule;
     if stripe == 1 {
         let p = registry.get_pipeline(down_kernel, metal)?;
         if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < threads {
@@ -650,12 +652,11 @@ fn decode(
         (5, KernelArg::Buffer(invalid)),
         (6, KernelArg::Bytes(as_bytes(&dims))),
     ];
-    // Adjacent groups visit the same four columns for both three-row
-    // stripes, keeping shared and repeated routed weights close in time.
+    // Adjacent groups visit the same eight columns for both three-row stripes.
     let grid = if stripe == 3 && m == 6 {
-        MTLSize::new((h / 2) as u64, 1, 1)
+        MTLSize::new((h / cols * 2) as u64, 1, 1)
     } else {
-        MTLSize::new((h / 4) as u64, (m / stripe) as u64, 1)
+        MTLSize::new((h / cols) as u64, (m / stripe) as u64, 1)
     };
     let group = MTLSize::new(threads, 1, 1);
     if let Some(hc) = expansion {
