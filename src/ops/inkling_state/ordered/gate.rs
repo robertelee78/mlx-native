@@ -23,6 +23,14 @@ pub struct Controller {
     table: MlxBuffer,
 }
 
+/// Four message queries sharing a frozen two-plane bank. Statistics
+/// and output live in the receiving visit's own scratch until validation.
+pub struct Messages<'a> {
+    pub query: &'a MlxBuffer,
+    pub stats: MlxBuffer,
+    pub output: MlxBuffer,
+}
+
 /// A single-row instance of [`Controller::tile`]. Inputs and weights may
 /// be shared across paths. Each owned scratch/output view must be disjoint
 /// from all other bindings, including those of other paths.
@@ -106,7 +114,7 @@ struct GatePipelines {
 impl GatePipelines {
     fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize, wide: bool) -> Result<Self> {
         let down = pipeline(r, d, PROJECT1, 256, 0)?.clone();
-        let (name, _, threads) = projection_grid(rows, W);
+        let (name, _, threads) = projection_grid(rows, W, false);
         let up = if name == PROJECT1 {
             None
         } else {
@@ -266,6 +274,62 @@ impl Controller {
             rows, x, msg, pair, mid, forget, gain, gamma, down_w, forget_w, gain_w, dest,
         )?;
         self.run(e, r, d, &[args], rows)
+    }
+
+    /// Evaluate the independent message mixes in a submission window. All
+    /// F32 queries and outputs are [4,2304], statistics are [4,4]. Validate
+    /// across visits before writing any scratch. The bank is read-only.
+    pub fn chain_messages(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        bank: [&MlxBuffer; 2],
+        jobs: &[Messages<'_>],
+    ) -> Result<()> {
+        if !(1..=12).contains(&jobs.len()) {
+            return Err(error("expected one to twelve message sets"));
+        }
+        let a = f(bank[0], &[1, W])?;
+        let b = f(bank[1], &[1, W])?;
+        let table = arg(&self.depth.table, DType::U32, &[WORDS], false)?;
+        let mut args = [[a; 3]; 12];
+        let args = &mut args[..jobs.len()];
+        for (dst, j) in args.iter_mut().zip(jobs) {
+            *dst = [
+                f(j.query, &[4, W])?,
+                out(&j.stats, &[4, 4])?.aligned(8)?,
+                out(&j.output, &[4, W])?,
+            ];
+        }
+        check(e, d, args.as_flattened())?;
+        check_more(e, d, &[a, b, table], args.as_flattened())?;
+        let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
+        let scores = pipeline(r, d, CHAIN_SCORES, THREADS, 0)?;
+        let dims = [2u32, 4];
+        for &[q, st, _] in args.iter() {
+            encode_part(
+                e,
+                scores,
+                &[a, b, a, a, a, q, st],
+                &dims,
+                MTLSize::new(2, 4, 1),
+                THREADS,
+            );
+        }
+        e.memory_barrier();
+        for &[_, st, dst] in args.iter() {
+            encode_part(
+                e,
+                &mix,
+                &[a, b, a, a, a, st.input(), table, dst],
+                &dims,
+                MTLSize::new(4, 1, 1),
+                THREADS,
+            );
+        }
+        e.memory_barrier();
+        Ok(())
     }
 
     /// Mix 2..=5 separate F32 `[1,2304]` planes. A single `[2304]` query

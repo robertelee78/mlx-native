@@ -163,6 +163,37 @@ fn previous_pass_bank_and_restored_local_stream_feed_distinct_gates() {
     }
 }
 
+// The gate writes BF16 directly. Compare the final F32 bits against
+// the same values explicitly widened before projection on every grid.
+#[test]
+fn gate_projection_matches_widened_inputs() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let (k, n) = (2304, 129);
+    let w = bf(&d, &[n, k], |i| ((i * 73 % 1327) as f32 - 663.) / 917.);
+    for rows in [1, 3, 4, 7, 8, 9, 127, 128] {
+        let x = bf(&d, &[rows, k], |i| ((i * 127 % 1031) as f32 - 515.) / 107.);
+        let wide = f(&d, &[rows, k], |i| bs(&x)[i].to_f32());
+        let y = f(&d, &[rows, n], |_| f32::NAN);
+        let want = f(&d, &[rows, n], |_| 0.);
+        let mut e = d.command_encoder().unwrap();
+        for (input, out) in [(&x, &y), (&wide, &want)] {
+            dispatch_ordered_projection(&mut e, &mut r, &d, input, &w, out).unwrap();
+        }
+        e.commit_and_wait().unwrap();
+        for (i, (a, b)) in fs(&y).iter().zip(fs(&want)).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "rows {rows}, element {i}");
+        }
+    }
+    for name in [
+        "inkling_state_project1_bf",
+        "inkling_state_project4_bf",
+        "inkling_state_project8_bf",
+    ] {
+        origin(&r, name);
+    }
+}
+
 // Preserve all four final partials, including the half SIMD adjacent to an
 // odd column and the last partially occupied token tile. Rounding-sensitive inputs
 // and alternating signs distinguish a sequential sum or SIMD tree from
