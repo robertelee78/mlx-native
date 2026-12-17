@@ -598,12 +598,13 @@ kernel void inkling_state_chain_scores(
         device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
         device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
         device const float *query [[buffer(6)]], device float2 *stats [[buffer(7)]],
-        uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint3 g [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
+        uint t [[thread_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
     if (g.x >= p.n || g.y >= p.rows || p.n > 5 || p.rows > 4) return;
-    device const float *v = ink_chain_plane(g.x, a, b, c, d, e);
+    device const float *v = ink_chain_plane(g.x, a, b, c, d, e) + 2304 * g.z;
     device const float *q = query + 2304 * g.y;
-    device float2 *dest = stats + g.y * p.n + g.x;
+    device float2 *dest = stats + (g.y * grid.z + g.z) * p.n + g.x;
     threadgroup float s[144];
     const float scale = ink_row_scale(v, s, t);
     if (p.rows == 1) {
@@ -625,9 +626,11 @@ kernel void inkling_state_chain_mix(
         device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
         device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
         device const float2 *stats [[buffer(6)]], device const uint *table [[buffer(7)]],
-        device float *dest [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+        device float *dest [[buffer(8)]], uint2 g [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
         uint t [[thread_index_in_threadgroup]]) {
-    if (row >= p.rows || p.n < 2 || p.n > 5 || p.rows > 4) return;
+    const uint row = g.x * grid.y + g.y;
+    if (g.x >= p.rows || p.n < 2 || p.n > 5 || p.rows > 4) return;
     threadgroup float coeff[5];
     device const float2 *st = stats + p.n * row;
     ink_ordered_weights(p.n, st, table, coeff, t);
@@ -635,7 +638,7 @@ kernel void inkling_state_chain_mix(
         const uint offset = (t / 16) * 256 + t % 16;
         float y[16] = {};
         for (uint j = 0; j < p.n; ++j) {
-            device const float *v = ink_chain_plane(j, a, b, c, d, e) + offset;
+            device const float *v = ink_chain_plane(j, a, b, c, d, e) + g.y * 2304 + offset;
             const float scale = st[j].x;
             for (uint k = 0; k < 16; ++k) y[k] = fma(coeff[j], v[16*k] * scale, y[k]);
         }
@@ -646,8 +649,10 @@ kernel void inkling_state_chain_mix(
 kernel void inkling_state_chain_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const ushort *gamma [[buffer(2)]], device ushort *dest [[buffer(3)]],
-        uint t [[thread_index_in_threadgroup]]) {
-    if (rows != 1) return;
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    if (row >= rows) return;
+    x += row * 2304;
+    dest += row * 2304;
     threadgroup float s[144];
     const uint offset = (t / 16) * 256 + t % 16;
     float squares = 0, y[16] = {};

@@ -268,6 +268,74 @@ fn independent_message_queries_share_only_the_read_only_bank() {
     }
 }
 
+#[test]
+fn prompt_chain_keeps_queries_contiguous_across_ragged_token_counts() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let gamma = bf(&d, &[W], |i| ((i * 13 % 53) as f32 - 23.) / 35.);
+    for (rows, queries, planes) in [(2, 1, 2), (7, 3, 4), (31, 1, 5), (127, 4, 2), (128, 3, 5)] {
+        let shape = [rows, W];
+        let bank: Vec<_> = (0..planes)
+            .map(|p| {
+                f(&d, &shape, |i| {
+                    ((i * 103 + p * 131) % 997) as f32 / 317. - 1.
+                })
+            })
+            .collect();
+        let inputs: Vec<_> = bank.iter().collect();
+        let shape_q = [queries, W];
+        let q = f(&d, if queries == 1 { &[W] } else { &shape_q }, |i| {
+            ((i * 47 % 211) as f32 - 105.) / 119.
+        });
+        let stats = buf(&d, DType::F32, &[queries * rows, planes * 2]);
+        let mix = buf(&d, DType::F32, &[queries * rows, W]);
+        let norm = buf(&d, DType::BF16, &shape);
+        let mut e = d.command_encoder().unwrap();
+        let short = buf(&d, DType::F32, &[queries, planes * 2]);
+        e.start_capture();
+        assert!(ctl
+            .chain_mix(&mut e, &mut r, &d, &inputs, &q, &short, &mix)
+            .is_err());
+        assert!(e.take_capture().unwrap().is_empty());
+        ctl.chain_mix(&mut e, &mut r, &d, &inputs, &q, &stats, &mix)
+            .unwrap();
+        let last = mix
+            .slice_view(((queries - 1) * rows * W * 4) as u64, rows * W)
+            .with_shape(shape.to_vec())
+            .unwrap();
+        ctl.chain_norm(&mut e, &mut r, &d, &last, &gamma, &norm)
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        for row in 0..rows {
+            let blocks: Vec<_> = bank
+                .iter()
+                .map(|p| {
+                    p.slice_view((row * W * 4) as u64, W)
+                        .with_shape(vec![1, W])
+                        .unwrap()
+                })
+                .collect();
+            let refs: Vec<_> = blocks.iter().collect();
+            for (i, query) in fs(&q).chunks_exact(W).enumerate() {
+                let (s, y) = chain_reference(query, &refs, queries > 1);
+                let j = i * rows + row;
+                assert_eq!(&fs(&stats)[j * planes * 2..][..planes * 2], s);
+                assert_eq!(&fs(&mix)[j * W..][..W], y);
+                if i + 1 == queries {
+                    let inv = scale(&y);
+                    for ((v, g), got) in y.iter().zip(bs(&gamma)).zip(&bs(&norm)[row * W..][..W]) {
+                        assert_eq!(
+                            got.to_bits(),
+                            bf16::from_f32(v * inv * g.to_f32()).to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn gate_reference(p: &Path<'_>) -> Vec<bf16> {
     let mut pair = [0f32; 2 * W];
     for (dst, row) in pair.chunks_exact_mut(W).zip([fs(p.x), fs(p.msg)]) {
