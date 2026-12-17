@@ -737,31 +737,32 @@ inline float ink_gate_add(float a, float b) {
     return as_type<float>((bits & 0x80000000u) | (((bits & 0x7fffffu) | 0x800000u) >> (33u - e)));
 }
 
-// The rank-64 down projection has just 64 columns. Keep one SIMD per
-// column and expose every independent load in the 72-step FMA chain.
-// Lane i owns terms 2i and 2i+1 of the same 64-way ordered reduction.
-kernel void inkling_state_gate_down(
-        constant uint &rows [[buffer(0)]], device const float2 *x [[buffer(1)]],
-        device const ushort2 *weights [[buffer(2)]], device float *mid [[buffer(3)]],
-        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+// A single SIMD owns one column. Lane i accumulates terms 2i and 2i+1
+// of the ordered reduction. Specialize K so the loads can overlap the FMAs.
+inline float2 ink_row_input(float2 x) { return x; }
+inline float2 ink_row_input(ushort2 x) { return as_type<float2>(uint2(x) << 16); }
+
+template<uint K, typename Input>
+inline void ink_project_row(device const Input *x, device const ushort2 *weights,
+                            device float *out, uint n, uint tid, uint lane) {
     const uint col = tid / 32;
-    if (rows != 1 || col >= 64) return;
-    device const ushort2 *w = weights + col * 2304;
+    if (col >= n) return;
+    device const ushort2 *w = weights + col * (K / 2);
     float2 sum = 0;
     uint2 low = ~uint2(0u);
 #pragma unroll
-    for (uint j = 0; j < 72; ++j) {
+    for (uint j = 0; j < K / 64; ++j) {
         const uint i = lane + 32 * j;
-        const float2 a = x[i], b = as_type<float2>(uint2(w[i]) << 16);
+        const float2 a = ink_row_input(x[i]), b = ink_row_input(w[i]);
         low = min(low, (as_type<uint2>(a) - 1u) & 0x7fffffffu);
         low = min(low, (as_type<uint2>(b) - 1u) & 0x7fffffffu);
         sum = fma(a, b, sum);
     }
     if (any(low < 0x7fffffu)) {
         sum = 0;
-        for (uint i = lane; i < 2304; i += 32) {
-            const float2 b = as_type<float2>(uint2(w[i]) << 16);
-            sum = ink_project_mac(float4(x[i], 0, 0), float4(b, 0, 0), float4(sum, 0, 0)).xy;
+        for (uint i = lane; i < K / 2; i += 32) {
+            const float2 a = ink_row_input(x[i]), b = ink_row_input(w[i]);
+            sum = ink_project_mac(float4(a, 0, 0), float4(b, 0, 0), float4(sum, 0, 0)).xy;
         }
     }
     sum += simd_shuffle_xor(sum, 16);
@@ -769,7 +770,28 @@ kernel void inkling_state_gate_down(
     sum += simd_shuffle_xor(sum, 4);
     sum += simd_shuffle_xor(sum, 2);
     const float2 other = simd_shuffle(sum, 1);
-    if (!lane) mid[col] = ((sum.x + sum.y) + other.x) + other.y;
+    if (!lane) out[col] = ((sum.x + sum.y) + other.x) + other.y;
+}
+
+kernel void inkling_state_gate_down(
+        constant uint &rows [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (rows == 1) ink_project_row<4608>(x, w, out, 64, tid, lane);
+}
+
+kernel void inkling_state_row_input(
+        constant InkProjection &p [[buffer(0)]], device const ushort2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ink_project_row<2304>(x, w, out, p.n, tid, lane);
+}
+
+kernel void inkling_state_row_output(
+        constant InkProjection &p [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ink_project_row<3072>(x, w, out, p.n, tid, lane);
 }
 
 kernel void inkling_state_gate_norm(

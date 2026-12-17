@@ -30,6 +30,8 @@ const WRITE: &str = "inkling_state_writer";
 const COMMIT: &str = "inkling_state_commit";
 const DEPTH: &str = "inkling_state_depth";
 const NORM: &str = "inkling_state_norm";
+const ROW_INPUT: &str = "inkling_state_row_input";
+const ROW_OUTPUT: &str = "inkling_state_row_output";
 const PROJECT1: &str = "inkling_state_project1";
 const PROJECT1_BF: &str = "inkling_state_project1_bf";
 const PROJECT4: &str = "inkling_state_project4";
@@ -46,6 +48,8 @@ pub(crate) const KERNELS: &[&str] = &[
     COMMIT,
     DEPTH,
     NORM,
+    ROW_INPUT,
+    ROW_OUTPUT,
     PROJECT1,
     PROJECT1_BF,
     PROJECT4,
@@ -349,14 +353,33 @@ pub fn dispatch_row_group(
         *args = row(op)?;
     }
     check(e, d, group.as_flattened())?;
-    let name = if ops[0].0.dtype() == DType::BF16 {
-        PROJECT1_BF
+    project_rows(e, r, d, group)
+}
+
+// Select one pipeline before the first write. Groups may mix K even
+// though their input types must agree; those use the general dot.
+fn project_rows(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    group: &[[Arg<'_>; 3]],
+) -> Result<()> {
+    let bf16 = group[0][0].buf.dtype() == DType::BF16;
+    let k = if bf16 { W } else { 3072 };
+    if group.iter().all(|args| args[0].buf.shape()[1] == k) {
+        let name = if bf16 { ROW_INPUT } else { ROW_OUTPUT };
+        let pipe = pipeline(r, d, name, 128, 0)?;
+        for args in group {
+            let n = args[1].buf.shape()[0];
+            let grid = MTLSize::new(n.div_ceil(4) as u64, 1, 1);
+            encode_part(e, pipe, args, &[1, n as u32, k as u32], grid, 128);
+        }
     } else {
-        PROJECT1
-    };
-    let pipe = pipeline(r, d, name, 256, 0)?;
-    for args in group {
-        project_part(e, pipe, args);
+        let name = if bf16 { PROJECT1_BF } else { PROJECT1 };
+        let pipe = pipeline(r, d, name, 256, 0)?;
+        for args in group {
+            project_part(e, pipe, args);
+        }
     }
     e.memory_barrier();
     Ok(())
@@ -458,6 +481,9 @@ pub fn dispatch_ordered_projection(
         out(output, &[rows, n])?,
     ];
     check(e, d, &args)?;
+    if rows == 1 {
+        return project_rows(e, r, d, &[args]);
+    }
     let (name, _, threads) = projection_grid(rows, n, bf16);
     project_part(e, pipeline(r, d, name, threads, 0)?, &args);
     e.memory_barrier();
