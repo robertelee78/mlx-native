@@ -625,6 +625,8 @@ kernel void inkling_expert_tensor_repair(
         device const InkPanelMap &map [[buffer(11)]], device const half2 *prepared [[buffer(12)]],
         uint g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint base = (g / 32) * 8;
+    // A pipeline's SIMD group limit need not divide the repair grid.
+    if (base >= p.rows * p.slots * p.n) return;
     const uint slot = base / p.n, phys = map.owner[slot];
     if (phys >= p.experts) return; // invalid route already raised status
     uint flags = simd_or(lane < 8 && out[base + lane] == ie_retry ? 1u << lane : 0u);

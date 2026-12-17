@@ -343,6 +343,30 @@ struct InkProjection { uint rows, n, k; };
 inline float4 ink_proj_input(float4 x) { return x; }
 inline float4 ink_proj_input(ushort4 x) { return as_type<float4>(uint4(x) << 16); }
 
+inline float ink_gate_lift(float v);
+inline ushort ink_gate_round(float y, float scale, ushort gamma);
+
+// Metal flushes subnormal F32 inputs even when their product is normal.
+// Transfer an exact power of two from the other operand, retaining the
+// single FMA rounding. If the other operand itself underflows on scaling,
+// the product was below half the smallest F32 subnormal to begin with.
+inline float4 ink_project_mac(float4 x, float4 w, float4 acc) {
+    const bool4 tiny_x = ((as_type<uint4>(x) & 0x7fffffffu) - 1u) < 0x7fffffu;
+    const bool4 tiny_w = ((as_type<uint4>(w) & 0x7fffffffu) - 1u) < 0x7fffffu;
+    if (any(tiny_x) || any(tiny_w)) {
+        for (uint i = 0; i < 4; ++i) {
+            if (tiny_x[i]) {
+                x[i] = ink_gate_lift(x[i]);
+                w[i] *= 0x1p-32f;
+            } else if (tiny_w[i]) {
+                w[i] = ink_gate_lift(w[i]);
+                x[i] *= 0x1p-32f;
+            }
+        }
+    }
+    return fma(x, w, acc);
+}
+
 template<uint R, typename Input>
 inline void ink_project(constant InkProjection &p, device const Input *x,
                         device const ushort4 *w, device float *out, uint2 pos, uint lane) {
@@ -354,7 +378,7 @@ inline void ink_project(constant InkProjection &p, device const Input *x,
         const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
         for (uint j = 0; j < R; ++j) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
-            acc[j] = fma(ink_proj_input(x[row * stride + i]), weight, acc[j]);
+            acc[j] = ink_project_mac(ink_proj_input(x[row * stride + i]), weight, acc[j]);
         }
     }
     for (uint j = 0; j < R; ++j) {
@@ -588,7 +612,7 @@ kernel void inkling_state_chain_mix(
 
 kernel void inkling_state_chain_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
-        device const bfloat *gamma [[buffer(2)]], device bfloat *dest [[buffer(3)]],
+        device const ushort *gamma [[buffer(2)]], device ushort *dest [[buffer(3)]],
         uint t [[thread_index_in_threadgroup]]) {
     if (rows != 1) return;
     threadgroup float s[144];
@@ -601,7 +625,7 @@ kernel void inkling_state_chain_norm(
     const float scale = ink_ordered_scale(squares, s, t);
     if (t < 144) for (uint k = 0; k < 16; ++k) {
         const uint i = offset + 16*k;
-        dest[i] = bfloat((y[k] * scale) * float(gamma[i]));
+        dest[i] = ink_gate_round(y[k], scale, gamma[i]);
     }
 }
 

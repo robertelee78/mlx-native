@@ -116,6 +116,52 @@ fn chain_reference(q: &[f32], planes: &[&MlxBuffer], sequential: bool) -> (Vec<f
     (stats, mix)
 }
 
+// Both Metal input formats can flush a subnormal before multiplication.
+// Use independent CPU answers, not just agreement between GPU kernels.
+#[test]
+fn subnormal_inputs_can_produce_normal_projections_and_norms() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let tiny = f32::from_bits(1 << 16);
+    let large = 2f32.powi(30);
+    let x = bf(&d, &[1, W], |i| match i {
+        0 => tiny,
+        1 => -tiny,
+        2 => large,
+        _ => 0.,
+    });
+    let wide = f(&d, &[1, W], |i| bs(&x)[i].to_f32());
+    let w = bf(&d, &[3, W], |i| match i {
+        0 => large,
+        v if v == W + 1 => large,
+        v if v == 2 * W + 2 => tiny,
+        _ => 0.,
+    });
+    let gamma = bf(&d, &[W], |_| 1.0);
+    let row = f(&d, &[1, W], |i| match i {
+        0 => tiny,
+        1 => -tiny,
+        _ => 0.,
+    });
+    let norm = buf(&d, DType::BF16, &[1, W]);
+    let y = buf(&d, DType::F32, &[1, 3]);
+    let z = buf(&d, DType::F32, &[1, 3]);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&x, &w, &y)]).unwrap();
+    dispatch_row_group(&mut e, &mut r, &d, &[(&wide, &w, &z)]).unwrap();
+    ctl.chain_norm(&mut e, &mut r, &d, &row, &gamma, &norm)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    let expected = [tiny * large, -tiny * large, tiny * large];
+    assert_eq!(fs(&y), expected);
+    assert_eq!(fs(&z), expected);
+    let gain = scale(fs(&row));
+    for (got, &input) in bs(&norm).iter().zip(fs(&row)) {
+        assert_eq!(got.to_bits(), bf16::from_f32(input * gain).to_bits());
+    }
+}
+
 fn gate_reference(p: &Path<'_>) -> Vec<bf16> {
     let mut pair = [0f32; 2 * W];
     for (dst, row) in pair.chunks_exact_mut(W).zip([fs(p.x), fs(p.msg)]) {
