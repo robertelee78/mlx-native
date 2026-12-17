@@ -192,7 +192,48 @@ fn compact_output_rounds_halfway_values_once() {
 }
 
 #[test]
-fn compact_output_requires_wide_disjoint_bf16_matrices() {
+fn ultra_attention_suffix_matches_widened_output_bitwise() {
+    let device = MlxDevice::new().unwrap();
+    if device.name() != "Apple M5 Ultra" {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    for (m, groups, k, n) in [(32, 1, 1280, 32768), (221, 8, 4096, 1024)] {
+        let mut x = buffer(&device, DType::BF16, &[m, groups * k]);
+        let mut w = buffer(&device, DType::BF16, &[groups, n, k]);
+        for b in [&mut x, &mut w] {
+            for (i, v) in b.as_mut_slice::<bf16>().unwrap().iter_mut().enumerate() {
+                *v = bf16::from_f32(((i * 31 + i / k * 7) % 251) as f32 / 113. - 1.);
+            }
+        }
+        let mut enc = device.command_encoder().unwrap();
+        let mut wide_x;
+        let input = if groups == 1 {
+            &x
+        } else {
+            wide_x = buffer(&device, DType::F32, x.shape());
+            let src = x.as_logical_slice::<bf16>().unwrap();
+            for (dst, v) in wide_x.as_mut_slice::<f32>().unwrap().iter_mut().zip(src) {
+                *dst = v.to_f32();
+            }
+            &wide_x
+        };
+        let wide = buffer(&device, DType::F32, &[m, groups * n]);
+        let narrow = buffer(&device, DType::BF16, wide.shape());
+        dispatch_deepseek41_served_dense(&mut enc, &mut registry, &device, input, &w, &wide)
+            .unwrap();
+        dispatch_deepseek41_served_dense_bf16(&mut enc, &mut registry, &device, &x, &w, &narrow)
+            .unwrap();
+        enc.commit_and_wait().unwrap();
+        let expected = wide.as_logical_slice::<f32>().unwrap();
+        for (v, a) in narrow.as_logical_slice::<bf16>().unwrap().iter().zip(expected) {
+            assert_eq!(v.to_f32().to_bits(), a.to_bits());
+        }
+    }
+}
+
+#[test]
+fn compact_output_requires_supported_disjoint_bf16_matrices() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     let mut enc = device.command_encoder().unwrap();
