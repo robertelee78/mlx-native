@@ -11,6 +11,8 @@ pub(in crate::ops::inkling_state) const CHAIN_SCORES: &str = "inkling_state_chai
 pub(in crate::ops::inkling_state) const CHAIN_MIX: &str = "inkling_state_chain_mix";
 pub(in crate::ops::inkling_state) const CHAIN_NORM: &str = "inkling_state_chain_norm";
 
+const NORM_THREADS: u64 = 512;
+
 // Below 2^-13 tanh(x) rounds to x; at and above 16 it rounds to one.
 // Store the first word and two bit planes of 31 successive increments.
 const TANH_FIRST: u32 = 114 << 23;
@@ -223,7 +225,7 @@ impl Controller {
         check(e, d, args)?;
         check_more(e, d, &[table], args)?;
         let gate = GatePipelines::new(r, d, rows)?;
-        let pack = pipeline(r, d, PACK, THREADS, 0)?;
+        let pack = pipeline(r, d, PACK, NORM_THREADS, 0)?;
         for args in group {
             encode_part(
                 e,
@@ -231,7 +233,7 @@ impl Controller {
                 &args[..3],
                 &(rows as u32),
                 MTLSize::new(2 * rows as u64, 1, 1),
-                THREADS,
+                NORM_THREADS,
             );
         }
         e.memory_barrier();
@@ -419,11 +421,11 @@ impl Controller {
         check(e, d, &args)?;
         encode(
             e,
-            pipeline(r, d, CHAIN_NORM, THREADS, 0)?,
+            pipeline(r, d, CHAIN_NORM, NORM_THREADS, 0)?,
             &args,
             &(rows as u32),
             MTLSize::new(rows as u64, 1, 1),
-            THREADS,
+            NORM_THREADS,
         );
         Ok(())
     }

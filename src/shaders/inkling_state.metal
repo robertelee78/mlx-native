@@ -680,24 +680,20 @@ kernel void inkling_state_chain_mix(
     }
 }
 
+// Keep the 144 ordered square partials, but spread the final products
+// over the whole group. The paired gate normalization uses the same grid.
 kernel void inkling_state_chain_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const ushort *gamma [[buffer(2)]], device ushort *dest [[buffer(3)]],
-        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
     if (row >= rows) return;
     x += row * 2304;
     dest += row * 2304;
     threadgroup float s[144];
-    const uint offset = (t / 16) * 256 + t % 16;
-    float squares = 0, y[16] = {};
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        y[k] = x[offset + 16*k];
-        squares += y[k] * y[k];
-    }
-    const float scale = ink_ordered_scale(squares, s, t);
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        const uint i = offset + 16*k;
-        dest[i] = ink_gate_round(y[k], scale, gamma[i]);
+    const float scale = ink_row_scale(x, s, t);
+    for (uint i = t; i < 2304; i += size) {
+        dest[i] = ink_gate_round(x[i], scale, gamma[i]);
     }
 }
 
@@ -830,19 +826,14 @@ kernel void inkling_state_head(
 kernel void inkling_state_gate_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const float *msg [[buffer(2)]], device float *pair [[buffer(3)]],
-        uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+        uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
     if (g / 2 >= rows) return;
     threadgroup float s[144];
-    const uint offset = (t / 16) * 256 + t % 16;
     device const float *src = ((g & 1) ? msg : x) + (g / 2) * 2304;
-    float squares = 0, y[16] = {};
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        y[k] = src[offset + 16*k];
-        squares += y[k] * y[k];
-    }
-    const float scale = ink_ordered_scale(squares, s, t);
-    if (t < 144) for (uint k = 0; k < 16; ++k)
-        pair[g * 2304 + offset + 16*k] = ink_gate_mul(y[k], scale);
+    const float scale = ink_row_scale(src, s, t);
+    for (uint i = t; i < 2304; i += size)
+        pair[g * 2304 + i] = ink_gate_mul(src[i], scale);
 }
 
 inline float ink_gate_blend(float x, float msg, float forget, float gain, device const uint *table) {
