@@ -13,13 +13,14 @@ use super::ActivationPrecision;
 use super::encode_helpers::{as_bytes, encode_with_args, KernelArg};
 
 const KERNEL_BF16: &str = "embedding_gather_bf16_f32";
+const KERNEL_HC4: &str = "embedding_gather_bf16_hc4";
 const KERNEL_F16: &str = "embedding_gather_f16_f32";
 const KERNEL_F32: &str = "embedding_gather_f32_f32";
 
 pub static EMBEDDING_DENSE_SHADER_SOURCE: &str = include_str!("../shaders/embedding_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for kernel in [KERNEL_BF16, KERNEL_F16, KERNEL_F32] {
+    for kernel in [KERNEL_BF16, KERNEL_F16, KERNEL_F32, KERNEL_HC4] {
         registry.register_source(kernel, EMBEDDING_DENSE_SHADER_SOURCE);
     }
 }
@@ -88,6 +89,35 @@ pub fn embedding_gather_dense_gpu_ids(
     )
 }
 
+/// Gather host-validated BF16 embedding rows directly into four contiguous
+/// hyper-connection streams per token. Preserve the intermediate F32 → BF16
+/// Metal conversion, including canonical NaNs and signed underflow to zero.
+pub fn embedding_gather_bf16_hc4(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    weight: &MlxBuffer,
+    token_ids: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &EmbeddingDenseParams,
+) -> Result<()> {
+    if weight.dtype() != DType::BF16
+        || token_ids.dtype() != DType::U32
+        || output.dtype() != DType::BF16
+        || !output.is_cpu_writable()
+        || output.contents_ptr() == weight.contents_ptr()
+        || output.contents_ptr() == token_ids.contents_ptr()
+        || (weight.byte_offset() | output.byte_offset()) % 2 != 0
+    {
+        return Err(MlxError::InvalidArgument(
+            "embedding_dense: HC4 requires aligned BF16 weights, U32 IDs and independent writable BF16 output".into(),
+        ));
+    }
+    dispatch(
+        encoder, registry, device, weight, token_ids, output, params, KERNEL_HC4, true, 4,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gather(
     encoder: &mut CommandEncoder,
@@ -100,11 +130,6 @@ fn gather(
     precision: ActivationPrecision,
     host_ids: bool,
 ) -> Result<()> {
-    if params.vocab_size == 0 || params.embed_dim == 0 || params.n_tokens == 0 {
-        return Err(MlxError::InvalidArgument(
-            "embedding_dense: all dimensions must be greater than zero".into(),
-        ));
-    }
     let kernel = match (weight.dtype(), precision) {
         (DType::BF16, ActivationPrecision::F32) => KERNEL_BF16,
         (DType::F16, ActivationPrecision::F32) => KERNEL_F16,
@@ -127,6 +152,27 @@ fn gather(
         )));
     }
 
+    dispatch(encoder, registry, device, weight, token_ids, output, params, kernel, host_ids, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    weight: &MlxBuffer,
+    token_ids: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &EmbeddingDenseParams,
+    kernel: &str,
+    host_ids: bool,
+    streams: usize,
+) -> Result<()> {
+    if params.vocab_size == 0 || params.embed_dim == 0 || params.n_tokens == 0 {
+        return Err(MlxError::InvalidArgument(
+            "embedding_dense: all dimensions must be greater than zero".into(),
+        ));
+    }
     let weight_bytes = params
         .vocab_size
         .checked_mul(params.embed_dim)
@@ -139,7 +185,8 @@ fn gather(
     let output_bytes = params
         .n_tokens
         .checked_mul(params.embed_dim)
-        .and_then(|elements| elements.checked_mul(DType::F32.size_of()))
+        .and_then(|elements| elements.checked_mul(streams))
+        .and_then(|elements| elements.checked_mul(output.dtype().size_of()))
         .ok_or_else(|| MlxError::InvalidArgument("embedding_dense: output size overflow".into()))?;
     for (name, actual, required) in [
         ("weight", weight.data_byte_len(), weight_bytes),
