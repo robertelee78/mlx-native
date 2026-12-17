@@ -459,8 +459,10 @@ pub fn dispatch_ordered_projection(
         return Err(error("expected rank-two projection matrices"));
     };
     let bf16 = x.dtype() == DType::BF16;
-    // The one-row kernel indexes weights and grid positions with 32-bit offsets.
-    let head = rows == 1 && k == W && !bf16 && (3073..=u32::MAX as usize / W).contains(&n);
+    // One SIMD shares a vocabulary column across the active lanes.
+    // Keep the weight and grid offsets in the 32-bit domain.
+    let head =
+        (1..=4).contains(&rows) && k == W && !bf16 && (3073..=u32::MAX as usize / W).contains(&n);
     if weight.dtype() != DType::BF16
         || k % 64 != 0
         || k > 4608
@@ -501,7 +503,7 @@ pub fn dispatch_ordered_projection(
             e,
             pipe,
             &args,
-            &[1, n as u32, W as u32],
+            &[rows as u32, n as u32, W as u32],
             MTLSize::new(n.div_ceil(8) as u64, 1, 1),
             256,
         );
