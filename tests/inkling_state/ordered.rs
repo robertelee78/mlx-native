@@ -336,6 +336,44 @@ fn prompt_chain_keeps_queries_contiguous_across_ragged_token_counts() {
     }
 }
 
+#[test]
+fn single_gate_down_replays_tiny_lanes_at_both_ends() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let tiny = f32::from_bits(0x0040_0000);
+    let x = f(&d, &[1, W], |i| if i == 0 { tiny } else { 2. });
+    let msg = f(&d, &[1, W], |i| if i == W - 1 { -tiny } else { 2. });
+    let gamma = bf(&d, &[W], |_| 1.);
+    let down = bf(&d, &[64, 2 * W], |i| {
+        let column = i / (2 * W);
+        let t = i % (2 * W);
+        if column % 2 == 0 && t == 0 || column % 2 == 1 && t == 2 * W - 1 {
+            2f32.powi(32)
+        } else {
+            -0.
+        }
+    });
+    let up = bf(&d, &[W, 64], |_| 1.);
+    let pair = buf(&d, DType::F32, &[1, 2 * W]);
+    let mid = buf(&d, DType::F32, &[1, 64]);
+    let forget = buf(&d, DType::F32, &[1, W]);
+    let gain = buf(&d, DType::F32, &[1, W]);
+    let result = buf(&d, DType::BF16, &[1, W]);
+    let mut e = d.command_encoder().unwrap();
+    ctl.tile(
+        &mut e, &mut r, &d, &x, &msg, &pair, &mid, &forget, &gain, &gamma, &down, &up, &up, &result,
+    )
+    .unwrap();
+    e.commit_and_wait().unwrap();
+    origin(&r, "inkling_state_gate_down");
+    let want = tiny * scale(fs(&x)) * 2f32.powi(32);
+    assert!(want.is_normal());
+    for (j, &actual) in fs(&mid).iter().enumerate() {
+        assert_eq!(actual, if j % 2 == 0 { want } else { -want });
+    }
+}
+
 fn gate_reference(p: &Path<'_>) -> Vec<bf16> {
     let mut pair = [0f32; 2 * W];
     for (dst, row) in pair.chunks_exact_mut(W).zip([fs(p.x), fs(p.msg)]) {

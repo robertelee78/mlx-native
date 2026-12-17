@@ -55,6 +55,7 @@ pub(crate) const KERNELS: &[&str] = &[
     ordered::gate::PAIR,
     ordered::gate::FINISH,
     ordered::gate::WIDE,
+    ordered::gate::DOWN,
     ordered::gate::PACK,
     ordered::gate::CHAIN_SCORES,
     ordered::gate::CHAIN_MIX,

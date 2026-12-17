@@ -5,6 +5,7 @@ use super::*;
 
 pub(in crate::ops::inkling_state) const PAIR: &str = "inkling_state_gate_pair";
 pub(in crate::ops::inkling_state) const FINISH: &str = "inkling_state_gate_finish";
+pub(in crate::ops::inkling_state) const DOWN: &str = "inkling_state_gate_down";
 pub(in crate::ops::inkling_state) const WIDE: &str = "inkling_state_gate_wide";
 pub(in crate::ops::inkling_state) const PACK: &str = "inkling_state_gate_norm";
 pub(in crate::ops::inkling_state) const CHAIN_SCORES: &str = "inkling_state_chain_scores";
@@ -113,9 +114,14 @@ struct GatePipelines {
 
 impl GatePipelines {
     fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize, wide: bool) -> Result<Self> {
-        let down = pipeline(r, d, PROJECT1, 256, 0)?.clone();
+        let down = if rows == 1 {
+            pipeline(r, d, DOWN, 128, 0)?
+        } else {
+            pipeline(r, d, PROJECT1, 256, 0)?
+        }
+        .clone();
         let (name, _, threads) = projection_grid(rows, W, false);
-        let up = if name == PROJECT1 {
+        let up = if rows != 1 && name == PROJECT1 {
             None
         } else {
             Some(pipeline(r, d, name, threads, 0)?.clone())
@@ -132,7 +138,12 @@ impl GatePipelines {
 
     fn encode(&self, e: &mut CommandEncoder, group: &[Bindings<'_>], table: Arg<'_>, rows: usize) {
         for &[_, _, pair, mid, _, _, _, down, ..] in group {
-            project_part(e, &self.down, &[pair.input(), down, mid]);
+            let args = [pair.input(), down, mid];
+            if rows == 1 {
+                encode_part(e, &self.down, &args, &1u32, MTLSize::new(16, 1, 1), 128);
+            } else {
+                project_part(e, &self.down, &args);
+            }
         }
         e.memory_barrier();
         let up = self.up.as_ref().unwrap_or(&self.down);
