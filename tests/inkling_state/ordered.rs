@@ -227,56 +227,59 @@ fn zeros_do_not_mask_subnormal_operands_in_partial_tiles() {
     let mut r = KernelRegistry::new();
     let tiny = f32::from_bits(0x007f0000);
     let large = 2f32.powi(30);
-    let (n, k) = (129, 128);
-    let weight = bf(&d, &[n, k], |i| {
-        let col = i / k;
-        if i % k != col % k {
-            -0.
-        } else if col < 64 {
-            large
-        } else {
-            -tiny
-        }
-    });
-    for rows in [4, 7, 8, 9, 31, 96, 127, 128] {
-        let x = f(&d, &[rows, k], |i| {
-            let row = i / k;
-            let col = i % k;
-            if row % 2 == 0 {
-                if col < 64 {
-                    tiny
-                } else {
-                    -0.
-                }
-            } else if col >= 64 {
+    for k in [128, W] {
+        let n = 129;
+        let weight = bf(&d, &[n, k], |i| {
+            let col = i / k;
+            if i % k != col % k {
+                -0.
+            } else if col < 64 {
                 large
             } else {
-                0.
+                -tiny
             }
         });
-        let narrow = bf(&d, &[rows, k], |i| fs(&x)[i]);
-        let y = buf(&d, DType::F32, &[rows, n]);
-        let z = buf(&d, DType::F32, &[rows, n]);
-        let mut e = d.command_encoder().unwrap();
-        dispatch_ordered_projection(&mut e, &mut r, &d, &narrow, &weight, &z).unwrap();
-        dispatch_ordered_projection(&mut e, &mut r, &d, &x, &weight, &y).unwrap();
-        e.commit_and_wait().unwrap();
-        for (i, &actual) in fs(&y).iter().enumerate() {
-            let row = i / n;
-            let col = i % n;
-            let at = col % k;
-            assert_eq!(
-                fs(&z)[i].to_bits(),
-                actual.to_bits(),
-                "BF16 {rows}, {row}, {col}"
-            );
-            assert_eq!(
-                actual,
-                fs(&x)[row * k + at] * bs(&weight)[col * k + at].to_f32(),
-                "{rows}, {row}, {col}"
-            );
+        for rows in [4, 7, 8, 9, 31, 96, 127, 128] {
+            let x = f(&d, &[rows, k], |i| {
+                let row = i / k;
+                let col = i % k;
+                if row % 2 == 0 {
+                    if col < 64 {
+                        tiny
+                    } else {
+                        -0.
+                    }
+                } else if col >= 64 {
+                    large
+                } else {
+                    0.
+                }
+            });
+            let narrow = bf(&d, &[rows, k], |i| fs(&x)[i]);
+            let y = buf(&d, DType::F32, &[rows, n]);
+            let z = buf(&d, DType::F32, &[rows, n]);
+            let mut e = d.command_encoder().unwrap();
+            dispatch_ordered_projection(&mut e, &mut r, &d, &narrow, &weight, &z).unwrap();
+            dispatch_ordered_projection(&mut e, &mut r, &d, &x, &weight, &y).unwrap();
+            e.commit_and_wait().unwrap();
+            for (i, &actual) in fs(&y).iter().enumerate() {
+                let row = i / n;
+                let col = i % n;
+                let at = col % k;
+                assert_eq!(
+                    fs(&z)[i].to_bits(),
+                    actual.to_bits(),
+                    "BF16 {rows}, {row}, {col}"
+                );
+                assert_eq!(
+                    actual,
+                    fs(&x)[row * k + at] * bs(&weight)[col * k + at].to_f32(),
+                    "{rows}, {row}, {col}"
+                );
+            }
         }
     }
+    origin(&r, "inkling_state_project4x3_bf");
 }
 
 #[test]

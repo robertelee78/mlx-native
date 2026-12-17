@@ -40,6 +40,8 @@ const PROJECT8: &str = "inkling_state_project8";
 const PROJECT8_BF: &str = "inkling_state_project8_bf";
 const PROJECT4X3: &str = "inkling_state_project4x3";
 const PROJECT4X3_BF: &str = "inkling_state_project4x3_bf";
+const PROJECT4X6: &str = "inkling_state_project4x6";
+const PROJECT4X6_BF: &str = "inkling_state_project4x6_bf";
 pub(crate) const KERNELS: &[&str] = &[
     Q,
     KV,
@@ -58,6 +60,8 @@ pub(crate) const KERNELS: &[&str] = &[
     PROJECT8_BF,
     PROJECT4X3,
     PROJECT4X3_BF,
+    PROJECT4X6,
+    PROJECT4X6_BF,
     ordered::SCORE,
     ordered::BLEND,
     ordered::gate::PAIR,
@@ -484,17 +488,19 @@ pub fn dispatch_ordered_projection(
     if rows == 1 {
         return project_rows(e, r, d, &[args]);
     }
-    let (name, _, threads) = projection_grid(rows, n, bf16);
+    let (name, _, threads) = projection_grid(rows, n, k, bf16);
     project_part(e, pipeline(r, d, name, threads, 0)?, &args);
     e.memory_barrier();
     Ok(())
 }
 
-fn projection_grid(rows: usize, n: usize, bf16: bool) -> (&'static str, [usize; 2], u64) {
-    // Return [rows, columns] per half SIMD. Reuse each input load across
-    // three columns only when there are enough independent prompt tiles.
+fn projection_grid(rows: usize, n: usize, k: usize, bf16: bool) -> (&'static str, [usize; 2], u64) {
+    // Grid units are [rows, columns] per half SIMD. A full SIMD doing
+    // 4x6 covers two such units. The short gate dot favors 4x3.
     if n < 128 || rows < 4 {
         (if bf16 { PROJECT1_BF } else { PROJECT1 }, [1, 1], 256)
+    } else if rows >= 16 && k >= W {
+        (if bf16 { PROJECT4X6_BF } else { PROJECT4X6 }, [4, 3], 128)
     } else if rows >= 16 {
         (if bf16 { PROJECT4X3_BF } else { PROJECT4X3 }, [4, 3], 128)
     } else if rows < 8 || matches!(rows % 8, 1..=4) {
@@ -508,7 +514,8 @@ fn project_part(e: &mut CommandEncoder, pipe: &metal::ComputePipelineState, args
     let rows = args[0].buf.shape()[0];
     let weight = args[1].buf.shape();
     let (n, k) = (weight[0], weight[1]);
-    let (_, [tile, cols], threads) = projection_grid(rows, n, args[0].buf.dtype() == DType::BF16);
+    let (_, [tile, cols], threads) =
+        projection_grid(rows, n, k, args[0].buf.dtype() == DType::BF16);
     let dims = [rows as u32, n as u32, k as u32];
     let grid = MTLSize::new(
         (n.div_ceil(cols) as u64 * 16).div_ceil(threads),
