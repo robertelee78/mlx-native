@@ -266,6 +266,49 @@ impl Case {
             status,
         }
     }
+    // Transpose wire rows by logical output column, leaving the independent
+    // Source oracle and the distinct gate/up factors in their original order.
+    fn panelize(&mut self, d: &MlxDevice) {
+        let bytes = self.k / 64 * 36;
+        let width = if self.up.is_some() { N / 2 } else { N };
+        let pack = |start: usize| {
+            let mut data = alloc(d, DType::U8, &[BANK.len(), width / 4, bytes, 4]);
+            let first = self.first.data.as_slice::<u8>().unwrap();
+            let up = self.up.as_ref().map(|p| p.data.as_slice::<u8>().unwrap());
+            for (p, bank) in data
+                .as_mut_slice::<u8>()
+                .unwrap()
+                .chunks_exact_mut(width * bytes)
+                .enumerate()
+            {
+                // Advancing PATTERNS panels repeats all four source patterns.
+                let (prefix, rest) = bank.split_at_mut(PATTERNS * bytes * 4);
+                for (j, panel) in prefix.chunks_exact_mut(bytes * 4).enumerate() {
+                    for c in 0..4 {
+                        let col = start + 4 * j + c;
+                        let (src, row) = match up {
+                            Some(u) => (if col % 2 == 0 { first } else { u }, col / 2),
+                            None => (first, col),
+                        };
+                        let at = (p * width + row) * bytes;
+                        for (quad, &byte) in panel.chunks_exact_mut(4).zip(&src[at..at + bytes]) {
+                            quad[c] = byte;
+                        }
+                    }
+                }
+                for chunk in rest.chunks_mut(prefix.len()) {
+                    chunk.copy_from_slice(&prefix[..chunk.len()]);
+                }
+            }
+            data
+        };
+        let first = pack(0);
+        let second = self.up.as_ref().map(|_| pack(width));
+        self.first.data = first;
+        if let (Some(up), Some(data)) = (&mut self.up, second) {
+            up.data = data;
+        }
+    }
     fn encode(&self, d: &MlxDevice, e: &mut CommandEncoder, r: &mut KernelRegistry, ordered: bool) {
         let bank = self.first.packed();
         let projection = if let Some(up) = &self.up {
@@ -501,6 +544,7 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             case.scales.as_mut_slice::<u8>().unwrap()[0] = prev;
         }
         // A malformed expert cannot index the bank or produce a clean status.
+        let original = u(&case.ids)[0];
         for id in [u(&case.ids)[1], 128, 82] {
             case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
             case.ids.as_mut_slice::<u32>().unwrap()[0] = id;
@@ -509,7 +553,138 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             e.commit_and_wait().unwrap();
             assert_ne!(u(&case.status)[0], 0, "accepted invalid route {id}");
         }
+        if nv && (split || k == N / 2) {
+            case.ids.as_mut_slice::<u32>().unwrap()[0] = original;
+            case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+            case.panelize(&d);
+            fill(&mut case.out, |_| bf16::NAN);
+            let mut e = d.command_encoder().unwrap();
+            project(&case, case.batch, &mut r, &mut e).unwrap();
+            e.commit_and_wait().unwrap();
+            origin(&r, "inkling_expert_panel_packed");
+            case.check_values("grouped NVFP4 panels", true);
+        }
     }
+}
+
+#[test]
+fn ordered_panels_preserve_split_factors_and_masked_slots() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for k in [N, N / 2] {
+        for (valid, name) in [
+            (&[1][..], "inkling_expert_panel_row8"),
+            (&[1, 1][..], "inkling_expert_panel_rows8"),
+            (&[1, 1, 1][..], "inkling_expert_panel_rows8"),
+            (&[1, 1, 1, 1][..], "inkling_expert_panel_rows8"),
+            (&[1, 0, 1][..], "inkling_expert_panel_mixed"),
+        ] {
+            let mut case = Case::new(&d, true, k, k == N, 1, valid, 8);
+            case.panelize(&d);
+            // Physical bank zero is routed on the first row. Force gradual underflow
+            // on only one projection while other experts exercise the LUT.
+            let plane = case.up.as_mut().unwrap_or(&mut case.first);
+            let tiny = f32::from_bits(0x40000);
+            plane
+                .factors
+                .as_mut()
+                .unwrap()
+                .as_mut_slice::<f32>()
+                .unwrap()[0] = tiny;
+            for row in &mut plane.source[..PATTERNS] {
+                row.factor = tiny;
+            }
+            let mut e = d.command_encoder().unwrap();
+            case.encode(&d, &mut e, &mut r, true);
+            e.commit_and_wait().unwrap();
+            origin(&r, name);
+            case.check_values(name, true);
+
+            // Invalid scale in the last byte lane of a bounded expert's panel.
+            let bank = &mut case.first.data;
+            let stride = bank.data_byte_len() / BANK.len();
+            bank.as_mut_slice::<u8>().unwrap()[5 * stride + 3] = 127;
+            let mut e = d.command_encoder().unwrap();
+            case.encode(&d, &mut e, &mut r, true);
+            e.commit_and_wait().unwrap();
+            assert_ne!(u(&case.status)[0], 0, "{name} accepted invalid panel scale");
+        }
+    }
+}
+
+#[test]
+fn split_panels_reject_mixed_layouts_bad_strides_and_wrong_routes() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut e = d.command_encoder().unwrap();
+    let case = Case::new(&d, true, N, true, 1, &[1], 8);
+    let bytes = N / 64 * 36;
+    let shape = vec![BANK.len(), N / 8, bytes, 4];
+    let panel = case.first.data.clone().with_shape(shape.clone()).unwrap();
+    let len = panel.data_byte_len();
+    let odd = d
+        .alloc_buffer(len + 1, DType::U8, vec![len + 1])
+        .unwrap()
+        .slice_view(1, len)
+        .with_shape(shape)
+        .unwrap();
+    let transposed = panel
+        .clone()
+        .with_shape(vec![BANK.len(), N / 8, 4, bytes])
+        .unwrap();
+    let factors = case.first.factors.as_ref().unwrap();
+    let short = factors.slice_view(0, BANK.len() - 1);
+    let mut reject =
+        |gate: &MlxBuffer, up: &MlxBuffer, up_factors: &MlxBuffer, ordered: bool, single: bool| {
+            let project = if ordered {
+                Batch::dispatch_ordered_project
+            } else {
+                Batch::dispatch_project
+            };
+            let route = if single {
+                Routing::Single(BANK[0])
+            } else {
+                Routing::Top8(&case.ids)
+            };
+            let out = if single {
+                case.out.slice_view(0, N).with_shape(vec![1, N]).unwrap()
+            } else {
+                case.out.clone()
+            };
+            assert!(project(
+                &case.batch,
+                &mut e,
+                &mut r,
+                &d,
+                Projection::W13Split {
+                    gate: Packed::Nvfp4 {
+                        weights: gate,
+                        factors
+                    },
+                    up: Packed::Nvfp4 {
+                        weights: up,
+                        factors: up_factors
+                    },
+                },
+                &BANK,
+                route,
+                Activation {
+                    codes: &case.codes,
+                    scales: &case.scales,
+                    outer: case.outer.as_ref(),
+                },
+                &out,
+                &case.status
+            )
+            .is_err());
+        };
+    for bad in [&case.first.data, &odd, &transposed] {
+        reject(&panel, bad, factors, true, false);
+        reject(bad, &panel, factors, true, false);
+    }
+    reject(&panel, &panel, &short, true, false);
+    reject(&panel, &panel, factors, false, false);
+    reject(&panel, &panel, factors, true, true);
 }
 
 #[test]
