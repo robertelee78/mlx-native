@@ -292,9 +292,12 @@ inline device const uchar *ie_column(constant InkExpert &p, device const uchar *
            (phys * width + (p.split ? col / 2 : col)) * bytes;
 }
 
-// Exact binary16 bit patterns for both signed E2M1 nibbles, low first.
-// The 1 KiB table is constant data; widen before either multiplication.
-constexpr uint ie_level(uint c) { return ((c & 7u) << 9u) | ((c & 8u) << 12u); }
+// Power-of-two shift: encode E2M1 ×32 instead of ×2^-14, preserving signed zero.
+// The product with E4M3 ×2^-8 is an exact, normal half or zero.
+constexpr uint ie_level(uint c) {
+    const uint m = c & 7u;
+    return ((c & 8u) << 12u) | (m == 0 ? 0u : m == 1 ? 0x4c00u : 0x4c00u + (m << 9u));
+}
 constexpr uint ie_levels(uint hi, uint lo) { return (ie_level(hi) << 16u) | ie_level(lo); }
 #define IE_FOUR(h, l) ie_levels(h, l), ie_levels(h, l+1), ie_levels(h, l+2), ie_levels(h, l+3)
 #define IE_ROW(h) IE_FOUR(h, 0), IE_FOUR(h, 4), IE_FOUR(h, 8), IE_FOUR(h, 12)
@@ -309,9 +312,9 @@ constant uint ie_pair_bits[256] = {
 
 inline float2 ie_panel_pair(uchar byte, uchar scale, float outer, thread bool &bad) {
     bad |= scale >= 127;
-    const float2 levels = float2(as_type<half2>(ie_pair_bits[byte]));
-    const float factor = float(as_type<half>(ushort((scale & 127u) << 7u)));
-    return (levels * factor) * (outer * 0x1p22f);
+    const half2 levels = as_type<half2>(ie_pair_bits[byte]);
+    const half factor = as_type<half>(ushort((scale & 127u) << 7u));
+    return float2(levels * factor) * (outer * 8.0f);
 }
 
 // Load four adjacent output columns together for panel banks.
