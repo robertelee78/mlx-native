@@ -874,12 +874,29 @@ IE_NV_GROUPED(inkling_expert_nvfp4_grouped, false)
 IE_NV_GROUPED(inkling_expert_panel_packed, true)
 #undef IE_NV_GROUPED
 
-// E4M3 values are exact half bit patterns after shifting the exponent bias.
-// Keep the scalar projection's normal lattice and retry rule for each tile.
-inline float ie_mx_normal(uint x, uint scale, thread bool &retry) {
-    retry |= (x & 127u) == 127u || scale - 80u > 94u;
-    const ushort b = ushort(((x & 127u) << 7u) | ((x & 128u) << 8u));
-    return float(as_type<half>(b)) * as_type<float>((scale + 8u) << 23u);
+// E4M3 is exact in F32. Share a single table across activations and
+// weights; E8M0 supplies a power of two. Both NaN codes are screened
+// below and never published from this fast path.
+constexpr float ie_mx_level(uint x) {
+    const uint e = (x >> 3) & 15u, m = x & 7u;
+    const float level = e ? float((8u + m) << e) * 0x1p-10f : float(m) * 0x1p-9f;
+    return (x & 128u) ? -level : level;
+}
+#define IE_MX4(i) ie_mx_level(i), ie_mx_level(i+1), ie_mx_level(i+2), ie_mx_level(i+3)
+#define IE_MX16(i) IE_MX4(i), IE_MX4(i+4), IE_MX4(i+8), IE_MX4(i+12)
+static constant float ie_mx_values[256] = {
+    IE_MX16(0),   IE_MX16(16),  IE_MX16(32),  IE_MX16(48),
+    IE_MX16(64),  IE_MX16(80),  IE_MX16(96),  IE_MX16(112),
+    IE_MX16(128), IE_MX16(144), IE_MX16(160), IE_MX16(176),
+    IE_MX16(192), IE_MX16(208), IE_MX16(224), IE_MX16(240)
+};
+#undef IE_MX16
+#undef IE_MX4
+
+inline float ie_mx_normal(uint x, uint scale, thread uint2 &limits) {
+    // Underflow of the unsigned difference also forces ordered replay.
+    limits = max(limits, uint2(x & 127u, scale - 80u));
+    return ie_mx_values[x] * as_type<float>(scale << 23u);
 }
 
 inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar *codes,
@@ -906,7 +923,7 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
         thread const uint *dst, thread const uint *offset,
         device const uchar *thread *bank, device const uchar *codes, device const uchar *scales,
         device ushort *out, uint2 g, uint lane) {
-    bool retry = false;
+    uint2 limits = 0;
     float result[4 * H] = {};
     for (uint base = 0; base < p.k / 32; base += 64) {
         float2 acc[4 * H] = {};
@@ -915,20 +932,20 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
             float2 weight[4];
             for (uint i = 0; i < 4; ++i) {
                 device const uchar *a = bank[i] + b * 33;
-                weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], retry),
-                                   ie_mx_normal(a[34 + lane], a[33], retry));
+                weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], limits),
+                                   ie_mx_normal(a[34 + lane], a[33], limits));
             }
             for (uint j = 0; j < H; ++j) {
                 const uint at = offset[j] + b * 32 + lane;
-                const float2 x = float2(ie_mx_normal(codes[at], scales[at / 32], retry),
-                                        ie_mx_normal(codes[at + 32], scales[at / 32 + 1], retry));
+                const float2 x = float2(ie_mx_normal(codes[at], scales[at / 32], limits),
+                                        ie_mx_normal(codes[at + 32], scales[at / 32 + 1], limits));
                 for (uint c = 0; c < 4; ++c)
                     acc[j * 4 + c] = fma(x, weight[c], acc[j * 4 + c]);
             }
         }
         for (uint i = 0; i < 4 * H; ++i) result[i] += ie_normal_sum(acc[i].x, acc[i].y);
     }
-    if (simd_any(retry)) {
+    if (simd_any(any(limits > uint2(126, 94)))) {
         bool bad = false;
         for (uint j = 0; j < H; ++j)
             for (uint c = 0; c < 4; ++c)

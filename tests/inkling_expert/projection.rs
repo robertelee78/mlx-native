@@ -447,6 +447,34 @@ fn packed_matrices_decode_four_lane_verify_and_prefill() {
 }
 
 #[test]
+fn mx_rows_cover_finite_codes_and_reject_nan_at_the_split_tail() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut case = Case::new(&d, false, N, true, 1, &[1], 8);
+    let row = &mut case.inputs[0];
+    for (i, code) in row.codes.iter_mut().enumerate() {
+        let x = i as u8;
+        *code = if x & 127 == 127 { 0 } else { x };
+    }
+    case.codes
+        .as_mut_slice::<u8>()
+        .unwrap()
+        .copy_from_slice(&row.codes);
+    let mut e = d.command_encoder().unwrap();
+    case.encode(&d, &mut e, &mut r, true);
+    e.commit_and_wait().unwrap();
+    case.check(&r, true);
+    for code in [127, 255] {
+        case.codes.as_mut_slice::<u8>().unwrap()[N - 1] = code;
+        case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+        let mut e = d.command_encoder().unwrap();
+        case.encode(&d, &mut e, &mut r, true);
+        e.commit_and_wait().unwrap();
+        assert_ne!(u(&case.status)[0], 0, "accepted NaN code {code}");
+    }
+}
+
+#[test]
 fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
