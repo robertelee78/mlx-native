@@ -766,7 +766,7 @@ inline float ink_gate_add(float a, float b) {
 inline float2 ink_row_input(float2 x) { return x; }
 inline float2 ink_row_input(ushort2 x) { return as_type<float2>(uint2(x) << 16); }
 
-template<uint K, typename Input>
+template<uint K, bool Replay = true, typename Input>
 inline void ink_project_row(device const Input *x, device const ushort2 *weights,
                             device float *out, uint n, uint tid, uint lane) {
     const uint col = tid / 32;
@@ -782,7 +782,7 @@ inline void ink_project_row(device const Input *x, device const ushort2 *weights
         low = min(low, (as_type<uint2>(b) - 1u) & 0x7fffffffu);
         sum = fma(a, b, sum);
     }
-    if (any(low < 0x7fffffu)) {
+    if (Replay && any(low < 0x7fffffu)) {
         sum = 0;
         for (uint i = lane; i < K / 2; i += 32) {
             const float2 a = ink_row_input(x[i]), b = ink_row_input(w[i]);
@@ -816,6 +816,15 @@ kernel void inkling_state_row_output(
         device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
         uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     ink_project_row<3072>(x, w, out, p.n, tid, lane);
+}
+
+// The vocabulary head previously used the generic F32 vector dot. Keep
+// its native FMA handling of subnormals, not attention's lifted replay.
+kernel void inkling_state_head(
+        constant InkProjection &p [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ink_project_row<2304, false>(x, w, out, p.n, tid, lane);
 }
 
 kernel void inkling_state_gate_norm(

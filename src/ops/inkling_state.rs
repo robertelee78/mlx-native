@@ -31,6 +31,7 @@ const COMMIT: &str = "inkling_state_commit";
 const DEPTH: &str = "inkling_state_depth";
 const NORM: &str = "inkling_state_norm";
 const ROW_INPUT: &str = "inkling_state_row_input";
+const HEAD: &str = "inkling_state_head";
 const ROW_OUTPUT: &str = "inkling_state_row_output";
 const PROJECT1: &str = "inkling_state_project1";
 const PROJECT1_BF: &str = "inkling_state_project1_bf";
@@ -52,6 +53,7 @@ pub(crate) const KERNELS: &[&str] = &[
     NORM,
     ROW_INPUT,
     ROW_OUTPUT,
+    HEAD,
     PROJECT1,
     PROJECT1_BF,
     PROJECT4,
@@ -443,8 +445,8 @@ pub fn controller_row(
 /// and ordered reduction as the reference vector operation, with no BF16
 /// rounding at the output. Each input row is independent and must be live.
 /// BF16 inputs require BF16 weights, 8-byte aligned vector views, K a
-/// multiple of 64 up to 4608, N <= 3072 and at most 16384 rows. Other
-/// shapes use the original dot for F32 inputs.
+/// multiple of 64 up to 4608, N <= 3072 and at most 16384 rows. Wide F32
+/// vocabulary projections retain the original vector dot’s FMA semantics.
 pub fn dispatch_ordered_projection(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
@@ -457,10 +459,12 @@ pub fn dispatch_ordered_projection(
         return Err(error("expected rank-two projection matrices"));
     };
     let bf16 = x.dtype() == DType::BF16;
+    // The one-row kernel indexes weights and grid positions with 32-bit offsets.
+    let head = rows == 1 && k == W && !bf16 && (3073..=u32::MAX as usize / W).contains(&n);
     if weight.dtype() != DType::BF16
         || k % 64 != 0
         || k > 4608
-        || n > 3072
+        || (n > 3072 && !head)
         || rows > 4 * 4096
         || x.byte_offset() % (if bf16 { 8 } else { 16 }) != 0
         || weight.byte_offset() % 8 != 0
@@ -485,6 +489,24 @@ pub fn dispatch_ordered_projection(
         out(output, &[rows, n])?,
     ];
     check(e, d, &args)?;
+    if head {
+        // The original wide projection also requires disjoint read views.
+        let [a, b, _] = args;
+        if a.range.0 < b.range.1 && b.range.0 < a.range.1 {
+            return Err(error("overlapping projection inputs"));
+        }
+        let pipe = pipeline(r, d, HEAD, 256, 0)?;
+        e.set_op_kind(crate::encoder::CapturedOpKind::Other);
+        encode(
+            e,
+            pipe,
+            &args,
+            &[1, n as u32, W as u32],
+            MTLSize::new(n.div_ceil(8) as u64, 1, 1),
+            256,
+        );
+        return Ok(());
+    }
     if rows == 1 {
         return project_rows(e, r, d, &[args]);
     }
