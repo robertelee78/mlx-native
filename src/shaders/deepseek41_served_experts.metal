@@ -316,22 +316,22 @@ inline float packed_dot(RoutedBlock block, device const X *x, float sum) {
 
 // Feed both independent accumulators from one input quartet. Each column
 // retains its original 32-term fold and its own power-of-two scale.
-inline void gate_up_dot(RoutedBlock gate, RoutedBlock up, device const bfloat *x,
-                        thread float& g, thread float& u) {
+inline void packed_pair(RoutedBlock left, RoutedBlock right, device const bfloat *x,
+                        thread float& lo, thread float& hi) {
     float a = 0, b = 0;
 #pragma unroll
     for (uint j = 0; j < 8; ++j) {
-        const float4 wg = block_quartet(gate, j);
-        const float4 wu = block_quartet(up, j);
+        const float4 wl = block_quartet(left, j);
+        const float4 wr = block_quartet(right, j);
         const float4 v = input_quartet(x, j);
 #pragma unroll
         for (uint i = 0; i < 4; ++i) {
-            a = fma(v[i], wg[i], a);
-            b = fma(v[i], wu[i], b);
+            a = fma(v[i], wl[i], a);
+            b = fma(v[i], wr[i], b);
         }
     }
-    g = fma(block_scale(gate.exponent), a, g);
-    u = fma(block_scale(up.exponent), b, u);
+    lo = fma(block_scale(left.exponent), a, lo);
+    hi = fma(block_scale(right.exponent), b, hi);
 }
 
 // Shared weights are stored as exact power-of-two scaled F32. Each group
@@ -489,7 +489,7 @@ kernel void ds41_decode_gate_up(
         const auto g_block = load_routed_block(gate + (row + i) * 17);
         const auto u_block = load_routed_block(up + (row + i) * 17);
         if constexpr (FixedRows >= 4) {
-            gate_up_dot(g_block, u_block, x + 32 * i, g, u);
+            packed_pair(g_block, u_block, x + 32 * i, g, u);
         } else {
             g = packed_dot(g_block, x + 32 * i, g);
             u = packed_dot(u_block, x + 32 * i, u);
@@ -526,27 +526,40 @@ inline float ds41_down_fold(float partial) {
     return partial;
 }
 
-// Six routed SIMDs per token and one shared SIMD per complete stripe.
-// Decode each shared weight once, preserving the seven-slot fold per row.
-template<typename W, typename X, bool Expand, uint Rows = 1>
+// Six routed SIMDs per token; each shared SIMD covers four columns across
+// the entire stripe. Eight-column tiles reuse routed inputs in pairs.
+template<typename W, typename X, bool Expand, uint Rows, uint Cols>
 inline void ds41_down(device const X *x, device const uint *ids,
     device const uchar *down, device const W *shared,
     device float *output, device atomic_uint *invalid,
     uint4 dims, uint2 tile, uint lane, uint simd,
-    threadgroup float (*sums)[4], DS41ExpandOne hc) {
+    threadgroup float (*sums)[Cols], DS41ExpandOne hc) {
     const uint h = dims.x, d = dims.y, experts = dims.z;
-    const uint first = tile.y * Rows, col = tile.x * 4 + lane % 4;
+    const uint first = tile.y * Rows, base = tile.x * Cols;
     if (simd < 6 * Rows) {
         const uint r = simd / 6, slot = simd % 6, token = first + r;
         const uint id = ids[token * 6 + slot];
-        const ulong row = ulong(min(id, experts - 1) * h + col) * (d / 32);
+        const ulong row = ulong(min(id, experts - 1) * h + base + lane % 4) * (d / 32);
         x += (token * 7 + slot) * d;
-        float partial = 0;
-        for (uint i = lane / 4; i < (d / 32); i += 8)
-            partial = packed_dot(load_routed_block(down + (row + i) * 17), x + 32 * i, partial);
-        partial = ds41_down_fold(id >= experts ? NAN : partial);
-        if (lane < 4) sums[r * 7 + slot][lane] = partial;
+        float lo = 0, hi = 0;
+        for (uint i = lane / 4; i < d / 32; i += 8) {
+            const auto left = load_routed_block(down + (row + i) * 17);
+            if constexpr (Cols == 8) {
+                const auto right = load_routed_block(down + (row + i + 4 * (d / 32)) * 17);
+                packed_pair(left, right, x + 32 * i, lo, hi);
+            } else {
+                lo = packed_dot(left, x + 32 * i, lo);
+            }
+        }
+        lo = ds41_down_fold(id >= experts ? NAN : lo);
+        if (lane < 4) sums[r * 7 + slot][lane] = lo;
+        if constexpr (Cols == 8) {
+            hi = ds41_down_fold(id >= experts ? NAN : hi);
+            if (lane < 4) sums[r * 7 + slot][lane + 4] = hi;
+        }
     } else {
+        const uint offset = 4 * (simd - 6 * Rows) + lane % 4;
+        const uint col = base + offset;
         x += (first * 7 + 6) * d;
         float partial[Rows] = {};
         for (uint i = lane / 4; i < (d / 32); i += 8) {
@@ -561,12 +574,12 @@ inline void ds41_down(device const X *x, device const uint *ids,
 #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
             float value = ds41_down_fold(partial[r]);
-            if (lane < 4) sums[r * 7 + 6][lane] = value;
+            if (lane < 4) sums[r * 7 + 6][offset] = value;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd < Rows && lane < 4) {
-        const uint token = first + simd;
+    if (simd < Rows && lane < Cols) {
+        const uint token = first + simd, col = base + lane;
         float total = 0;
         for (uint j = 0; j < 7; ++j) total += sums[simd * 7 + j][lane];
         const float y = float(bfloat(total));
@@ -577,18 +590,16 @@ inline void ds41_down(device const X *x, device const uint *ids,
     }
 }
 
-template<typename W, typename X = float, uint Rows = 1>
+template<typename W, typename X = float, uint Rows = 1, uint Cols = 4>
 kernel void ds41_decode_down(
     device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const uchar *down [[buffer(2)]], device const W *shared [[buffer(3)]],
     device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
     constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sums[7 * Rows][4];
-    if constexpr (Rows == 3) {
-        if (dims.w == 6) tile = uint2(tile.x >> 1, tile.x & 1);
-    }
-    ds41_down<W, X, false, Rows>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
+    threadgroup float sums[7 * Rows][Cols];
+    if constexpr (Rows == 3 && Cols == 8) tile = uint2(tile.x >> 1, tile.x & 1);
+    ds41_down<W, X, false, Rows, Cols>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
 }
 
 kernel void deepseek41_served_dense_decode_down_mx_compact_expand(
@@ -600,8 +611,8 @@ kernel void deepseek41_served_dense_decode_down_mx_compact_expand(
     device float *stream [[buffer(10)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[7][4];
-    ds41_down<uchar, bfloat, true>(x, ids, down, shared, output, invalid, dims, tile, lane,
-                                  slot, sums, {residual, post, comb, stream});
+    ds41_down<uchar, bfloat, true, 1, 4>(x, ids, down, shared, output, invalid, dims, tile, lane,
+                                        slot, sums, {residual, post, comb, stream});
 }
 
 template [[host_name("deepseek41_served_dense_decode_down")]]
@@ -619,7 +630,9 @@ kernel decltype(ds41_decode_down<uchar, bfloat, 3>) ds41_decode_down<uchar, bflo
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_four")]]
 kernel decltype(ds41_decode_down<uchar, bfloat, 4>) ds41_decode_down<uchar, bfloat, 4>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_five")]]
-kernel decltype(ds41_decode_down<uchar, bfloat, 5>) ds41_decode_down<uchar, bfloat, 5>;
+kernel decltype(ds41_decode_down<uchar, bfloat, 5, 8>) ds41_decode_down<uchar, bfloat, 5, 8>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_six")]]
+kernel decltype(ds41_decode_down<uchar, bfloat, 3, 8>) ds41_decode_down<uchar, bfloat, 3, 8>;
 
 // Unsorted Flash verification and DSpark gather. Each lane accumulates a
 // quartet at a time, applies the block exponent once per lane fragment,
