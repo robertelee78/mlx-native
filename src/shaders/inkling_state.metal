@@ -762,35 +762,36 @@ inline float ink_gate_add(float a, float b) {
 inline float2 ink_row_input(float2 x) { return x; }
 inline float2 ink_row_input(ushort2 x) { return as_type<float2>(uint2(x) << 16); }
 
-template<uint K, bool Replay = true, typename Input>
+template<uint K, uint Rows = 1, bool Replay = true, typename Input>
 inline void ink_project_row(device const Input *x, device const ushort2 *weights,
                             device float *out, uint n, uint tid, uint lane) {
     const uint col = tid / 32;
     if (col >= n) return;
     device const ushort2 *w = weights + col * (K / 2);
-    float2 sum = 0;
+    float2 sum[Rows] = {};
     uint2 low = ~uint2(0u);
 #pragma unroll
     for (uint j = 0; j < K / 64; ++j) {
         const uint i = lane + 32 * j;
-        const float2 a = ink_row_input(x[i]), b = ink_row_input(w[i]);
-        low = min(low, (as_type<uint2>(a) - 1u) & 0x7fffffffu);
-        low = min(low, (as_type<uint2>(b) - 1u) & 0x7fffffffu);
-        sum = fma(a, b, sum);
-    }
-    if (Replay && any(low < 0x7fffffu)) {
-        sum = 0;
-        for (uint i = lane; i < K / 2; i += 32) {
-            const float2 a = ink_row_input(x[i]), b = ink_row_input(w[i]);
-            sum = ink_project_mac(float4(a, 0, 0), float4(b, 0, 0), float4(sum, 0, 0)).xy;
+        const float2 b = ink_row_input(w[i]);
+        if (Replay) low = min(low, (as_type<uint2>(b) - 1u) & 0x7fffffffu);
+        for (uint r = 0; r < Rows; ++r) {
+            const float2 a = ink_row_input(x[r * (K / 2) + i]);
+            if (Replay) low = min(low, (as_type<uint2>(a) - 1u) & 0x7fffffffu);
+            sum[r] = fma(a, b, sum[r]);
         }
     }
-    sum += simd_shuffle_xor(sum, 16);
-    sum += simd_shuffle_xor(sum, 8);
-    sum += simd_shuffle_xor(sum, 4);
-    sum += simd_shuffle_xor(sum, 2);
-    const float2 other = simd_shuffle(sum, 1);
-    if (!lane) out[col] = ((sum.x + sum.y) + other.x) + other.y;
+    for (uint r = 0; r < Rows; ++r) {
+        if (Replay && any(low < 0x7fffffu)) {
+            sum[r] = 0;
+            for (uint i = lane; i < K / 2; i += 32) {
+                const float2 a = ink_row_input(x[r * (K / 2) + i]);
+                sum[r] = ink_project_mac(a, ink_row_input(w[i]), sum[r]);
+            }
+        }
+        const float result = ink_project_fold(sum[r]);
+        if (!lane) out[r * n + col] = result;
+    }
 }
 
 kernel void inkling_state_gate_down(
@@ -820,7 +821,12 @@ kernel void inkling_state_head(
         constant InkProjection &p [[buffer(0)]], device const float2 *x [[buffer(1)]],
         device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
         uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    ink_project_row<2304, false>(x, w, out, p.n, tid, lane);
+    switch (p.rows) {
+        case 1: ink_project_row<2304, 1, false>(x, w, out, p.n, tid, lane); break;
+        case 2: ink_project_row<2304, 2, false>(x, w, out, p.n, tid, lane); break;
+        case 3: ink_project_row<2304, 3, false>(x, w, out, p.n, tid, lane); break;
+        case 4: ink_project_row<2304, 4, false>(x, w, out, p.n, tid, lane); break;
+    }
 }
 
 kernel void inkling_state_gate_norm(

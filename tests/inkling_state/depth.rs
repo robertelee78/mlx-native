@@ -206,6 +206,9 @@ fn ordered_projection_folds_and_ragged_tiles() {
     for (rows, n, k, name) in [
         (1, 24, 2304, "inkling_state_project1"),
         (1, 3073, 2304, "inkling_state_head"),
+        (2, 3074, 2304, "inkling_state_head"),
+        (3, 3075, 2304, "inkling_state_head"),
+        (4, 3076, 2304, "inkling_state_head"),
         (96, 64, 4608, "inkling_state_project1"),
         (4, 129, 2304, "inkling_state_project4"),
         (11, 131, 2304, "inkling_state_project4"),
