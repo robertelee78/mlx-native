@@ -21,6 +21,8 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use metal::MTLSize;
 
+pub mod ordered;
+
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
 const ATTN: &str = "inkling_state_attention";
@@ -32,7 +34,18 @@ const PROJECT1: &str = "inkling_state_project1";
 const PROJECT4: &str = "inkling_state_project4";
 const PROJECT8: &str = "inkling_state_project8";
 pub(crate) const KERNELS: &[&str] = &[
-    Q, KV, ATTN, WRITE, COMMIT, DEPTH, NORM, PROJECT1, PROJECT4, PROJECT8,
+    Q,
+    KV,
+    ATTN,
+    WRITE,
+    COMMIT,
+    DEPTH,
+    NORM,
+    PROJECT1,
+    PROJECT4,
+    PROJECT8,
+    ordered::SCORE,
+    ordered::BLEND,
 ];
 pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_state.metal");
 const W: usize = 2304;
