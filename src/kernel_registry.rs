@@ -1970,6 +1970,10 @@ impl KernelRegistry {
         for kernel in crate::ops::inkling_expert::KERNELS {
             sources.insert((*kernel).into(), crate::ops::inkling_expert::SOURCE);
         }
+        sources.insert(
+            crate::ops::inkling_expert::TILE_DOT.into(),
+            crate::ops::inkling_expert::TENSOR_SOURCE,
+        );
         for kernel in crate::ops::inkling_state::KERNELS {
             sources.insert((*kernel).into(), crate::ops::inkling_state::SOURCE);
         }

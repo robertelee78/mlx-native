@@ -1,34 +1,6 @@
-#include <metal_stdlib>
-using namespace metal;
-#pragma clang fp contract(off)
-#pragma clang fp reassociate(off)
-
-struct InkExpert {
-    uint valid[4], stride, rows, k, n, slots, experts, split, slotted, single;
-    uchar bank[128];
-};
-
-inline bool ie_active(constant InkExpert &p, uint row) {
-    return row < p.rows && row % p.stride < p.valid[row / p.stride];
-}
-inline void ie_error(device atomic_uint *status) {
-    atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
-}
-inline uint ie_mag(float x) { return as_type<uint>(x) & 0x7fffffffu; }
-inline bool ie_finite(float x) { return ie_mag(x) < 0x7f800000u; }
-inline bool ie_factor(float x) {
-    return as_type<uint>(x) < 0x7f800000u || ie_mag(x) == 0;
-}
-inline float ie_bf(ushort x) { return as_type<float>(uint(x) << 16); }
-inline ushort ie_round(float x, device atomic_uint *status) {
-    const uint bits = as_type<uint>(x);
-    const ushort result = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
-    if (!ie_finite(x) || (result & 0x7fffu) >= 0x7f80u) {
-        ie_error(status);
-        return 0;
-    }
-    return result;
-}
+#ifndef MLX_INKLING_EXPERT_H
+#include "inkling_expert.h"
+#endif
 
 // Float arithmetic can flush subnormal inputs or results even in precise
 // mode. Only the exceptional exponent range needs the exact significand
@@ -276,47 +248,6 @@ inline float ie_pair_sum(float2 v) {
     return ((s + a) + b) + c;
 }
 
-// The two W13 buffers split the interleaved output at its midpoint.
-// Only the byte address depends on this split; factors follow column parity.
-template<bool Panel>
-inline device const uchar *ie_column(constant InkExpert &p, device const uchar *weights,
-        device const uchar *up, uint phys, uint col, uint bytes) {
-    const uint width = p.split ? p.n / 2 : p.n;
-    if (Panel) {
-        const bool second = col >= width;
-        const uint local_col = second ? col - width : col;
-        return (second ? up : weights) +
-               (phys * width + (local_col & ~3u)) * bytes + (local_col & 3u);
-    }
-    return (p.split && (col & 1u) ? up : weights) +
-           (phys * width + (p.split ? col / 2 : col)) * bytes;
-}
-
-// Power-of-two shift: encode E2M1 ×32 instead of ×2^-14, preserving signed zero.
-// The product with E4M3 ×2^-8 is an exact, normal half or zero.
-constexpr uint ie_level(uint c) {
-    const uint m = c & 7u;
-    return ((c & 8u) << 12u) | (m == 0 ? 0u : m == 1 ? 0x4c00u : 0x4c00u + (m << 9u));
-}
-constexpr uint ie_levels(uint hi, uint lo) { return (ie_level(hi) << 16u) | ie_level(lo); }
-#define IE_FOUR(h, l) ie_levels(h, l), ie_levels(h, l+1), ie_levels(h, l+2), ie_levels(h, l+3)
-#define IE_ROW(h) IE_FOUR(h, 0), IE_FOUR(h, 4), IE_FOUR(h, 8), IE_FOUR(h, 12)
-constant uint ie_pair_bits[256] = {
-    IE_ROW(0), IE_ROW(1), IE_ROW(2), IE_ROW(3),
-    IE_ROW(4), IE_ROW(5), IE_ROW(6), IE_ROW(7),
-    IE_ROW(8), IE_ROW(9), IE_ROW(10), IE_ROW(11),
-    IE_ROW(12), IE_ROW(13), IE_ROW(14), IE_ROW(15)
-};
-#undef IE_ROW
-#undef IE_FOUR
-
-inline float2 ie_panel_pair(uchar byte, uchar scale, float outer, thread bool &bad) {
-    bad |= scale >= 127;
-    const half2 levels = as_type<half2>(ie_pair_bits[byte]);
-    const half factor = as_type<half>(ushort((scale & 127u) << 7u));
-    return float2(levels * factor) * (outer * 8.0f);
-}
-
 // Load four adjacent output columns together for panel banks.
 template<bool Panel>
 inline void ie_four_weights(device const uchar *thread *bank, uint b, uint lane,
@@ -548,10 +479,13 @@ struct InkMap { uint size; InkHits tiles[1024]; };
 
 struct InkRank { uchar rank[128][128]; uint start[128]; };
 
+template<uint Hits, typename Map>
 inline void ie_map(constant InkExpert &p, device atomic_uint *status,
-        device const uint *ids, device InkMap &map, uint i, threadgroup InkRank &s) {
+        device const uint *ids, device Map &map, uint i, threadgroup InkRank &s) {
     for (uint id = 0; id < 128; ++id) s.rank[id][i] = 0;
     if (i < p.rows) {
+        if constexpr (Hits == 16)
+            for (uint j = 0; j < 8; ++j) map.owner[i * 8 + j] = p.experts;
         device const uint *row = ids + i * 8;
         for (uint j = 0; j < 8; ++j) {
             const uint id = row[j];
@@ -562,12 +496,13 @@ inline void ie_map(constant InkExpert &p, device atomic_uint *status,
             uint slot = 0;
             for (uint k = 0; k < 8; ++k) slot += uint(row[k] < id);
             s.rank[id][i] = uchar(slot + 1);
+            if constexpr (Hits == 16) map.owner[i * 8 + slot] = p.bank[id];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint count = 0;
     for (uint j = 0; j < p.rows; ++j) count += uint(s.rank[i][j] != 0);
-    s.start[i] = (count + 3) / 4;
+    s.start[i] = (count + Hits - 1) / Hits;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (i == 0) {
         uint total = 0;
@@ -583,12 +518,12 @@ inline void ie_map(constant InkExpert &p, device atomic_uint *status,
     for (uint j = 0; j < p.rows; ++j) {
         const uint one = s.rank[i][j];
         if (!one) continue;
-        device InkHits &tile = map.tiles[s.start[i] + n / 4];
-        if (n % 4 == 0) {
+        device auto &tile = map.tiles[s.start[i] + n / Hits];
+        if (n % Hits == 0) {
             tile.bank = p.bank[i];
-            tile.count = min(4u, count - n);
+            tile.count = min(Hits, count - n);
         }
-        tile.dst[n % 4] = j * 8 + one - 1;
+        tile.dst[n % Hits] = j * 8 + one - 1;
         ++n;
     }
 }
@@ -598,7 +533,7 @@ kernel void inkling_expert_mxfp8_gather(
         device const uint *ids [[buffer(9)]], device InkMap &map [[buffer(11)]],
         uint i [[thread_index_in_threadgroup]]) {
     threadgroup InkRank s;
-    ie_map(p, status, ids, map, i, s);
+    ie_map<4>(p, status, ids, map, i, s);
 }
 
 kernel void inkling_expert_nvfp4_gather(
@@ -625,14 +560,14 @@ kernel void inkling_expert_nvfp4_gather(
         if (bad) ie_error(status);
         return;
     }
-    if (!g.x) ie_map(p, status, ids, map, i, s);
+    if (!g.x) ie_map<4>(p, status, ids, map, i, s);
 }
 
 // Outside the normal lattice, evaluate each dot in original K order,
 // including gradual underflow and cancellation at every fold.
-template<bool Panel, typename Pairs>
+template<bool Panel, bool Factored = false, typename Pairs>
 inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
-        Pairs x, uint lane, thread bool &bad) {
+        Pairs x, uint lane, thread bool &bad, float outer = 1.f) {
     constexpr uint stride = Panel ? 4 : 1;
     float result = 0;
     for (uint base = 0; base < k; base += 2048) {
@@ -643,7 +578,11 @@ inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
             const uint sub = ((i / 16) & 3u) * 8 + (i & 7u);
             const uint code = block[(4 + sub) * stride] >> ((i & 8u) / 2);
             const float weight = ie_nv(code, block[(sub / 8) * stride], factor, bad);
-            const float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
+            float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
+            if constexpr (Factored) {
+                value = ie_mul(value, outer);
+                bad |= !ie_finite(value);
+            }
             if (i & 32u) hi = ie_ordered_mac(value, weight, hi);
             else lo = ie_ordered_mac(value, weight, lo);
         }
@@ -652,6 +591,71 @@ inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
     return result;
 }
 
+// Pair positions eight apart, just like the ordered panel. Keep the
+// common block scale, but defer the F32 row factor until the consumer.
+kernel void inkling_expert_tensor_gather(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const uint *ids [[buffer(9)]], device InkPanelMap &map [[buffer(11)]],
+        device half2 *prepared [[buffer(12)]], uint2 g [[threadgroup_position_in_grid]],
+        uint i [[thread_index_in_threadgroup]]) {
+    threadgroup InkRank tmp;
+    if (!g.y) {
+        if (!g.x) ie_map<16>(p, status, ids, map, i, tmp);
+        return;
+    }
+    const uint j = g.x * 128 + i;
+    if (j >= p.k / 2) return;
+    const uint row = g.y - 1, at = row * p.k + (j / 8) * 16 + (j & 7u);
+    const uint scale = scales[at / 16], shift = (at & 1u) * 4;
+    const uint a = codes[at / 2] >> shift, b = codes[at / 2 + 4] >> shift;
+    bool bad = false;
+    prepared[row * (p.k / 2) + j] = half2(ie_panel_pair((a & 15u) | (b << 4), scale, 1.f, bad));
+    if (bad) ie_error(status);
+}
+
+// One SIMD owns eight adjacent outputs. The in-band retry code is a
+// non-finite BF16, impossible for a valid output. Read all flags before
+// writing; no compaction buffer, queue limit or host readback.
+kernel void inkling_expert_tensor_repair(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
+        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
+        device const InkPanelMap &map [[buffer(11)]], device const half2 *prepared [[buffer(12)]],
+        uint g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint base = (g / 32) * 8;
+    const uint slot = base / p.n, phys = map.owner[slot];
+    if (phys >= p.experts) return; // invalid route already raised status
+    uint flags = simd_or(lane < 8 && out[base + lane] == ie_retry ? 1u << lane : 0u);
+    while (flags) {
+        const uint at = base + ctz(flags);
+        flags &= flags - 1;
+        const uint row = p.slotted ? slot : slot / 8;
+        device const uchar *bank = ie_column<true>(p, weights, up, phys, at % p.n, p.k / 64 * 36);
+        const float sf = (p.split && (at & 1u)) ? up_factors[phys] : factors[phys];
+        const float factor = outer[row];
+        device const half2 *input = prepared + row * (p.k / 2);
+        bool bad = !ie_factor(sf) || !ie_factor(factor);
+        float result = 0;
+        if (!ie_bounded(factor) || !ie_bounded(sf)) {
+            result = ie_unbounded_dot<true, true>(p.k, bank, sf, input, lane, bad, factor);
+        } else {
+            for (uint start = 0; start < p.k / 64; start += 32) {
+                float2 sum = 0;
+                for (uint pos = start; pos < min(start + 32, p.k / 64); ++pos) {
+                    const float2 x = float2(input[pos * 32 + lane]) * factor;
+                    device const uchar *block = bank + pos * 144;
+                    const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf, bad);
+                    sum = fma(x, w, sum);
+                }
+                result += ie_pair_sum(sum);
+            }
+        }
+        if (simd_any(bad) && !lane) ie_error(status);
+        if (!lane) out[at] = ie_round(result, status);
+    }
+}
 // Fully ordered top-eight NV matvec. Stage adjacent pairs in the same
 // layout as the packed weight bytes. Each SIMD reuses one such pair
 // across eight columns; even the final SIMD must help stage the row.
