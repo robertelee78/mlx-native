@@ -358,6 +358,14 @@ impl Case {
             (true, true, true) if self.slots == 8 => "inkling_expert_nvfp4_row8",
             (true, true, true) => "inkling_expert_nvfp4_ordered_mv",
             (true, true, false) => "inkling_expert_nvfp4_ordered_mm",
+            (true, false, _)
+                if self.slots == 8
+                    && (self.k != N || self.up.is_some())
+                    && self.live.len() <= 4
+                    && self.live.iter().all(|&v| v) =>
+            {
+                "inkling_expert_mxfp8_rows4"
+            }
             (true, false, true) => "inkling_expert_mxfp8_ordered_mv",
             (true, false, false) => "inkling_expert_mxfp8_ordered_mm",
         };
@@ -732,6 +740,7 @@ fn ordered_packed_matrices_match_logical_rows_and_masked_tiles() {
             for (stride, valid, slots, split) in [
                 (1, &[1][..], 1, false),
                 (1, &[1][..], 8, k == N),
+                (1, &[1, 1, 1, 1][..], 8, k == N),
                 (3, &[1, 2][..], 1, k == N),
                 (3, &[1, 2][..], 8, false),
             ] {

@@ -31,6 +31,7 @@ const PANEL_ROWS8: &str = "inkling_expert_panel_rows8";
 const PANEL_MIXED: &str = "inkling_expert_panel_mixed";
 const PANEL_GROUPED: &str = "inkling_expert_panel_packed";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
+const MX_ROWS4: &str = "inkling_expert_mxfp8_rows4";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
 const NV_GATHER: &str = "inkling_expert_nvfp4_gather";
@@ -53,6 +54,7 @@ pub(crate) const KERNELS: &[&str] = &[
     PANEL_MIXED,
     PANEL_GROUPED,
     NV_ORDERED_MM,
+    MX_ROWS4,
     MX_ORDERED_MV,
     MX_ORDERED_MM,
     NV_GATHER,
@@ -295,6 +297,9 @@ fn encode(
     let mut grid = grid;
     let groups = if matches!(name, NV_GATHER | MX_GATHER) {
         4
+    } else if name == MX_ROWS4 {
+        grid.width /= 4;
+        1
     } else if name == PANEL_GROUPED {
         // Grid width already counts four-column panels, not columns.
         let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
@@ -633,6 +638,14 @@ impl Batch {
             (true, true, true) if slots == 8 && n % 8 == 0 => NV_ROW8,
             (true, true, true) => NV_ORDERED_MV,
             (true, true, false) => NV_ORDERED_MM,
+            (true, false, _)
+                if slots == 8
+                    && (slotted || up.is_some())
+                    && rows <= 4
+                    && self.valid.iter().sum::<u32>() == self.rows =>
+            {
+                MX_ROWS4
+            }
             (true, false, true) => MX_ORDERED_MV,
             (true, false, false) => MX_ORDERED_MM,
         };
