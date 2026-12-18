@@ -82,6 +82,7 @@ pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_state.metal");
 const W: usize = 2304;
 const K: usize = 1024;
 const MAX_POSITION: u32 = 1 << 20;
+const MAX_SPLITS: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention {
@@ -628,10 +629,26 @@ impl Batch {
             return Err(error("empty batch"));
         }
         if global == 1 && max_end > 1024 {
-            p.splits = max_end.div_ceil(1024).min((64 / rows).max(1))
+            p.splits = max_end.div_ceil(1024).min((MAX_SPLITS / rows).max(1))
         }
         Ok(Self { p })
     }
+    /// One dense lane using the same global attention reduction as separate
+    /// one-row calls. Stop before the next 1024-key boundary: all rows in
+    /// the tile must have the same split count. Unlike `new`, the scratch
+    /// budget is up to 64 partitions *per row*, not shared across the grid.
+    pub fn serial_tile(mode: Attention, lane: Lane) -> Result<Self> {
+        let mut batch = Self::new(mode, lane.valid, &[lane])?;
+        if batch.p.splits != 0 {
+            let block = lane.start / 1024;
+            if (lane.start + lane.valid - 1) / 1024 != block {
+                return Err(error("serial attention tile crosses a key block"));
+            }
+            batch.p.splits = (block + 1).min(MAX_SPLITS);
+        }
+        Ok(batch)
+    }
+
     fn rows(&self) -> usize {
         self.p.rows as usize
     }

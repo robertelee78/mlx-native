@@ -335,6 +335,89 @@ fn serial_and_joint_causal_sink_wrap_reach_and_masked_nan() {
 }
 
 #[test]
+fn dense_tile_preserves_serial_reduction_after_the_first_key_block() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mode = Attention::Global { capacity: 1 << 20 };
+    assert!(Batch::serial_tile(mode, lane(1023, 2)).is_err());
+    assert!(Batch::serial_tile(mode, lane(2047, 2)).is_err());
+    assert!(Batch::serial_tile(mode, lane(1 << 20, 1)).is_err());
+    assert!(Batch::serial_tile(mode, lane(0, 0)).is_err());
+    for (start, rows) in [(1024, 33), (8192, 9), (65536, 2)] {
+        let input = lane(start, rows);
+        let mut a = AttentionCase::new(&d, &[input], rows as usize, false);
+        a.batch = Batch::serial_tile(
+            Attention::Global {
+                capacity: a.cap as u32,
+            },
+            input,
+        )
+        .unwrap();
+        let shape = a.batch.attention_scratch_shape().unwrap();
+        a.scratch = Some(buf(&d, DType::F32, &shape));
+        let mut e = d.command_encoder().unwrap();
+        a.encode(&mut e, &mut r, &d);
+        e.commit_and_wait().unwrap();
+        a.check();
+
+        // Replay the ordinary decoder with exactly the query and history
+        // visible at each step, leaving future KV slots poisoned.
+        let mode = Attention::Global {
+            capacity: a.cap as u32,
+        };
+        let scratch = buf(&d, DType::F32, &[1, H, shape[2], 130]);
+        let out = buf(&d, DType::F32, &[1, H, D]);
+        for i in 0..a.rows {
+            let row = |x: &MlxBuffer| {
+                let n = x.element_count() / a.rows;
+                let mut dims = x.shape().to_vec();
+                dims[0] = 1;
+                x.slice_view((i * n * x.dtype().size_of()) as u64, n)
+                    .with_shape(dims)
+                    .unwrap()
+            };
+            let batch = Batch::new(mode, 1, &[lane(start + i as u32, 1)]).unwrap();
+            let (k, v) = (row(&a.k), row(&a.v));
+            let mut e = d.command_encoder().unwrap();
+            batch
+                .dispatch_attention(
+                    &mut e,
+                    &mut r,
+                    &d,
+                    &row(&a.q),
+                    &row(&a.rel),
+                    &a.table,
+                    &row(&a.sink),
+                    &row(&a.gate),
+                    &a.old_k,
+                    &a.old_v,
+                    &k,
+                    &v,
+                    Some(&scratch),
+                    &out,
+                )
+                .unwrap();
+            e.commit_and_wait().unwrap();
+            let expected = &fs(&a.out)[i * H * D..(i + 1) * H * D];
+            assert_eq!(
+                fs(&out)
+                    .iter()
+                    .zip(expected)
+                    .position(|(x, y)| x.to_bits() != y.to_bits()),
+                None,
+                "serial mismatch at start={start} row={i}"
+            );
+            let offset = (start as usize + i) * K;
+            for (cache, incoming) in [(&mut a.old_k, &k), (&mut a.old_v, &v)] {
+                cache.as_mut_slice::<bf16>().unwrap()[offset..offset + K]
+                    .copy_from_slice(bs(incoming));
+            }
+        }
+    }
+    origin(&r, "inkling_state_attention");
+}
+
+#[test]
 #[ignore = "bounded Metal resource and latency evidence"]
 fn attention_cost() {
     let d = MlxDevice::new().unwrap();
