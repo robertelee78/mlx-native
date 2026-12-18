@@ -12,6 +12,8 @@ pub(in crate::ops::inkling_state) const CHAIN_MIX: &str = "inkling_state_chain_m
 pub(in crate::ops::inkling_state) const CHAIN_FOLD: &str = "inkling_state_chain_fold";
 pub(in crate::ops::inkling_state) const CHAIN_NORM: &str = "inkling_state_chain_norm";
 
+pub(in crate::ops::inkling_state) const CHECK: &str = "inkling_state_gate_check";
+
 const NORM_THREADS: u64 = 512;
 
 // Below 2^-13 tanh(x) rounds to x; at and above 16 it rounds to one.
@@ -588,4 +590,45 @@ impl Work {
         }
         Ok(())
     }
+}
+
+/// Check all live message-gate intermediates under one output barrier.
+/// F32 planes are [T,4608], [T,64], [T,2304] and [T,2304]; the result
+/// is BF16 [T,2304]. Nonfinite values atomically set bit 0 of the caller's
+/// sticky U32 [1] status. Order the gate first and inspect after completion.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gate_check(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    pair: &MlxBuffer,
+    mid: &MlxBuffer,
+    forget: &MlxBuffer,
+    gain: &MlxBuffer,
+    result: &MlxBuffer,
+    status: &MlxBuffer,
+) -> Result<()> {
+    let &[rows @ 1..=128, W] = result.shape() else {
+        return Err(error("invalid gate result dimensions"));
+    };
+    let mut flag = arg(status, DType::U32, &[1], true)?;
+    flag.read = true;
+    let args = [
+        f(pair, &[rows, W * 2])?,
+        f(mid, &[rows, 64])?,
+        f(forget, &[rows, W])?,
+        f(gain, &[rows, W])?,
+        b(result, &[rows, W])?,
+        flag,
+    ];
+    check(e, d, &args)?;
+    encode(
+        e,
+        pipeline(r, d, CHECK, 256, 0)?,
+        &args,
+        &(rows as u32),
+        MTLSize::new((rows * W / 256) as u64, 1, 1),
+        256,
+    );
+    Ok(())
 }

@@ -861,3 +861,38 @@ fn single_query_checks_all_source_counts_before_normalization() {
         assert_eq!(fs(&out), mixed);
     }
 }
+
+#[test]
+fn gate_guard_checks_each_plane_and_retains_prior_faults() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for rows in [1, 60, 127, 128] {
+        let mut data = [2 * W, 64, W, W].map(|width| f(&d, &[rows, width], |_| f32::MAX));
+        let mut result = bf(&d, &[rows, W], |_| 1.);
+        let mut status = buf(&d, DType::U32, &[1]);
+        let mut run = |inputs: &[MlxBuffer; 4], y: &MlxBuffer, initial: u32| {
+            let mut e = d.command_encoder().unwrap();
+            status.as_mut_slice::<u32>().unwrap()[0] = initial;
+            ordered::gate::dispatch_gate_check(
+                &mut e, &mut r, &d, &inputs[0], &inputs[1], &inputs[2], &inputs[3], y, &status,
+            )
+            .unwrap();
+            e.commit_and_wait().unwrap();
+            status.as_slice::<u32>().unwrap()[0]
+        };
+        assert_eq!(run(&data, &result, 4), 4);
+        for i in 0..4 {
+            let last = data[i].element_count() - 1;
+            data[i].as_logical_mut_slice::<f32>().unwrap()[last] = if i % 2 == 0 {
+                f32::NEG_INFINITY
+            } else {
+                f32::from_bits(0xff800001)
+            };
+            assert_eq!(run(&data, &result, 4), 5);
+            data[i].as_logical_mut_slice::<f32>().unwrap()[last] = f32::MAX;
+        }
+        result.as_logical_mut_slice::<bf16>().unwrap()[rows * W - 1] = bf16::from_bits(0x7f81);
+        assert_eq!(run(&data, &result, 0), 1);
+        origin(&r, "inkling_state_gate_check");
+    }
+}

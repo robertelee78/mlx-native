@@ -925,3 +925,19 @@ kernel void inkling_state_gate_finish(
     const float scale = ink_ordered_scale(squares, s, t);
     for (uint i = t; i < 2304; i += size) dest[i] = ink_gate_round(y[i], scale, gamma[i]);
 }
+
+// The pair, rank-64 bottleneck and raw gates can be nonfinite even when
+// a downstream consumer masks the error. Test bits, including signed NaNs.
+kernel void inkling_state_gate_check(
+        constant uint &rows [[buffer(0)]], device const uint *pair [[buffer(1)]],
+        device const uint *mid [[buffer(2)]], device const uint *forget [[buffer(3)]],
+        device const uint *gain [[buffer(4)]], device const ushort *result [[buffer(5)]],
+        device atomic_uint *status [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    const uint n = rows * 2304;
+    if (i >= n) return;
+    uint peak = max(pair[i] & 0x7fffffffu, pair[i+n] & 0x7fffffffu);
+    peak = max(peak, max(forget[i] & 0x7fffffffu, gain[i] & 0x7fffffffu));
+    if (i < rows * 64) peak = max(peak, mid[i] & 0x7fffffffu);
+    if (peak >= 0x7f800000u || (result[i] & 0x7fffu) >= 0x7f80u)
+        atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}
