@@ -406,13 +406,24 @@ inline void ink_project(constant InkProjection &p, device const Input *x,
         Float weight[C];
         for (uint c = 0; c < C; ++c) {
             const uint channel = min(col + c, p.n - 1);
-            weight[c] = as_type<Float>(UInt(w[channel * stride + i]) << 16);
+            // Only the BF16 4x6 tile converts both operands natively.
+            // On FTZ the minimum still triggers a reread of the raw bits.
+            const auto bits = w[channel * stride + i];
+            if constexpr (is_same_v<Input, ushort2>)
+                weight[c] = float2(as_type<bfloat2>(bits));
+            else
+                weight[c] = as_type<Float>(UInt(bits) << 16);
             if (R == 1) low = min(low, (as_type<UInt>(weight[c]) - 1u) & 0x7fffffffu);
             else magnitude = min(magnitude, abs(weight[c]));
         }
         for (uint j = 0; j < R; ++j) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
-            const Float v = ink_proj_input(x[row * stride + i]);
+            const Input input = x[row * stride + i];
+            Float v;
+            if constexpr (is_same_v<Input, ushort2>)
+                v = float2(as_type<bfloat2>(input));
+            else
+                v = ink_proj_input(input);
             if (R == 1) low = min(low, (as_type<UInt>(v) - 1u) & 0x7fffffffu);
             else magnitude = min(magnitude, abs(v));
             for (uint c = 0; c < C; ++c)
