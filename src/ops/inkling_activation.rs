@@ -134,6 +134,22 @@ impl Batch {
         out: Planes<'_>,
         status: &MlxBuffer,
     ) -> Result<()> {
+        let op = self.prepare(encoder, device, input, out, status, &[])?;
+        let pipe = op.pipeline(registry, device)?;
+        op.encode(encoder, pipe);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare<'a>(
+        &self,
+        encoder: &CommandEncoder,
+        device: &MlxDevice,
+        input: &'a MlxBuffer,
+        out: Planes<'a>,
+        status: &'a MlxBuffer,
+        siblings: &[MemRange],
+    ) -> Result<Prepared<'a>> {
         if encoder.device_registry_id() != device.registry_id() {
             return Err(invalid("encoder device mismatch"));
         }
@@ -172,10 +188,48 @@ impl Batch {
             4
         };
         for (i, &(lo, hi)) in ranges[..count].iter().enumerate() {
-            if ranges[..i].iter().any(|&(a, b)| a < hi && lo < b) {
+            if ranges[..i]
+                .iter()
+                .chain(siblings)
+                .any(|&(a, b)| a < hi && lo < b)
+            {
                 return Err(invalid("overlapping activation bindings"));
             }
         }
+        Ok(Prepared {
+            p,
+            input,
+            out,
+            status,
+            name,
+            ranges,
+            count,
+            threads,
+            grid,
+        })
+    }
+}
+
+// Check all bindings and both pipelines before encoding a concurrent pair.
+pub(super) struct Prepared<'a> {
+    p: Params,
+    input: &'a MlxBuffer,
+    out: Planes<'a>,
+    status: &'a MlxBuffer,
+    name: &'static str,
+    ranges: [MemRange; 5],
+    count: usize,
+    threads: u64,
+    grid: MTLSize,
+}
+
+impl Prepared<'_> {
+    pub(super) fn pipeline<'r>(
+        &self,
+        registry: &'r mut KernelRegistry,
+        device: &MlxDevice,
+    ) -> Result<&'r metal::ComputePipelineState> {
+        let (name, threads) = (self.name, self.threads);
         let metal = device.metal_device();
         let pipeline = registry.get_pipeline(name, metal)?;
         if pipeline.thread_execution_width() != 32
@@ -186,6 +240,25 @@ impl Batch {
                 "requires SIMD32 and sufficient threadgroup resources",
             ));
         }
+        Ok(pipeline)
+    }
+
+    pub(super) fn encode(
+        self,
+        encoder: &mut CommandEncoder,
+        pipeline: &metal::ComputePipelineState,
+    ) {
+        let Self {
+            p,
+            input,
+            out,
+            status,
+            ranges,
+            count,
+            threads,
+            grid,
+            ..
+        } = self;
         let mut args = [
             (0, KernelArg::Bytes(bytemuck::bytes_of(&p))),
             (1, KernelArg::Buffer(input)),
@@ -209,6 +282,5 @@ impl Batch {
             MTLSize::new(threads, 1, 1),
         );
         encoder.memory_barrier();
-        Ok(())
     }
 }

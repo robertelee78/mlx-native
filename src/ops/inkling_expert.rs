@@ -1,5 +1,5 @@
 //! Packed expert inference primitives. No weight expansion, host readback, graph
-//! policy or activation encoding. This is the per-token candidate arithmetic,
+//! policy or host activation packing. This is the per-token candidate arithmetic,
 //! not a claim of training equivalence. The ordinary packed matmuls do not
 //! consume separate activation planes or apply both F32 factors before the dot.
 //!
@@ -7,12 +7,13 @@
 //! Routes are in **score** order; slotted tensors are flattened `[R*S,N]` in
 //! increasing **logical expert id** order (S=1 or 8), independent of bank order.
 //! All buffers are contiguous, caller-owned and retained through completion.
-//! Order external producers before dispatch. Each dispatch ends with a barrier.
+//! Order external producers before dispatch. Each public operation ends with a barrier.
 //! Initialize `status: U32[1]` to zero before the chain and check it after
 //! completion. Any nonzero value invalidates the entire chain: malformed active
 //! codes, factors, routes, nonfinite arithmetic and BF16 overflow atomically OR
 //! an error bit. No dispatch clears it. Metadata errors fail before encoding.
 
+use super::inkling_activation as aq;
 use crate::device::metal_device_registry_id;
 use crate::encoder::{CommandEncoder, KernelArg, MemRange};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
@@ -264,6 +265,22 @@ fn encode(
     args: &[Option<Arg<'_>>],
     grid: MTLSize,
 ) -> Result<()> {
+    encode_part(e, r, d, name, p, status, args, grid)?;
+    e.memory_barrier();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_part(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    name: &str,
+    p: &Params,
+    status: &MlxBuffer,
+    args: &[Option<Arg<'_>>],
+    grid: MTLSize,
+) -> Result<()> {
     let status = arg(status, DType::U32, &[1], true)?;
     let device = d.registry_id();
     if e.device_registry_id() != device {
@@ -342,7 +359,6 @@ fn encode(
         grid,
         MTLSize::new(32 * groups, 1, 1),
     );
-    e.memory_barrier();
     Ok(())
 }
 
@@ -447,26 +463,79 @@ impl Batch {
         weights: &MlxBuffer,
         status: &MlxBuffer,
     ) -> Result<()> {
-        let (_, experts) = matrix(logits)?;
-        if !(8..=128).contains(&experts) {
-            return Err(invalid("top8 requires 8..=128 experts"));
-        }
-        let rows = self.rows as usize;
+        let (p, args) = self.top8_args(logits, bias, ids, weights)?;
         encode(
             e,
             r,
             d,
             TOP8,
-            &self.params(0, experts, 8),
+            &p,
             status,
-            &[
+            &args,
+            MTLSize::new(self.rows as u64, 1, 1),
+        )
+    }
+
+    /// Select routes as in [Self::dispatch_top8] and pack the BF16 [R,2304]
+    /// expert input independently under one output barrier. All bindings are
+    /// disjoint except the shared atomic error word. Order the router first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_top8_and_pack(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        logits: &MlxBuffer,
+        bias: &MlxBuffer,
+        ids: &MlxBuffer,
+        weights: &MlxBuffer,
+        input: &MlxBuffer,
+        planes: aq::Planes<'_>,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let (p, args) = self.top8_args(logits, bias, ids, weights)?;
+        if input.shape() != [self.rows as usize, 2304] {
+            return Err(invalid("expected [tokens,2304] expert input"));
+        }
+        let lanes = (self.rows / self.stride) as usize;
+        let q = aq::Batch::new(self.stride, &self.valid[..lanes])?;
+        let pack = q.prepare(e, d, input, planes, status, &args.map(|a| a.unwrap().range))?;
+        let pipeline = pack.pipeline(r, d)?.clone();
+        encode_part(
+            e,
+            r,
+            d,
+            TOP8,
+            &p,
+            status,
+            &args,
+            MTLSize::new(self.rows as u64, 1, 1),
+        )?;
+        pack.encode(e, &pipeline);
+        Ok(())
+    }
+
+    fn top8_args<'a>(
+        &self,
+        logits: &'a MlxBuffer,
+        bias: &'a MlxBuffer,
+        ids: &'a MlxBuffer,
+        weights: &'a MlxBuffer,
+    ) -> Result<(Params, [Option<Arg<'a>>; 4])> {
+        let (_, experts) = matrix(logits)?;
+        if !(8..=128).contains(&experts) {
+            return Err(invalid("top8 requires 8..=128 experts"));
+        }
+        let rows = self.rows as usize;
+        Ok((
+            self.params(0, experts, 8),
+            [
                 Some(arg(logits, DType::F32, &[rows, experts], false)?),
                 Some(arg(bias, DType::F32, &[experts], false)?),
                 Some(arg(ids, DType::U32, &[rows, 8], true)?),
                 Some(arg(weights, DType::F32, &[rows, 8], true)?),
             ],
-            MTLSize::new(self.rows as u64, 1, 1),
-        )
+        ))
     }
 
     /// Multiply encoded activations directly by packed rows. `expert_ids[p]`
