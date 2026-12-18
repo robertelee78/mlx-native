@@ -30,10 +30,19 @@ const WRITE: &str = "inkling_state_writer";
 const COMMIT: &str = "inkling_state_commit";
 const DEPTH: &str = "inkling_state_depth";
 const NORM: &str = "inkling_state_norm";
+const ROW_INPUT: &str = "inkling_state_row_input";
+const HEAD: &str = "inkling_state_head";
+const ROW_OUTPUT: &str = "inkling_state_row_output";
 const PROJECT1: &str = "inkling_state_project1";
 const PROJECT1_BF: &str = "inkling_state_project1_bf";
 const PROJECT4: &str = "inkling_state_project4";
+const PROJECT4_BF: &str = "inkling_state_project4_bf";
 const PROJECT8: &str = "inkling_state_project8";
+const PROJECT8_BF: &str = "inkling_state_project8_bf";
+const PROJECT4X3: &str = "inkling_state_project4x3";
+const PROJECT4X3_BF: &str = "inkling_state_project4x3_bf";
+const PROJECT4X6: &str = "inkling_state_project4x6";
+const PROJECT4X6_BF: &str = "inkling_state_project4x6_bf";
 pub(crate) const KERNELS: &[&str] = &[
     Q,
     KV,
@@ -42,15 +51,24 @@ pub(crate) const KERNELS: &[&str] = &[
     COMMIT,
     DEPTH,
     NORM,
+    ROW_INPUT,
+    ROW_OUTPUT,
+    HEAD,
     PROJECT1,
     PROJECT1_BF,
     PROJECT4,
+    PROJECT4_BF,
     PROJECT8,
+    PROJECT8_BF,
+    PROJECT4X3,
+    PROJECT4X3_BF,
+    PROJECT4X6,
+    PROJECT4X6_BF,
     ordered::SCORE,
     ordered::BLEND,
     ordered::gate::PAIR,
     ordered::gate::FINISH,
-    ordered::gate::WIDE,
+    ordered::gate::DOWN,
     ordered::gate::PACK,
     ordered::gate::CHAIN_SCORES,
     ordered::gate::CHAIN_MIX,
@@ -341,14 +359,33 @@ pub fn dispatch_row_group(
         *args = row(op)?;
     }
     check(e, d, group.as_flattened())?;
-    let name = if ops[0].0.dtype() == DType::BF16 {
-        PROJECT1_BF
+    project_rows(e, r, d, group)
+}
+
+// Select one pipeline before the first write. Groups may mix K even
+// though their input types must agree; those use the general dot.
+fn project_rows(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    group: &[[Arg<'_>; 3]],
+) -> Result<()> {
+    let bf16 = group[0][0].buf.dtype() == DType::BF16;
+    let k = if bf16 { W } else { 3072 };
+    if group.iter().all(|args| args[0].buf.shape()[1] == k) {
+        let name = if bf16 { ROW_INPUT } else { ROW_OUTPUT };
+        let pipe = pipeline(r, d, name, 128, 0)?;
+        for args in group {
+            let n = args[1].buf.shape()[0];
+            let grid = MTLSize::new(n.div_ceil(4) as u64, 1, 1);
+            encode_part(e, pipe, args, &[1, n as u32, k as u32], grid, 128);
+        }
     } else {
-        PROJECT1
-    };
-    let pipe = pipeline(r, d, name, 256, 0)?;
-    for args in group {
-        project_part(e, pipe, args);
+        let name = if bf16 { PROJECT1_BF } else { PROJECT1 };
+        let pipe = pipeline(r, d, name, 256, 0)?;
+        for args in group {
+            project_part(e, pipe, args);
+        }
     }
     e.memory_barrier();
     Ok(())
@@ -404,10 +441,12 @@ pub fn controller_row(
     Ok(())
 }
 
-/// F32 `[rows,K]` × BF16 `[N,K]`ᵀ to F32 `[rows,N]`. Same 64-strided FMA
+/// F32 or BF16 `[rows,K]` × BF16 `[N,K]`ᵀ to F32 `[rows,N]`. Same 64-strided FMA
 /// and ordered reduction as the reference vector operation, with no BF16
 /// rounding at the output. Each input row is independent and must be live.
-/// F32 weights, the vocabulary head and non-vector views use the original dot.
+/// BF16 inputs require BF16 weights, 8-byte aligned vector views, K a
+/// multiple of 64 up to 4608, N <= 3072 and at most 16384 rows. Wide F32
+/// vocabulary projections retain the original vector dot’s FMA semantics.
 pub fn dispatch_ordered_projection(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
@@ -419,14 +458,22 @@ pub fn dispatch_ordered_projection(
     let (&[rows, k], &[n, _]) = (x.shape(), weight.shape()) else {
         return Err(error("expected rank-two projection matrices"));
     };
+    let bf16 = x.dtype() == DType::BF16;
+    // One SIMD shares a vocabulary column across the active lanes.
+    // Keep the weight and grid offsets in the 32-bit domain.
+    let head =
+        (1..=4).contains(&rows) && k == W && !bf16 && (3073..=u32::MAX as usize / W).contains(&n);
     if weight.dtype() != DType::BF16
         || k % 64 != 0
         || k > 4608
-        || n > 3072
+        || (n > 3072 && !head)
         || rows > 4 * 4096
-        || x.byte_offset() % 16 != 0
+        || x.byte_offset() % (if bf16 { 8 } else { 16 }) != 0
         || weight.byte_offset() % 8 != 0
     {
+        if bf16 {
+            return Err(error("unsupported BF16 projection geometry"));
+        }
         return super::deepseek41_projection::dispatch_deepseek41_projection(
             e, r, d, x, weight, output,
         );
@@ -435,26 +482,55 @@ pub fn dispatch_ordered_projection(
         return Err(error("empty projection"));
     }
     let args = [
-        f(x, &[rows, k])?,
+        if bf16 {
+            b(x, &[rows, k])?
+        } else {
+            f(x, &[rows, k])?
+        },
         b(weight, &[n, k])?,
         out(output, &[rows, n])?,
     ];
     check(e, d, &args)?;
-    let (name, _, threads) = projection_grid(rows, n);
+    if head {
+        // The original wide projection also requires disjoint read views.
+        let [a, b, _] = args;
+        if a.range.0 < b.range.1 && b.range.0 < a.range.1 {
+            return Err(error("overlapping projection inputs"));
+        }
+        let pipe = pipeline(r, d, HEAD, 256, 0)?;
+        e.set_op_kind(crate::encoder::CapturedOpKind::Other);
+        encode(
+            e,
+            pipe,
+            &args,
+            &[rows as u32, n as u32, W as u32],
+            MTLSize::new(n.div_ceil(8) as u64, 1, 1),
+            256,
+        );
+        return Ok(());
+    }
+    if rows == 1 {
+        return project_rows(e, r, d, &[args]);
+    }
+    let (name, _, threads) = projection_grid(rows, n, k, bf16);
     project_part(e, pipeline(r, d, name, threads, 0)?, &args);
     e.memory_barrier();
     Ok(())
 }
 
-fn projection_grid(rows: usize, n: usize) -> (&'static str, usize, u64) {
-    // Keep the short sink and rank-64 grids wide. For wide matrices,
-    // share weights across eight rows unless four avoid padding a tile.
+fn projection_grid(rows: usize, n: usize, k: usize, bf16: bool) -> (&'static str, [usize; 2], u64) {
+    // Grid units are [rows, columns] per half SIMD. A full SIMD doing
+    // 4x6 covers two such units. The short gate dot favors 4x3.
     if n < 128 || rows < 4 {
-        (PROJECT1, 1, 256)
+        (if bf16 { PROJECT1_BF } else { PROJECT1 }, [1, 1], 256)
+    } else if rows >= 16 && k >= W {
+        (if bf16 { PROJECT4X6_BF } else { PROJECT4X6 }, [4, 3], 128)
+    } else if rows >= 16 {
+        (if bf16 { PROJECT4X3_BF } else { PROJECT4X3 }, [4, 3], 128)
     } else if rows < 8 || matches!(rows % 8, 1..=4) {
-        (PROJECT4, 4, 128)
+        (if bf16 { PROJECT4_BF } else { PROJECT4 }, [4, 1], 128)
     } else {
-        (PROJECT8, 8, 128)
+        (if bf16 { PROJECT8_BF } else { PROJECT8 }, [8, 1], 128)
     }
 }
 
@@ -462,10 +538,11 @@ fn project_part(e: &mut CommandEncoder, pipe: &metal::ComputePipelineState, args
     let rows = args[0].buf.shape()[0];
     let weight = args[1].buf.shape();
     let (n, k) = (weight[0], weight[1]);
-    let (_, tile, threads) = projection_grid(rows, n);
+    let (_, [tile, cols], threads) =
+        projection_grid(rows, n, k, args[0].buf.dtype() == DType::BF16);
     let dims = [rows as u32, n as u32, k as u32];
     let grid = MTLSize::new(
-        (n as u64 * 16).div_ceil(threads),
+        (n.div_ceil(cols) as u64 * 16).div_ceil(threads),
         rows.div_ceil(tile) as u64,
         1,
     );

@@ -163,6 +163,65 @@ fn previous_pass_bank_and_restored_local_stream_feed_distinct_gates() {
     }
 }
 
+// The gate writes BF16 directly. Compare the final F32 bits against
+// the same values explicitly widened before projection on every grid.
+#[test]
+fn gate_projection_matches_widened_inputs() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let (k, n) = (2304, 129);
+    let w = bf(&d, &[n, k], |i| ((i * 73 % 1327) as f32 - 663.) / 917.);
+    for rows in [1, 3, 4, 7, 8, 9, 127, 128] {
+        let x = bf(&d, &[rows, k], |i| ((i * 127 % 1031) as f32 - 515.) / 107.);
+        let wide = f(&d, &[rows, k], |i| bs(&x)[i].to_f32());
+        let y = f(&d, &[rows, n], |_| f32::NAN);
+        let want = f(&d, &[rows, n], |_| 0.);
+        let mut e = d.command_encoder().unwrap();
+        for (input, out) in [(&x, &y), (&wide, &want)] {
+            dispatch_ordered_projection(&mut e, &mut r, &d, input, &w, out).unwrap();
+        }
+        e.commit_and_wait().unwrap();
+        for (i, (a, b)) in fs(&y).iter().zip(fs(&want)).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "rows {rows}, element {i}");
+        }
+    }
+    for name in [
+        "inkling_state_project1_bf",
+        "inkling_state_project4_bf",
+        "inkling_state_project8_bf",
+        "inkling_state_project4x6_bf",
+    ] {
+        origin(&r, name);
+    }
+}
+
+// A native BF16 conversion may flush either operand. The tiny-input
+// replay must reread its original bits, including in a ragged tile.
+#[test]
+fn narrow_projection_lifts_tiny_operands_at_both_edges() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let (rows, n, k) = (17, 131, 2304);
+    let tiny = f32::from_bits(1 << 16);
+    let x = bf(&d, &[rows, k], |i| match i % k {
+        0 => tiny,
+        2303 => 512.,
+        _ => 0.,
+    });
+    let w = bf(&d, &[n, k], |i| match i % k {
+        0 => 256.,
+        2303 => -tiny,
+        _ => 0.,
+    });
+    let y = f(&d, &[rows, n], |_| f32::NAN);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_ordered_projection(&mut e, &mut r, &d, &x, &w, &y).unwrap();
+    e.commit_and_wait().unwrap();
+    for &value in fs(&y) {
+        assert_eq!(value.to_bits(), (-256. * tiny).to_bits());
+    }
+}
+
 // Preserve all four final partials, including the half SIMD adjacent to an
 // odd column and the last partially occupied token tile. Rounding-sensitive inputs
 // and alternating signs distinguish a sequential sum or SIMD tree from
@@ -173,11 +232,16 @@ fn ordered_projection_folds_and_ragged_tiles() {
     let mut r = KernelRegistry::new();
     for (rows, n, k, name) in [
         (1, 24, 2304, "inkling_state_project1"),
+        (1, 3073, 2304, "inkling_state_head"),
+        (2, 3074, 2304, "inkling_state_head"),
+        (3, 3075, 2304, "inkling_state_head"),
+        (4, 3076, 2304, "inkling_state_head"),
         (96, 64, 4608, "inkling_state_project1"),
         (4, 129, 2304, "inkling_state_project4"),
         (11, 131, 2304, "inkling_state_project4"),
-        (31, 137, 3072, "inkling_state_project8"),
-        (96, 257, 64, "inkling_state_project8"),
+        (15, 137, 3072, "inkling_state_project8"),
+        (31, 137, 3072, "inkling_state_project4x6"),
+        (96, 257, 64, "inkling_state_project4x3"),
     ] {
         let x = f(&d, &[rows, k], |i| ((i * 127 % 1031) as f32 - 515.) / 107.);
         let w = bf(&d, &[n, k], |i| ((i * 73 % 1327) as f32 - 663.) / 917.);

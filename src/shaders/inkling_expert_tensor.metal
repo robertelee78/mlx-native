@@ -49,9 +49,11 @@ kernel void inkling_expert_tensor_dot(
         const uint slot = tile.dst[min(r + j * 8, tile.count - 1)];
         base[j] = (p.slotted ? slot : slot / 8) * (p.k / 4) + pack;
     }
-    device const uchar *bank[4];
-    for (uint j = 0; j < 4; ++j)
-        bank[j] = ie_column<true>(p, weights, up, tile.bank, col + r + j * 8, p.k / 64 * 36);
+    // Cooperative B columns r + 8*j belong to the same lane. Feed them
+    // from adjacent physical columns 4*r + j so one uchar4 fetch serves
+    // all four. Undo this permutation before selecting the output scale.
+    device const uchar4 *bank = (device const uchar4 *)ie_column<true>(
+        p, weights, up, tile.bank, col + r * 4, p.k / 64 * 36);
 
     // Each K16 operand is an integer of magnitude <= 12*15 times its
     // block's power of two. Even the sum of absolute products fits in
@@ -63,26 +65,29 @@ kernel void inkling_expert_tensor_dot(
         float batch[16] = {};
         for (uint pos = start; pos < min(start + 6, p.k / 64); ++pos) {
             float stripe[16] = {};
-            // Reference: two input products, remaining FMAs in this
-            // 2048 chunk, seven folds, possible split add. Here: 4x6x6
-            // sums (3+5+5 roundings), then the two outer products. At
-            // most 58 roundings per term. One extra unit covers both
-            // gamma tails and downward rounding of the positive radius
-            // (<=144 FMAs plus the final products, all bounded normal).
+            // Ordered path per term: two input products, remaining FMAs
+            // in its 2048 chunk, seven folds and possible split add.
             const uint remain = min((pos / 32 + 1) * 32, p.k / 64) - pos;
-            const float scale = float(2 + remain + 7 + (p.k > 2048) + 15 + 1) * 0x1p-24f;
+            const uint reference = 2 + remain + 7 + (p.k > 2048);
 #pragma unroll
             for (uint h = 0; h < 4; ++h) {
+                // The first exact K16 sum adds to zero. The four terms
+                // therefore traverse 3, 3, 2, 1 rounded stripe additions.
+                const uint depth = 4 - max(1u, h);
+                const float scale = float(reference + depth + 1) * 0x1p-24f;
                 for (uint j = 0; j < 2; ++j) {
                     const half4 v = prepared[base[j] + pos * 16 + h * 4];
                     for (uint i = 0; i < 4; ++i) a[j * 4 + i] = v[i];
                 }
+                device const uchar4 *ptr = bank + pos * 36;
+                const uchar4 scales = ptr[h];
+                const uint off = 4 + h * 8 + pack * 2;
+                const uchar4 low = ptr[off], high = ptr[off + 1];
+                bad |= any(scales >= uchar4(127));
+                const half4 block_scale = as_type<half4>((ushort4(scales) & 127u) << 7u);
                 for (uint j = 0; j < 4; ++j) {
-                    device const uchar *ptr = bank[j] + pos * 144;
-                    const uchar s = ptr[4 * h];
-                    const uint off = 16 + h * 32 + pack * 8;
-                    const half2 lo = half2(ie_panel_pair(ptr[off], s, 1.f, bad));
-                    const half2 hi = half2(ie_panel_pair(ptr[off + 4], s, 1.f, bad));
+                    const half2 lo = as_type<half2>(ie_pair_bits[low[j]]) * block_scale[j];
+                    const half2 hi = as_type<half2>(ie_pair_bits[high[j]]) * block_scale[j];
                     b[j * 4] = lo.x;
                     b[j * 4 + 1] = lo.y;
                     b[j * 4 + 2] = hi.x;
@@ -99,15 +104,25 @@ kernel void inkling_expert_tensor_dot(
                 op.run(a, b, acc);
                 for (uint j = 0; j < 16; ++j) radius[j] = fma(float(acc[j]), scale, radius[j]);
             }
-            for (uint j = 0; j < 16; ++j) batch[j] += stripe[j];
+            // Later additions telescope: charge u times each rounded
+            // partial, not the uncancelled magnitude of all its inputs.
+            for (uint j = 0; j < 16; ++j) {
+                batch[j] += stripe[j];
+                radius[j] = fma(abs(batch[j]), 0x1p-24f, radius[j]);
+            }
         }
-        for (uint j = 0; j < 16; ++j) result[j] += batch[j];
+        for (uint j = 0; j < 16; ++j) {
+            result[j] += batch[j];
+            radius[j] = fma(abs(result[j]), 0x1p-24f, radius[j]);
+        }
     }
     if (simd_any(bad) && !lane) ie_error(status);
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         const auto index = acc.get_multidimensional_index(i);
         if (index[1] >= tile.count) continue;
-        const uint slot = tile.dst[index[1]], at = slot * p.n + col + index[0];
+        const uint slot = tile.dst[index[1]];
+        const uint channel = col + (index[0] & 7u) * 4 + index[0] / 8;
+        const uint at = slot * p.n + channel;
         const float factor = outer[p.slotted ? slot : slot / 8];
         const float sf = (p.split && (at & 1u)) ? up_factors[tile.bank] : factors[tile.bank];
         if (!ie_bounded(factor) || !ie_bounded(sf)) {
@@ -115,7 +130,13 @@ kernel void inkling_expert_tensor_dot(
             continue;
         }
         const float y = (result[i] * sf) * factor;
-        const float delta = (radius[i] * sf) * factor;
+        // Two outer products. For A = sum |x*w| before scaling, the
+        // extra u*A above covers all second-order terms: <=42 reference
+        // rounds, <=3 stripe rounds and <=189 rounds on a positive bound
+        // below 60*u*A cost <13000*u^2*A. Bounded factors keep even the
+        // smallest nonzero radius normal (at least 2^-92 after scaling).
+        const float bound = fma(abs(result[i]), 0x1p-23f, radius[i]);
+        const float delta = (bound * sf) * factor;
         // Only accept a strict interior interval. Include both ties in
         // repair, as well as zeros so cancellation preserves its sign.
         const uint center = (ie_mag(y) + 0x8000u) & 0xffff0000u;

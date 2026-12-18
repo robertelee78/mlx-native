@@ -48,11 +48,12 @@ inline device const uchar *ie_column(constant InkExpert &p, device const uchar *
            (phys * width + (p.split ? col / 2 : col)) * bytes;
 }
 
-// Power-of-two shift: encode E2M1 ×32 instead of ×2^-14, preserving signed zero.
-// The product with E4M3 ×2^-8 is an exact, normal half or zero.
+// Encode E2M1 ×256 so the product with E4M3 ×2^-8 needs no rescale.
+// Both the levels and every decoded pair fit exactly in half: nonzero
+// magnitudes are in [2^-10, 2688], with at most six significant bits.
 constexpr uint ie_level(uint c) {
     const uint m = c & 7u;
-    return ((c & 8u) << 12u) | (m == 0 ? 0u : m == 1 ? 0x4c00u : 0x4c00u + (m << 9u));
+    return ((c & 8u) << 12u) | (m == 0 ? 0u : m == 1 ? 0x5800u : 0x5800u + (m << 9u));
 }
 constexpr uint ie_levels(uint hi, uint lo) { return (ie_level(hi) << 16u) | ie_level(lo); }
 #define IE_FOUR(h, l) ie_levels(h, l), ie_levels(h, l+1), ie_levels(h, l+2), ie_levels(h, l+3)
@@ -66,17 +67,20 @@ static constant uint ie_pair_bits[256] = {
 #undef IE_ROW
 #undef IE_FOUR
 
-inline float2 ie_panel_pair(uchar byte, uchar scale, float outer, thread bool &bad) {
+inline half2 ie_panel_base(uchar byte, uchar scale, thread bool &bad) {
     bad |= scale >= 127;
     const half2 levels = as_type<half2>(ie_pair_bits[byte]);
     const half factor = as_type<half>(ushort((scale & 127u) << 7u));
-    return float2(levels * factor) * (outer * 8.0f);
+    return levels * factor;
 }
 
-// Sum of ceil(hits/16) <= (8*128 + 15*128)/16. The reverse lookup
-// lets the ordered repair pass work directly in sorted destination order.
+inline float2 ie_panel_pair(uchar byte, uchar scale, float outer, thread bool &bad) {
+    return float2(ie_panel_base(byte, scale, bad)) * outer;
+}
+
+// Sum of ceil(hits/16) <= (8*128 + 15*128)/16.
 struct InkPanelHits { uint bank, count, dst[16]; };
-struct InkPanelMap { uint size; InkPanelHits tiles[184]; uint owner[1024]; };
+struct InkPanelMap { uint size; InkPanelHits tiles[184]; };
 constant ushort ie_retry = 0x7fc1u;
 
 inline bool ie_bounded(float x) { return x >= 0x1p-24f && x <= 0x1p24f; }

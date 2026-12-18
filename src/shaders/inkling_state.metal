@@ -336,10 +336,10 @@ kernel void inkling_state_norm(
 
 struct InkProjection { uint rows, n, k; };
 
-// A half SIMD owns a column for R tokens. The four consecutive values
-// in each lane are independent strided accumulators. Folding across 8,
-// 4, 2 and 1 lanes therefore folds K distances 32, 16, 8 and 4, before
-// the prescribed left fold. Never let a masked lane skip a shuffle.
+// Each lane carries four terms in a half SIMD or two terms in a full
+// SIMD. The latter doubles column reuse at the same accumulator count.
+inline float2 ink_proj_input(float2 x) { return x; }
+inline float2 ink_proj_input(ushort2 x) { return as_type<float2>(uint2(x) << 16); }
 inline float4 ink_proj_input(float4 x) { return x; }
 inline float4 ink_proj_input(ushort4 x) { return as_type<float4>(uint4(x) << 16); }
 
@@ -367,59 +367,119 @@ inline float4 ink_project_mac(float4 x, float4 w, float4 acc) {
     return fma(x, w, acc);
 }
 
-template<uint R, typename Input>
+inline float2 ink_project_mac(float2 x, float2 w, float2 acc) {
+    return ink_project_mac(float4(x, 0, 0), float4(w, 0, 0), float4(acc, 0, 0)).xy;
+}
+
+// Fold K distances 32, 16, 8 and 4, then left-fold the four remaining
+// terms. All lanes, including masked tails, must participate in shuffles.
+inline float ink_project_fold(float4 t) {
+    t += simd_shuffle_xor(t, 8);
+    t += simd_shuffle_xor(t, 4);
+    t += simd_shuffle_xor(t, 2);
+    t += simd_shuffle_xor(t, 1);
+    return ((t.x + t.y) + t.z) + t.w;
+}
+inline float ink_project_fold(float2 t) {
+    t += simd_shuffle_xor(t, 16);
+    t += simd_shuffle_xor(t, 8);
+    t += simd_shuffle_xor(t, 4);
+    t += simd_shuffle_xor(t, 2);
+    const float2 other = simd_shuffle(t, 1);
+    return ((t.x + t.y) + other.x) + other.y;
+}
+
+template<uint R, uint C, int V, typename Input>
 inline void ink_project(constant InkProjection &p, device const Input *x,
-                        device const ushort4 *w, device float *out, uint2 pos, uint lane) {
-    const uint col = pos.x / 16, first = pos.y * R, sub = lane & 15;
-    const uint stride = p.k / 4;
-    const uint channel = min(col, p.n - 1);
-    float4 acc[R] = {};
-    // Accumulate a lane-local minimum while doing the normal FMAs. Both
-    // signs of zero map to 0x7fffffff; only nonzero subnormals trigger
-    // a replay. Keep the exceptional path out of the hot inner loop.
-    uint4 low = ~uint4(0u);
-    for (uint i = sub; i < stride; i += 16) {
-        const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
-        low = min(low, (as_type<uint4>(weight) - 1u) & 0x7fffffffu);
+                        device const vec<ushort, V> *w, device float *out, uint2 pos, uint lane) {
+    using Float = vec<float, V>;
+    using UInt = vec<uint, V>;
+    constexpr uint lanes = 64 / V;
+    const uint col = pos.x / lanes * C, first = pos.y * R, sub = lane % lanes;
+    const uint stride = p.k / V;
+    Float acc[R * C] = {};
+    // Multi-row tiles amortize a floating minimum. FTZ can only widen
+    // this screen: recheck all zeros by their bits before a replay.
+    UInt low = ~UInt(0u);
+    Float magnitude = 1.0f;
+    for (uint i = sub; i < stride; i += lanes) {
+        Float weight[C];
+        for (uint c = 0; c < C; ++c) {
+            const uint channel = min(col + c, p.n - 1);
+            // Only the BF16 4x6 tile converts both operands natively.
+            // On FTZ the minimum still triggers a reread of the raw bits.
+            const auto bits = w[channel * stride + i];
+            if constexpr (is_same_v<Input, ushort2>)
+                weight[c] = float2(as_type<bfloat2>(bits));
+            else
+                weight[c] = as_type<Float>(UInt(bits) << 16);
+            if (R == 1) low = min(low, (as_type<UInt>(weight[c]) - 1u) & 0x7fffffffu);
+            else magnitude = min(magnitude, abs(weight[c]));
+        }
         for (uint j = 0; j < R; ++j) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
-            const float4 v = ink_proj_input(x[row * stride + i]);
-            low = min(low, (as_type<uint4>(v) - 1u) & 0x7fffffffu);
-            acc[j] = fma(v, weight, acc[j]);
+            const Input input = x[row * stride + i];
+            Float v;
+            if constexpr (is_same_v<Input, ushort2>)
+                v = float2(as_type<bfloat2>(input));
+            else
+                v = ink_proj_input(input);
+            if (R == 1) low = min(low, (as_type<UInt>(v) - 1u) & 0x7fffffffu);
+            else magnitude = min(magnitude, abs(v));
+            for (uint c = 0; c < C; ++c)
+                acc[j*C+c] = fma(v, weight[c], acc[j*C+c]);
+        }
+    }
+    if (R > 1 && any(magnitude < 0x1p-126f)) {
+        for (uint i = sub; i < stride; i += lanes) {
+            for (uint c = 0; c < C; ++c) {
+                const uint channel = min(col + c, p.n - 1);
+                const UInt words = UInt(w[channel * stride + i]) << 16;
+                low = min(low, (words - 1u) & 0x7fffffffu);
+            }
+            for (uint j = 0; j < R; ++j) {
+                const uint row = min(first + j, p.rows - 1);
+                const Float v = ink_proj_input(x[row * stride + i]);
+                low = min(low, (as_type<UInt>(v) - 1u) & 0x7fffffffu);
+            }
         }
     }
     if (any(low < 0x7fffffu)) {
-        for (uint j = 0; j < R; ++j) {
+        for (uint j = 0; j < R; ++j) for (uint c = 0; c < C; ++c) {
             const uint row = R == 1 ? first : min(first + j, p.rows - 1);
-            float4 sum = 0;
-            for (uint i = sub; i < stride; i += 16) {
-                const float4 weight = as_type<float4>(uint4(w[channel * stride + i]) << 16);
+            const uint channel = min(col + c, p.n - 1);
+            Float sum = 0;
+            for (uint i = sub; i < stride; i += lanes) {
+                const Float weight = as_type<Float>(UInt(w[channel * stride + i]) << 16);
                 sum = ink_project_mac(ink_proj_input(x[row * stride + i]), weight, sum);
             }
-            acc[j] = sum;
+            acc[j*C+c] = sum;
         }
     }
-    for (uint j = 0; j < R; ++j) {
-        float4 t = acc[j];
-        t += simd_shuffle_xor(t, 8);
-        t += simd_shuffle_xor(t, 4);
-        t += simd_shuffle_xor(t, 2);
-        t += simd_shuffle_xor(t, 1);
-        if (!sub && col < p.n && first + j < p.rows)
-            out[(first + j) * p.n + col] = ((t.x + t.y) + t.z) + t.w;
+    for (uint j = 0; j < R; ++j) for (uint c = 0; c < C; ++c) {
+        const float result = ink_project_fold(acc[j*C+c]);
+        if (!sub && col + c < p.n && first + j < p.rows)
+            out[(first + j) * p.n + col + c] = result;
     }
 }
 
-#define INK_PROJECT(NAME, R, TYPE) \
+#define INK_PROJECT(NAME, R, C, TYPE, V) \
 kernel void NAME(constant InkProjection &p [[buffer(0)]], device const TYPE *x [[buffer(1)]], \
-                 device const ushort4 *w [[buffer(2)]], device float *out [[buffer(3)]], \
+                 device const vec<ushort, V> *w [[buffer(2)]], device float *out [[buffer(3)]], \
                  uint2 pos [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
-    ink_project<R>(p, x, w, out, pos, lane); \
+    ink_project<R, C, V>(p, x, w, out, pos, lane); \
 }
-INK_PROJECT(inkling_state_project1, 1, float4)
-INK_PROJECT(inkling_state_project1_bf, 1, ushort4)
-INK_PROJECT(inkling_state_project4, 4, float4)
-INK_PROJECT(inkling_state_project8, 8, float4)
+INK_PROJECT(inkling_state_project1, 1, 1, float4, 4)
+INK_PROJECT(inkling_state_project1_bf, 1, 1, ushort4, 4)
+INK_PROJECT(inkling_state_project4, 4, 1, float4, 4)
+INK_PROJECT(inkling_state_project4_bf, 4, 1, ushort4, 4)
+INK_PROJECT(inkling_state_project8, 8, 1, float4, 4)
+INK_PROJECT(inkling_state_project8_bf, 8, 1, ushort4, 4)
+INK_PROJECT(inkling_state_project4x3, 4, 3, float4, 4)
+INK_PROJECT(inkling_state_project4x3_bf, 4, 3, ushort4, 4)
+
+INK_PROJECT(inkling_state_project4x6, 4, 6, float2, 2)
+INK_PROJECT(inkling_state_project4x6_bf, 4, 6, ushort2, 2)
 
 // Nine chunks of 256. Each chunk has 16 ordered chains, one per thread.
 // Carry across chunks first, then fold the four vectors, then their lanes.
@@ -583,12 +643,13 @@ kernel void inkling_state_chain_scores(
         device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
         device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
         device const float *query [[buffer(6)]], device float2 *stats [[buffer(7)]],
-        uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint3 g [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
+        uint t [[thread_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
     if (g.x >= p.n || g.y >= p.rows || p.n > 5 || p.rows > 4) return;
-    device const float *v = ink_chain_plane(g.x, a, b, c, d, e);
+    device const float *v = ink_chain_plane(g.x, a, b, c, d, e) + 2304 * g.z;
     device const float *q = query + 2304 * g.y;
-    device float2 *dest = stats + g.y * p.n + g.x;
+    device float2 *dest = stats + (g.y * grid.z + g.z) * p.n + g.x;
     threadgroup float s[144];
     const float scale = ink_row_scale(v, s, t);
     if (p.rows == 1) {
@@ -610,9 +671,11 @@ kernel void inkling_state_chain_mix(
         device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
         device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
         device const float2 *stats [[buffer(6)]], device const uint *table [[buffer(7)]],
-        device float *dest [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+        device float *dest [[buffer(8)]], uint2 g [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
         uint t [[thread_index_in_threadgroup]]) {
-    if (row >= p.rows || p.n < 2 || p.n > 5 || p.rows > 4) return;
+    const uint row = g.x * grid.y + g.y;
+    if (g.x >= p.rows || p.n < 2 || p.n > 5 || p.rows > 4) return;
     threadgroup float coeff[5];
     device const float2 *st = stats + p.n * row;
     ink_ordered_weights(p.n, st, table, coeff, t);
@@ -620,7 +683,7 @@ kernel void inkling_state_chain_mix(
         const uint offset = (t / 16) * 256 + t % 16;
         float y[16] = {};
         for (uint j = 0; j < p.n; ++j) {
-            device const float *v = ink_chain_plane(j, a, b, c, d, e) + offset;
+            device const float *v = ink_chain_plane(j, a, b, c, d, e) + g.y * 2304 + offset;
             const float scale = st[j].x;
             for (uint k = 0; k < 16; ++k) y[k] = fma(coeff[j], v[16*k] * scale, y[k]);
         }
@@ -628,22 +691,20 @@ kernel void inkling_state_chain_mix(
     }
 }
 
+// Keep the 144 ordered square partials, but spread the final products
+// over the whole group. The paired gate normalization uses the same grid.
 kernel void inkling_state_chain_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const ushort *gamma [[buffer(2)]], device ushort *dest [[buffer(3)]],
-        uint t [[thread_index_in_threadgroup]]) {
-    if (rows != 1) return;
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
+    if (row >= rows) return;
+    x += row * 2304;
+    dest += row * 2304;
     threadgroup float s[144];
-    const uint offset = (t / 16) * 256 + t % 16;
-    float squares = 0, y[16] = {};
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        y[k] = x[offset + 16*k];
-        squares += y[k] * y[k];
-    }
-    const float scale = ink_ordered_scale(squares, s, t);
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        const uint i = offset + 16*k;
-        dest[i] = ink_gate_round(y[k], scale, gamma[i]);
+    const float scale = ink_row_scale(x, s, t);
+    for (uint i = t; i < 2304; i += size) {
+        dest[i] = ink_gate_round(x[i], scale, gamma[i]);
     }
 }
 
@@ -707,22 +768,89 @@ inline float ink_gate_add(float a, float b) {
     return as_type<float>((bits & 0x80000000u) | (((bits & 0x7fffffu) | 0x800000u) >> (33u - e)));
 }
 
+// A single SIMD owns one column. Lane i accumulates terms 2i and 2i+1
+// of the ordered reduction. Specialize K so the loads can overlap the FMAs.
+inline float2 ink_row_input(float2 x) { return x; }
+inline float2 ink_row_input(ushort2 x) { return as_type<float2>(uint2(x) << 16); }
+
+template<uint K, uint Rows = 1, bool Replay = true, typename Input>
+inline void ink_project_row(device const Input *x, device const ushort2 *weights,
+                            device float *out, uint n, uint tid, uint lane) {
+    const uint col = tid / 32;
+    if (col >= n) return;
+    device const ushort2 *w = weights + col * (K / 2);
+    float2 sum[Rows] = {};
+    uint2 low = ~uint2(0u);
+#pragma unroll
+    for (uint j = 0; j < K / 64; ++j) {
+        const uint i = lane + 32 * j;
+        const float2 b = ink_row_input(w[i]);
+        if (Replay) low = min(low, (as_type<uint2>(b) - 1u) & 0x7fffffffu);
+        for (uint r = 0; r < Rows; ++r) {
+            const float2 a = ink_row_input(x[r * (K / 2) + i]);
+            if (Replay) low = min(low, (as_type<uint2>(a) - 1u) & 0x7fffffffu);
+            sum[r] = fma(a, b, sum[r]);
+        }
+    }
+    for (uint r = 0; r < Rows; ++r) {
+        if (Replay && any(low < 0x7fffffu)) {
+            sum[r] = 0;
+            for (uint i = lane; i < K / 2; i += 32) {
+                const float2 a = ink_row_input(x[r * (K / 2) + i]);
+                sum[r] = ink_project_mac(a, ink_row_input(w[i]), sum[r]);
+            }
+        }
+        const float result = ink_project_fold(sum[r]);
+        if (!lane) out[r * n + col] = result;
+    }
+}
+
+kernel void inkling_state_gate_down(
+        constant uint &rows [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (rows == 1) ink_project_row<4608>(x, w, out, 64, tid, lane);
+}
+
+kernel void inkling_state_row_input(
+        constant InkProjection &p [[buffer(0)]], device const ushort2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ink_project_row<2304>(x, w, out, p.n, tid, lane);
+}
+
+kernel void inkling_state_row_output(
+        constant InkProjection &p [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ink_project_row<3072>(x, w, out, p.n, tid, lane);
+}
+
+// The vocabulary head previously used the generic F32 vector dot. Keep
+// its native FMA handling of subnormals, not attention's lifted replay.
+kernel void inkling_state_head(
+        constant InkProjection &p [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const ushort2 *w [[buffer(2)]], device float *out [[buffer(3)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    switch (p.rows) {
+        case 1: ink_project_row<2304, 1, false>(x, w, out, p.n, tid, lane); break;
+        case 2: ink_project_row<2304, 2, false>(x, w, out, p.n, tid, lane); break;
+        case 3: ink_project_row<2304, 3, false>(x, w, out, p.n, tid, lane); break;
+        case 4: ink_project_row<2304, 4, false>(x, w, out, p.n, tid, lane); break;
+    }
+}
+
 kernel void inkling_state_gate_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const float *msg [[buffer(2)]], device float *pair [[buffer(3)]],
-        uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+        uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
     if (g / 2 >= rows) return;
     threadgroup float s[144];
-    const uint offset = (t / 16) * 256 + t % 16;
     device const float *src = ((g & 1) ? msg : x) + (g / 2) * 2304;
-    float squares = 0, y[16] = {};
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        y[k] = src[offset + 16*k];
-        squares += y[k] * y[k];
-    }
-    const float scale = ink_ordered_scale(squares, s, t);
-    if (t < 144) for (uint k = 0; k < 16; ++k)
-        pair[g * 2304 + offset + 16*k] = ink_gate_mul(y[k], scale);
+    const float scale = ink_row_scale(src, s, t);
+    for (uint i = t; i < 2304; i += size)
+        pair[g * 2304 + i] = ink_gate_mul(src[i], scale);
 }
 
 inline float ink_gate_blend(float x, float msg, float forget, float gain, device const uint *table) {
@@ -737,37 +865,21 @@ inline ushort ink_gate_round(float y, float scale, ushort gamma) {
     return ushort((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
+// Spread both tanh gathers across the whole group. The RMS tree still
+// uses exactly 144 ordered partials, independent of the launch width.
 kernel void inkling_state_gate_finish(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const float *msg [[buffer(2)]], device const float *forget [[buffer(3)]],
         device const float *gain [[buffer(4)]], device const uint *table [[buffer(5)]],
         device const ushort *gamma [[buffer(6)]], device ushort *dest [[buffer(7)]],
-        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
     if (row >= rows) return;
-    threadgroup float s[144];
-    const uint offset = (t / 16) * 256 + t % 16;
-    float squares = 0, y[16] = {};
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        const uint i = row * 2304 + offset + 16*k;
-        y[k] = ink_gate_blend(x[i], msg[i], forget[i], gain[i], table);
-        squares += y[k] * y[k];
-    }
-    const float scale = ink_ordered_scale(squares, s, t);
-    if (t < 144) for (uint k = 0; k < 16; ++k) {
-        const uint i = offset + 16*k;
-        dest[row * 2304 + i] = ink_gate_round(y[k], scale, gamma[i]);
-    }
-}
-
-// A single live row needs more parallelism in the tanh and rounding stages.
-// The RMS tree still uses the same 144 ordered partials as a prompt tile.
-kernel void inkling_state_gate_wide(
-        constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
-        device const float *msg [[buffer(2)]], device const float *forget [[buffer(3)]],
-        device const float *gain [[buffer(4)]], device const uint *table [[buffer(5)]],
-        device const ushort *gamma [[buffer(6)]], device ushort *dest [[buffer(7)]],
-        uint t [[thread_index_in_threadgroup]], uint size [[threads_per_threadgroup]]) {
-    if (rows != 1) return;
+    x += row * 2304;
+    msg += row * 2304;
+    forget += row * 2304;
+    gain += row * 2304;
+    dest += row * 2304;
     threadgroup float s[144], y[2304];
     for (uint i = t; i < 2304; i += size)
         y[i] = ink_gate_blend(x[i], msg[i], forget[i], gain[i], table);

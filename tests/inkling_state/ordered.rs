@@ -86,6 +86,65 @@ fn grouped_projection_checks_all_views_before_writing() {
     assert_eq!(fs(&y), fs(&z));
 }
 
+#[test]
+fn decode_rows_keep_the_ordered_fold_and_replay_both_ends() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let tiny = f32::from_bits(0x0040_0000);
+    let large = 2f32.powi(100);
+    for k in [W, 3072] {
+        let input = |i: usize| match i {
+            0 => -tiny,
+            1 => large,
+            j if j == k - 2 => -large,
+            j if j == k - 1 => tiny,
+            _ => bf16::from_f32(((i * 73 % 101) as f32 - 50.) / 31.).to_f32(),
+        };
+        let x = if k == W {
+            bf(&d, &[1, k], input)
+        } else {
+            f(&d, &[1, k], input)
+        };
+        let w = bf(&d, &[7, k], |i| {
+            let (col, j) = (i / k, i % k);
+            if col < 4 {
+                if j != [0, 1, k - 2, k - 1][col] {
+                    -0.
+                } else if col == 0 || col == 3 {
+                    large
+                } else {
+                    tiny
+                }
+            } else if (2..k - 2).contains(&j) {
+                ((i * 37 % 137) as f32 - 68.) / 17.
+            } else {
+                0.
+            }
+        });
+        let y = f(&d, &[1, 7], |_| f32::NAN);
+        let z = f(&d, &[1, 7], |_| f32::NAN);
+        let other = if k == W {
+            bf(&d, &[1, 64], |_| 1.)
+        } else {
+            f(&d, &[1, 64], |_| 1.)
+        };
+        let short = bf(&d, &[1, 64], |_| 2.);
+        let dot = f(&d, &[1, 1], |_| f32::NAN);
+        let mut e = d.command_encoder().unwrap();
+        dispatch_ordered_projection(&mut e, &mut r, &d, &x, &w, &y).unwrap();
+        dispatch_row_group(&mut e, &mut r, &d, &[(&x, &w, &z), (&other, &short, &dot)]).unwrap();
+        e.commit_and_wait().unwrap();
+        let values: Vec<_> = (0..k).map(input).collect();
+        for (i, row) in bs(&w).chunks_exact(k).enumerate() {
+            let weights: Vec<_> = row.iter().map(|v| v.to_f32()).collect();
+            let expected = score(&values, &weights, 1.).to_bits();
+            assert_eq!(fs(&y)[i].to_bits(), expected, "single K={k} col={i}");
+            assert_eq!(fs(&z)[i].to_bits(), expected, "mixed K={k} col={i}");
+        }
+        assert_eq!(fs(&dot), &[128.]);
+    }
+}
+
 fn chain_reference(q: &[f32], planes: &[&MlxBuffer], sequential: bool) -> (Vec<f32>, Vec<f32>) {
     let mut stats = Vec::new();
     let mut scores = Vec::new();
@@ -159,6 +218,221 @@ fn subnormal_inputs_can_produce_normal_projections_and_norms() {
     let gain = scale(fs(&row));
     for (got, &input) in bs(&norm).iter().zip(fs(&row)) {
         assert_eq!(got.to_bits(), bf16::from_f32(input * gain).to_bits());
+    }
+}
+
+#[test]
+fn zeros_do_not_mask_subnormal_operands_in_partial_tiles() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let tiny = f32::from_bits(0x007f0000);
+    let large = 2f32.powi(30);
+    for k in [128, W] {
+        let n = 129;
+        let weight = bf(&d, &[n, k], |i| {
+            let col = i / k;
+            if i % k != col % k {
+                -0.
+            } else if col < 64 {
+                large
+            } else {
+                -tiny
+            }
+        });
+        for rows in [4, 7, 8, 9, 31, 96, 127, 128] {
+            let x = f(&d, &[rows, k], |i| {
+                let row = i / k;
+                let col = i % k;
+                if row % 2 == 0 {
+                    if col < 64 {
+                        tiny
+                    } else {
+                        -0.
+                    }
+                } else if col >= 64 {
+                    large
+                } else {
+                    0.
+                }
+            });
+            let narrow = bf(&d, &[rows, k], |i| fs(&x)[i]);
+            let y = buf(&d, DType::F32, &[rows, n]);
+            let z = buf(&d, DType::F32, &[rows, n]);
+            let mut e = d.command_encoder().unwrap();
+            dispatch_ordered_projection(&mut e, &mut r, &d, &narrow, &weight, &z).unwrap();
+            dispatch_ordered_projection(&mut e, &mut r, &d, &x, &weight, &y).unwrap();
+            e.commit_and_wait().unwrap();
+            for (i, &actual) in fs(&y).iter().enumerate() {
+                let row = i / n;
+                let col = i % n;
+                let at = col % k;
+                assert_eq!(
+                    fs(&z)[i].to_bits(),
+                    actual.to_bits(),
+                    "BF16 {rows}, {row}, {col}"
+                );
+                assert_eq!(
+                    actual,
+                    fs(&x)[row * k + at] * bs(&weight)[col * k + at].to_f32(),
+                    "{rows}, {row}, {col}"
+                );
+            }
+        }
+    }
+    origin(&r, "inkling_state_project4x3_bf");
+}
+
+#[test]
+fn independent_message_queries_share_only_the_read_only_bank() {
+    use mlx_native::ops::inkling_state::ordered::gate::Messages;
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let a = f(&d, &[1, W], |i| ((i * 23 % 163) as f32 - 80.) / 129.);
+    let b = f(&d, &[1, W], |i| ((i * 7 % 223) as f32 - 111.) / 137.);
+    let q: Vec<_> = (0..12)
+        .map(|j| {
+            f(&d, &[4, W], |i| {
+                (((i * 47 + j * 31) % 211) as f32 - 105.) / 119.
+            })
+        })
+        .collect();
+    let mut jobs: Vec<_> = q
+        .iter()
+        .map(|query| Messages {
+            query,
+            stats: buf(&d, DType::F32, &[4, 4]),
+            output: buf(&d, DType::F32, &[4, W]),
+        })
+        .collect();
+    let mut e = d.command_encoder().unwrap();
+    let alias = jobs[0]
+        .output
+        .slice_view(0, 16)
+        .with_shape(vec![4, 4])
+        .unwrap();
+    let last = std::mem::replace(&mut jobs[11].stats, alias);
+    e.start_capture();
+    assert!(ctl
+        .chain_messages(&mut e, &mut r, &d, [&a, &b], &jobs)
+        .is_err());
+    assert!(e.take_capture().unwrap().is_empty());
+    jobs[11].stats = last;
+    ctl.chain_messages(&mut e, &mut r, &d, [&a, &b], &jobs)
+        .unwrap();
+    e.commit_and_wait().unwrap();
+    for job in &jobs {
+        for (j, query) in fs(job.query).chunks_exact(W).enumerate() {
+            let (scores, mix) = chain_reference(query, &[&a, &b], true);
+            assert_eq!(&fs(&job.stats)[j * 4..(j + 1) * 4], scores);
+            assert_eq!(&fs(&job.output)[j * W..(j + 1) * W], mix);
+        }
+    }
+}
+
+#[test]
+fn prompt_chain_keeps_queries_contiguous_across_ragged_token_counts() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let gamma = bf(&d, &[W], |i| ((i * 13 % 53) as f32 - 23.) / 35.);
+    for (rows, queries, planes) in [(2, 1, 2), (7, 3, 4), (31, 1, 5), (127, 4, 2), (128, 3, 5)] {
+        let shape = [rows, W];
+        let bank: Vec<_> = (0..planes)
+            .map(|p| {
+                f(&d, &shape, |i| {
+                    ((i * 103 + p * 131) % 997) as f32 / 317. - 1.
+                })
+            })
+            .collect();
+        let inputs: Vec<_> = bank.iter().collect();
+        let shape_q = [queries, W];
+        let q = f(&d, if queries == 1 { &[W] } else { &shape_q }, |i| {
+            ((i * 47 % 211) as f32 - 105.) / 119.
+        });
+        let stats = buf(&d, DType::F32, &[queries * rows, planes * 2]);
+        let mix = buf(&d, DType::F32, &[queries * rows, W]);
+        let norm = buf(&d, DType::BF16, &shape);
+        let mut e = d.command_encoder().unwrap();
+        let short = buf(&d, DType::F32, &[queries, planes * 2]);
+        e.start_capture();
+        assert!(ctl
+            .chain_mix(&mut e, &mut r, &d, &inputs, &q, &short, &mix)
+            .is_err());
+        assert!(e.take_capture().unwrap().is_empty());
+        ctl.chain_mix(&mut e, &mut r, &d, &inputs, &q, &stats, &mix)
+            .unwrap();
+        let last = mix
+            .slice_view(((queries - 1) * rows * W * 4) as u64, rows * W)
+            .with_shape(shape.to_vec())
+            .unwrap();
+        ctl.chain_norm(&mut e, &mut r, &d, &last, &gamma, &norm)
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        for row in 0..rows {
+            let blocks: Vec<_> = bank
+                .iter()
+                .map(|p| {
+                    p.slice_view((row * W * 4) as u64, W)
+                        .with_shape(vec![1, W])
+                        .unwrap()
+                })
+                .collect();
+            let refs: Vec<_> = blocks.iter().collect();
+            for (i, query) in fs(&q).chunks_exact(W).enumerate() {
+                let (s, y) = chain_reference(query, &refs, queries > 1);
+                let j = i * rows + row;
+                assert_eq!(&fs(&stats)[j * planes * 2..][..planes * 2], s);
+                assert_eq!(&fs(&mix)[j * W..][..W], y);
+                if i + 1 == queries {
+                    let inv = scale(&y);
+                    for ((v, g), got) in y.iter().zip(bs(&gamma)).zip(&bs(&norm)[row * W..][..W]) {
+                        assert_eq!(
+                            got.to_bits(),
+                            bf16::from_f32(v * inv * g.to_f32()).to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn single_gate_down_replays_tiny_lanes_at_both_ends() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let tiny = f32::from_bits(0x0040_0000);
+    let x = f(&d, &[1, W], |i| if i == 0 { tiny } else { 2. });
+    let msg = f(&d, &[1, W], |i| if i == W - 1 { -tiny } else { 2. });
+    let gamma = bf(&d, &[W], |_| 1.);
+    let down = bf(&d, &[64, 2 * W], |i| {
+        let column = i / (2 * W);
+        let t = i % (2 * W);
+        if column % 2 == 0 && t == 0 || column % 2 == 1 && t == 2 * W - 1 {
+            2f32.powi(32)
+        } else {
+            -0.
+        }
+    });
+    let up = bf(&d, &[W, 64], |_| 1.);
+    let pair = buf(&d, DType::F32, &[1, 2 * W]);
+    let mid = buf(&d, DType::F32, &[1, 64]);
+    let forget = buf(&d, DType::F32, &[1, W]);
+    let gain = buf(&d, DType::F32, &[1, W]);
+    let result = buf(&d, DType::BF16, &[1, W]);
+    let mut e = d.command_encoder().unwrap();
+    ctl.tile(
+        &mut e, &mut r, &d, &x, &msg, &pair, &mid, &forget, &gain, &gamma, &down, &up, &up, &result,
+    )
+    .unwrap();
+    e.commit_and_wait().unwrap();
+    origin(&r, "inkling_state_gate_down");
+    let want = tiny * scale(fs(&x)) * 2f32.powi(32);
+    assert!(want.is_normal());
+    for (j, &actual) in fs(&mid).iter().enumerate() {
+        assert_eq!(actual, if j % 2 == 0 { want } else { -want });
     }
 }
 
@@ -264,7 +538,7 @@ fn ordered_chain_and_gates_preserve_both_contractions_and_round_once() {
         gain: buf(&d, DType::F32, &[1, W]),
         output: buf(&d, DType::BF16, &[1, W]),
     });
-    unavailable.register_source("inkling_state_gate_wide", "invalid Metal source");
+    unavailable.register_source("inkling_state_gate_finish", "invalid Metal source");
     e.start_capture();
     assert!(ctl.paths(&mut e, &mut unavailable, &d, &paths).is_err());
     assert!(ctl.paths(&mut e, &mut r, &d, &paths[..2]).is_err());

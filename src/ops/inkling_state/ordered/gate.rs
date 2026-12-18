@@ -5,11 +5,13 @@ use super::*;
 
 pub(in crate::ops::inkling_state) const PAIR: &str = "inkling_state_gate_pair";
 pub(in crate::ops::inkling_state) const FINISH: &str = "inkling_state_gate_finish";
-pub(in crate::ops::inkling_state) const WIDE: &str = "inkling_state_gate_wide";
+pub(in crate::ops::inkling_state) const DOWN: &str = "inkling_state_gate_down";
 pub(in crate::ops::inkling_state) const PACK: &str = "inkling_state_gate_norm";
 pub(in crate::ops::inkling_state) const CHAIN_SCORES: &str = "inkling_state_chain_scores";
 pub(in crate::ops::inkling_state) const CHAIN_MIX: &str = "inkling_state_chain_mix";
 pub(in crate::ops::inkling_state) const CHAIN_NORM: &str = "inkling_state_chain_norm";
+
+const NORM_THREADS: u64 = 512;
 
 // Below 2^-13 tanh(x) rounds to x; at and above 16 it rounds to one.
 // Store the first word and two bit planes of 31 successive increments.
@@ -21,6 +23,14 @@ const TANH_WORDS: usize = ((TANH_LAST - TANH_FIRST) / 32 * 3) as usize;
 pub struct Controller {
     pub depth: Depth,
     table: MlxBuffer,
+}
+
+/// Four message queries sharing a frozen two-plane bank. Statistics
+/// and output live in the receiving visit's own scratch until validation.
+pub struct Messages<'a> {
+    pub query: &'a MlxBuffer,
+    pub stats: MlxBuffer,
+    pub output: MlxBuffer,
 }
 
 /// A single-row instance of [`Controller::tile`]. Inputs and weights may
@@ -104,16 +114,22 @@ struct GatePipelines {
 }
 
 impl GatePipelines {
-    fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize, wide: bool) -> Result<Self> {
-        let down = pipeline(r, d, PROJECT1, 256, 0)?.clone();
-        let (name, _, threads) = projection_grid(rows, W);
-        let up = if name == PROJECT1 {
+    fn new(r: &mut KernelRegistry, d: &MlxDevice, rows: usize) -> Result<Self> {
+        let down = if rows == 1 {
+            pipeline(r, d, DOWN, 128, 0)?
+        } else {
+            pipeline(r, d, PROJECT1, 256, 0)?
+        }
+        .clone();
+        let (name, _, threads) = projection_grid(rows, W, 64, false);
+        let up = if rows != 1 && name == PROJECT1 {
             None
         } else {
             Some(pipeline(r, d, name, threads, 0)?.clone())
         };
-        let (name, threads) = if wide { (WIDE, 768) } else { (FINISH, THREADS) };
-        let finish = pipeline(r, d, name, threads, 0)?.clone();
+        // Short tiles need more parallel lanes per row for the tanh gathers.
+        let threads = if rows <= 32 { 768 } else { 256 };
+        let finish = pipeline(r, d, FINISH, threads, 0)?.clone();
         Ok(Self {
             down,
             up,
@@ -124,7 +140,12 @@ impl GatePipelines {
 
     fn encode(&self, e: &mut CommandEncoder, group: &[Bindings<'_>], table: Arg<'_>, rows: usize) {
         for &[_, _, pair, mid, _, _, _, down, ..] in group {
-            project_part(e, &self.down, &[pair.input(), down, mid]);
+            let args = [pair.input(), down, mid];
+            if rows == 1 {
+                encode_part(e, &self.down, &args, &1u32, MTLSize::new(16, 1, 1), 128);
+            } else {
+                project_part(e, &self.down, &args);
+            }
         }
         e.memory_barrier();
         let up = self.up.as_ref().unwrap_or(&self.down);
@@ -203,8 +224,8 @@ impl Controller {
         let args = group.as_flattened();
         check(e, d, args)?;
         check_more(e, d, &[table], args)?;
-        let gate = GatePipelines::new(r, d, rows, rows == 1)?;
-        let pack = pipeline(r, d, PACK, THREADS, 0)?;
+        let gate = GatePipelines::new(r, d, rows)?;
+        let pack = pipeline(r, d, PACK, NORM_THREADS, 0)?;
         for args in group {
             encode_part(
                 e,
@@ -212,7 +233,7 @@ impl Controller {
                 &args[..3],
                 &(rows as u32),
                 MTLSize::new(2 * rows as u64, 1, 1),
-                THREADS,
+                NORM_THREADS,
             );
         }
         e.memory_barrier();
@@ -268,10 +289,66 @@ impl Controller {
         self.run(e, r, d, &[args], rows)
     }
 
-    /// Mix 2..=5 separate F32 `[1,2304]` planes. A single `[2304]` query
+    /// Evaluate the independent message mixes in a submission window. All
+    /// F32 queries and outputs are [4,2304], statistics are [4,4]. Validate
+    /// across visits before writing any scratch. The bank is read-only.
+    pub fn chain_messages(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        bank: [&MlxBuffer; 2],
+        jobs: &[Messages<'_>],
+    ) -> Result<()> {
+        if !(1..=12).contains(&jobs.len()) {
+            return Err(error("expected one to twelve message sets"));
+        }
+        let a = f(bank[0], &[1, W])?;
+        let b = f(bank[1], &[1, W])?;
+        let table = arg(&self.depth.table, DType::U32, &[WORDS], false)?;
+        let mut args = [[a; 3]; 12];
+        let args = &mut args[..jobs.len()];
+        for (dst, j) in args.iter_mut().zip(jobs) {
+            *dst = [
+                f(j.query, &[4, W])?,
+                out(&j.stats, &[4, 4])?.aligned(8)?,
+                out(&j.output, &[4, W])?,
+            ];
+        }
+        check(e, d, args.as_flattened())?;
+        check_more(e, d, &[a, b, table], args.as_flattened())?;
+        let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
+        let scores = pipeline(r, d, CHAIN_SCORES, THREADS, 0)?;
+        let dims = [2u32, 4];
+        for &[q, st, _] in args.iter() {
+            encode_part(
+                e,
+                scores,
+                &[a, b, a, a, a, q, st],
+                &dims,
+                MTLSize::new(2, 4, 1),
+                THREADS,
+            );
+        }
+        e.memory_barrier();
+        for &[_, st, dst] in args.iter() {
+            encode_part(
+                e,
+                &mix,
+                &[a, b, a, a, a, st.input(), table, dst],
+                &dims,
+                MTLSize::new(4, 1, 1),
+                THREADS,
+            );
+        }
+        e.memory_barrier();
+        Ok(())
+    }
+
+    /// Mix 2..=5 separate F32 `[T,2304]` planes, 1..=128 tokens. A `[2304]` query
     /// contracts 64 ordered chains; 2..=4 queries `[M,2304]` each use the
-    /// sequential contraction. F32 stats `[M,2*planes]` require 8-byte
-    /// alignment; F32 destination `[M,2304]` is not yet normalized.
+    /// sequential contraction. F32 stats `[M*T,2*planes]` require 8-byte
+    /// alignment; F32 destination `[M*T,2304]` is query-major and unnormalized.
     #[allow(clippy::too_many_arguments)]
     pub fn chain_mix(
         &self,
@@ -293,15 +370,18 @@ impl Controller {
             _ => return Err(error("invalid chain query shape")),
         };
         // Unused Metal slots need valid read-only bindings, not extra planes.
-        let mut planes = [f(x[0], &[1, W])?; 5];
+        let &[rows @ 1..=128, W] = x[0].shape() else {
+            return Err(error("invalid chain token count"));
+        };
+        let mut planes = [f(x[0], &[rows, W])?; 5];
         for (slot, src) in planes[1..].iter_mut().zip(&x[1..]) {
-            *slot = f(src, &[1, W])?;
+            *slot = f(src, &[rows, W])?;
         }
         let [a, b, c, h, i] = planes;
         let q = f(query, query.shape())?;
-        let st = out(stats, &[m, n * 2])?.aligned(8)?;
+        let st = out(stats, &[m * rows, n * 2])?.aligned(8)?;
         let table = arg(&self.depth.table, DType::U32, &[WORDS], false)?;
-        let dst = out(dest, &[m, W])?;
+        let dst = out(dest, &[m * rows, W])?;
         check(e, d, &[a, b, c, h, i, q, st, table, dst])?;
         let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
         let dims = [n as u32, m as u32];
@@ -310,7 +390,7 @@ impl Controller {
             pipeline(r, d, CHAIN_SCORES, THREADS, 0)?,
             &[a, b, c, h, i, q, st],
             &dims,
-            MTLSize::new(n as u64, m as u64, 1),
+            MTLSize::new(n as u64, m as u64, rows as u64),
             THREADS,
         );
         encode(
@@ -318,13 +398,13 @@ impl Controller {
             &mix,
             &[a, b, c, h, i, st.input(), table, dst],
             &dims,
-            MTLSize::new(m as u64, 1, 1),
+            MTLSize::new(m as u64, rows as u64, 1),
             THREADS,
         );
         Ok(())
     }
 
-    /// Learned RMS on F32 `[1,2304]` with BF16 `[2304]` gamma to BF16 `[1,2304]`.
+    /// Learned RMS on 1..=128 F32 rows with BF16 `[2304]` gamma to BF16 rows.
     pub fn chain_norm(
         &self,
         e: &mut CommandEncoder,
@@ -334,15 +414,18 @@ impl Controller {
         gamma: &MlxBuffer,
         dest: &MlxBuffer,
     ) -> Result<()> {
-        let args = [f(x, &[1, W])?, b(gamma, &[W])?, bout(dest, &[1, W])?];
+        let &[rows @ 1..=128, W] = x.shape() else {
+            return Err(error("invalid norm token count"));
+        };
+        let args = [f(x, &[rows, W])?, b(gamma, &[W])?, bout(dest, &[rows, W])?];
         check(e, d, &args)?;
         encode(
             e,
-            pipeline(r, d, CHAIN_NORM, THREADS, 0)?,
+            pipeline(r, d, CHAIN_NORM, NORM_THREADS, 0)?,
             &args,
-            &1u32,
-            MTLSize::new(1, 1, 1),
-            THREADS,
+            &(rows as u32),
+            MTLSize::new(rows as u64, 1, 1),
+            NORM_THREADS,
         );
         Ok(())
     }
@@ -445,7 +528,7 @@ impl Work {
         args[0] = out(&self.raw, &[1, W])?;
         check(e, d, &args)?;
         check_more(e, d, &[bank, residual, query, stat, table, lut], &args)?;
-        let gate = GatePipelines::new(r, d, 1, false)?;
+        let gate = GatePipelines::new(r, d, 1)?;
         let pair = pipeline(r, d, PAIR, THREADS, 0)?.clone();
         let dims = [n as u32, 1];
         encode(

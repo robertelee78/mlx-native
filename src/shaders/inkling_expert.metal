@@ -58,9 +58,11 @@ inline float ie_sigmoid(float x) {
 // smaller than 2^57. Their products and all rounded partials are on the
 // 2^-126 lattice; even 2304 terms cannot overflow. Retry the entire
 // SIMD reduction for exceptional inputs, including nonzero subnormals.
-inline bool ie_router_normal(ushort bits) {
+// Encode [-56,56] as [0,112]. Unsigned wrap rejects smaller nonzero
+// magnitudes too. Zero of either sign is safe.
+inline uint ie_router_range(ushort bits) {
     const uint mag = bits & 0x7fffu;
-    return !mag || (mag >> 7) - 71u <= 112u;
+    return mag ? (mag >> 7) - 71u : 0u;
 }
 
 kernel void inkling_expert_router(
@@ -71,13 +73,15 @@ kernel void inkling_expert_router(
     if (g.x >= p.n || g.y >= p.rows) return;
     float sum = 0;
     if (ie_active(p, g.y)) {
-        bool retry = false;
+        uint range = 0;
+#pragma unroll(24)
         for (uint j = lane; j < p.k; j += 32) {
             const ushort a = x[g.y * p.k + j], b = router[g.x * p.k + j];
-            retry |= !ie_router_normal(a) || !ie_router_normal(b);
-            sum += ie_bf(a) * ie_bf(b);
+            range = max(range, max(ie_router_range(a), ie_router_range(b)));
+            // The product of two in-range BF16 values is exact in F32.
+            sum = fma(float(as_type<bfloat>(a)), float(as_type<bfloat>(b)), sum);
         }
-        if (simd_any(retry)) {
+        if (simd_any(range > 112u)) {
             sum = 0;
             for (uint j = lane; j < p.k; j += 32)
                 sum = ie_add(sum, ie_mul(ie_bf(x[g.y * p.k + j]), ie_bf(router[g.x * p.k + j])));
@@ -484,8 +488,6 @@ inline void ie_map(constant InkExpert &p, device atomic_uint *status,
         device const uint *ids, device Map &map, uint i, threadgroup InkRank &s) {
     for (uint id = 0; id < 128; ++id) s.rank[id][i] = 0;
     if (i < p.rows) {
-        if constexpr (Hits == 16)
-            for (uint j = 0; j < 8; ++j) map.owner[i * 8 + j] = p.experts;
         device const uint *row = ids + i * 8;
         for (uint j = 0; j < 8; ++j) {
             const uint id = row[j];
@@ -496,7 +498,6 @@ inline void ie_map(constant InkExpert &p, device atomic_uint *status,
             uint slot = 0;
             for (uint k = 0; k < 8; ++k) slot += uint(row[k] < id);
             s.rank[id][i] = uchar(slot + 1);
-            if constexpr (Hits == 16) map.owner[i * 8 + slot] = p.bank[id];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -610,54 +611,90 @@ kernel void inkling_expert_tensor_gather(
     const uint scale = scales[at / 16], shift = (at & 1u) * 4;
     const uint a = codes[at / 2] >> shift, b = codes[at / 2 + 4] >> shift;
     bool bad = false;
-    prepared[row * (p.k / 2) + j] = half2(ie_panel_pair((a & 15u) | (b << 4), scale, 1.f, bad));
+    prepared[row * (p.k / 2) + j] = ie_panel_base((a & 15u) | (b << 4), scale, bad);
     if (bad) ie_error(status);
 }
 
-// One SIMD owns eight adjacent outputs. The in-band retry code is a
-// non-finite BF16, impossible for a valid output. Read all flags before
-// writing; no compaction buffer, queue limit or host readback.
+// Independent columns share an activation load, not an accumulator. Each
+// has the same 2048-element split, left-to-right FMAs and final fold.
+template<uint First, uint Count, uint Columns>
+inline void ie_repair_chunk(device const half2 *input, device const uchar *thread *bank,
+        float factor, thread const float *sf, uint lane, thread bool &bad, thread float *result) {
+    float2 sum[Columns] = {};
+#pragma unroll 4
+    for (uint pos = First; pos < First + Count; ++pos) {
+        const float2 x = float2(input[pos * 32 + lane]) * factor;
+        for (uint j = 0; j < Columns; ++j) {
+            device const uchar *block = bank[j] + pos * 144;
+            const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf[j], bad);
+            sum[j] = fma(x, w, sum[j]);
+        }
+    }
+    for (uint j = 0; j < Columns; ++j) result[j] += ie_pair_sum(sum[j]);
+}
+
+template<uint Columns>
+inline void ie_repair_columns(constant InkExpert &p, device atomic_uint *status,
+        device const uchar *weights, device const uchar *up, device ushort *out,
+        device const half2 *input, float factor, float gate, float upper,
+        uint phys, uint base, uint lane, thread uint &flags) {
+    device const uchar *bank[Columns];
+    uint at[Columns];
+    float sf[Columns], result[Columns] = {};
+    bool bad = !ie_factor(factor);
+    for (uint j = 0; j < Columns; ++j) {
+        at[j] = base + ctz(flags);
+        flags &= flags - 1;
+        bank[j] = ie_column<true>(p, weights, up, phys, at[j] % p.n, p.k / 64 * 36);
+        sf[j] = (at[j] & 1u) ? upper : gate;
+        bad |= !ie_factor(sf[j]);
+    }
+    // Pairs are admitted only if both scales are bounded. Otherwise each
+    // column selects its own arithmetic, including a mixed gate/up pair.
+    if (Columns == 1 && (!ie_bounded(factor) || !ie_bounded(sf[0]))) {
+        result[0] = ie_unbounded_dot<true, true>(p.k, bank[0], sf[0], input, lane, bad, factor);
+    } else if (p.split) {
+        ie_repair_chunk<0, 32, Columns>(input, bank, factor, sf, lane, bad, result);
+        ie_repair_chunk<32, 4, Columns>(input, bank, factor, sf, lane, bad, result);
+    } else {
+        ie_repair_chunk<0, 18, Columns>(input, bank, factor, sf, lane, bad, result);
+    }
+    if (simd_any(bad) && !lane) ie_error(status);
+    if (!lane) for (uint j = 0; j < Columns; ++j) out[at[j]] = ie_round(result[j], status);
+}
+
+// Walk the same 16-hit tiles as the tensor producer. Adjacent SIMD groups
+// revisit the same bank and 32 columns for different hits. Each group owns
+// one row of that tile and reads all in-band retry flags before writing.
 kernel void inkling_expert_tensor_repair(
         constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
         device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
         device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
         device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
         device const InkPanelMap &map [[buffer(11)]], device const half2 *prepared [[buffer(12)]],
-        uint g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint base = (g / 32) * 8;
-    // A pipeline's SIMD group limit need not divide the repair grid.
-    if (base >= p.rows * p.slots * p.n) return;
-    const uint slot = base / p.n, phys = map.owner[slot];
-    if (phys >= p.experts) return; // invalid route already raised status
-    uint flags = simd_or(lane < 8 && out[base + lane] == ie_retry ? 1u << lane : 0u);
-    while (flags) {
-        const uint at = base + ctz(flags);
-        flags &= flags - 1;
-        const uint row = p.slotted ? slot : slot / 8;
-        device const uchar *bank = ie_column<true>(p, weights, up, phys, at % p.n, p.k / 64 * 36);
-        const float sf = (p.split && (at & 1u)) ? up_factors[phys] : factors[phys];
-        const float factor = outer[row];
-        device const half2 *input = prepared + row * (p.k / 2);
-        bool bad = !ie_factor(sf) || !ie_factor(factor);
-        float result = 0;
-        if (!ie_bounded(factor) || !ie_bounded(sf)) {
-            result = ie_unbounded_dot<true, true>(p.k, bank, sf, input, lane, bad, factor);
-        } else {
-            for (uint start = 0; start < p.k / 64; start += 32) {
-                float2 sum = 0;
-                for (uint pos = start; pos < min(start + 32, p.k / 64); ++pos) {
-                    const float2 x = float2(input[pos * 32 + lane]) * factor;
-                    device const uchar *block = bank + pos * 144;
-                    const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf, bad);
-                    sum = fma(x, w, sum);
-                }
-                result += ie_pair_sum(sum);
-            }
-        }
-        if (simd_any(bad) && !lane) ie_error(status);
-        if (!lane) out[at] = ie_round(result, status);
+        uint2 g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (g.y >= map.size) return;
+    device const InkPanelHits &tile = map.tiles[g.y];
+    const uint simd = g.x / 32, hit = simd % 16, col = (simd / 16) * 32;
+    if (hit >= tile.count || col >= p.n) return;
+    const uint slot = tile.dst[hit], phys = tile.bank;
+    const uint base = slot * p.n + col;
+    uint flags = simd_or(out[base + lane] == ie_retry ? 1u << lane : 0u);
+    if (!flags) return;
+    const uint row = p.slotted ? slot : slot / 8;
+    const float factor = outer[row], gate = factors[phys];
+    const float upper = p.split ? up_factors[phys] : gate;
+    device const half2 *input = prepared + row * (p.k / 2);
+    if (p.split && ie_bounded(factor) && ie_bounded(gate) && ie_bounded(upper)) {
+        while (popcount(flags) >= 2u)
+            ie_repair_columns<2>(p, status, weights, up, out, input, factor, gate, upper,
+                                 phys, base, lane, flags);
     }
+    while (flags)
+        ie_repair_columns<1>(p, status, weights, up, out, input, factor, gate, upper,
+                             phys, base, lane, flags);
 }
+
 // Fully ordered top-eight NV matvec. Stage adjacent pairs in the same
 // layout as the packed weight bytes. Each SIMD reuses one such pair
 // across eight columns; even the final SIMD must help stage the row.
@@ -841,12 +878,29 @@ IE_NV_GROUPED(inkling_expert_nvfp4_grouped, false)
 IE_NV_GROUPED(inkling_expert_panel_packed, true)
 #undef IE_NV_GROUPED
 
-// E4M3 values are exact half bit patterns after shifting the exponent bias.
-// Keep the scalar projection's normal lattice and retry rule for each tile.
-inline float ie_mx_normal(uint x, uint scale, thread bool &retry) {
-    retry |= (x & 127u) == 127u || scale - 80u > 94u;
-    const ushort b = ushort(((x & 127u) << 7u) | ((x & 128u) << 8u));
-    return float(as_type<half>(b)) * as_type<float>((scale + 8u) << 23u);
+// E4M3 is exact in F32. Share a single table across activations and
+// weights; E8M0 supplies a power of two. Both NaN codes are screened
+// below and never published from this fast path.
+constexpr float ie_mx_level(uint x) {
+    const uint e = (x >> 3) & 15u, m = x & 7u;
+    const float level = e ? float((8u + m) << e) * 0x1p-10f : float(m) * 0x1p-9f;
+    return (x & 128u) ? -level : level;
+}
+#define IE_MX4(i) ie_mx_level(i), ie_mx_level(i+1), ie_mx_level(i+2), ie_mx_level(i+3)
+#define IE_MX16(i) IE_MX4(i), IE_MX4(i+4), IE_MX4(i+8), IE_MX4(i+12)
+static constant float ie_mx_values[256] = {
+    IE_MX16(0),   IE_MX16(16),  IE_MX16(32),  IE_MX16(48),
+    IE_MX16(64),  IE_MX16(80),  IE_MX16(96),  IE_MX16(112),
+    IE_MX16(128), IE_MX16(144), IE_MX16(160), IE_MX16(176),
+    IE_MX16(192), IE_MX16(208), IE_MX16(224), IE_MX16(240)
+};
+#undef IE_MX16
+#undef IE_MX4
+
+inline float ie_mx_normal(uint x, uint scale, thread uint2 &limits) {
+    // Underflow of the unsigned difference also forces ordered replay.
+    limits = max(limits, uint2(x & 127u, scale - 80u));
+    return ie_mx_values[x] * as_type<float>(scale << 23u);
 }
 
 inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar *codes,
@@ -873,7 +927,7 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
         thread const uint *dst, thread const uint *offset,
         device const uchar *thread *bank, device const uchar *codes, device const uchar *scales,
         device ushort *out, uint2 g, uint lane) {
-    bool retry = false;
+    uint2 limits = 0;
     float result[4 * H] = {};
     for (uint base = 0; base < p.k / 32; base += 64) {
         float2 acc[4 * H] = {};
@@ -882,20 +936,20 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
             float2 weight[4];
             for (uint i = 0; i < 4; ++i) {
                 device const uchar *a = bank[i] + b * 33;
-                weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], retry),
-                                   ie_mx_normal(a[34 + lane], a[33], retry));
+                weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], limits),
+                                   ie_mx_normal(a[34 + lane], a[33], limits));
             }
             for (uint j = 0; j < H; ++j) {
                 const uint at = offset[j] + b * 32 + lane;
-                const float2 x = float2(ie_mx_normal(codes[at], scales[at / 32], retry),
-                                        ie_mx_normal(codes[at + 32], scales[at / 32 + 1], retry));
+                const float2 x = float2(ie_mx_normal(codes[at], scales[at / 32], limits),
+                                        ie_mx_normal(codes[at + 32], scales[at / 32 + 1], limits));
                 for (uint c = 0; c < 4; ++c)
                     acc[j * 4 + c] = fma(x, weight[c], acc[j * 4 + c]);
             }
         }
         for (uint i = 0; i < 4 * H; ++i) result[i] += ie_normal_sum(acc[i].x, acc[i].y);
     }
-    if (simd_any(retry)) {
+    if (simd_any(any(limits > uint2(126, 94)))) {
         bool bad = false;
         for (uint j = 0; j < H; ++j)
             for (uint c = 0; c < 4; ++c)
