@@ -2,49 +2,6 @@
 #include "inkling_expert.h"
 #endif
 
-// Float arithmetic can flush subnormal inputs or results even in precise
-// mode. Only the exceptional exponent range needs the exact significand
-// product. Round directly to binary32, including a carry out of bit 23.
-inline float ie_mul(float x, float y) {
-    const uint a = ie_mag(x), b = ie_mag(y), ea = a >> 23, eb = b >> 23;
-    if ((ea && eb && ea + eb >= 128) || ea == 255 || eb == 255) return x * y;
-    const uint sign = (as_type<uint>(x) ^ as_type<uint>(y)) & 0x80000000u;
-    if (!a || !b) return as_type<float>(sign);
-    const int power = int(max(ea, 1u) + max(eb, 1u)) - 300;
-    const ulong product = ulong((a & 0x7fffffu) | (ea ? 0x800000u : 0u)) *
-                                 ((b & 0x7fffffu) | (eb ? 0x800000u : 0u));
-    const uint high = uint(product >> 32);
-    const int lead = high ? 63 - int(clz(high)) : 31 - int(clz(uint(product)));
-    const int shift = max(lead - 23, -149 - power);
-    if (shift > 48) return as_type<float>(sign);
-    uint m = uint(product >> shift);
-    if (shift > 0) {
-        const ulong mid = 1ul << (shift - 1);
-        const ulong tail = product & ((mid << 1) - 1ul);
-        m += uint(tail > mid || (tail == mid && (m & 1u)));
-    }
-    const uint exponent = uint(max(0, power + lead + 126));
-    return as_type<float>(sign | ((exponent << 23) + m));
-}
-
-// When cancellation could produce a subnormal (or a subnormal addend
-// could affect rounding), sum in units 2^32 larger. A subnormal result is
-// already an integral number of binary32 minimum steps.
-inline float ie_lift(float v) {
-    const uint bits = as_type<uint>(v);
-    if (ie_mag(v) >= 0x800000u) return as_type<float>(bits + (32u << 23));
-    const float scaled = float(ie_mag(v)) * 0x1p-117f;
-    return as_type<float>(as_type<uint>(scaled) | (bits & 0x80000000u));
-}
-inline float ie_add(float a, float b) {
-    const uint magnitude = max(ie_mag(a), ie_mag(b));
-    if (magnitude >= (27u << 23) || magnitude == 0) return a + b;
-    const float lifted = ie_lift(a) + ie_lift(b);
-    const uint bits = as_type<uint>(lifted), e = ie_mag(lifted) >> 23;
-    if (e > 32) return as_type<float>(bits - (32u << 23));
-    if (!e) return lifted;
-    return as_type<float>((bits & 0x80000000u) | (((bits & 0x7fffffu) | 0x800000u) >> (33u - e)));
-}
 inline float ie_sum(float x) {
     for (ushort step = 16; step; step >>= 1)
         x = ie_add(x, simd_shuffle_xor(x, step));
@@ -154,17 +111,6 @@ inline uint ie_rank(device const uint *ids, uint lane, thread uint &id) {
     }
     return simd_any(lane < 8 && bad) ? 128u : rank;
 }
-inline float ie_e4(uint code) {
-    const uint e = (code & 127u) >> 3, m = code & 7u;
-    const uint magnitude = e ? ((e + 120u) << 23) | (m << 20)
-                             : as_type<uint>(float(m) * 0.001953125f);
-    return as_type<float>(magnitude | ((code & 128u) << 24));
-}
-inline float ie_nv_base(uint code, uint scale) {
-    constexpr float levels[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float value = (code & 8u) ? -levels[code & 7u] : levels[code & 7u];
-    return value * ie_e4(scale);
-}
 inline float ie_nv_normal(uint code, uint scale, float outer, thread bool &bad) {
     bad |= scale >= 127;
     // Shift E2M1 and E4M3 into the low exponent fields of binary16,
@@ -176,42 +122,11 @@ inline float ie_nv_normal(uint code, uint scale, float outer, thread bool &bad) 
     const float2 pair = float2(as_type<half2>(ushort2(level, block)));
     return (pair.x * pair.y) * (outer * 0x1p22f);
 }
-inline float ie_nv(uint code, uint scale, float outer, thread bool &bad) {
-    const float decoded = ie_mul(ie_nv_base(code, scale), outer);
-    bad |= scale >= 127 || !ie_finite(decoded);
-    return decoded;
-}
 inline float ie_mx(uint code, uint scale, thread bool &bad) {
     const float factor = as_type<float>(scale ? scale << 23 : 0x400000u);
     const float decoded = ie_mul(ie_e4(code), factor);
     bad |= scale == 255 || (code & 127u) == 127 || !ie_finite(decoded);
     return decoded;
-}
-
-// Fuse ordinary steps. If a nonzero product might consume or produce a
-// subnormal, or the running sum is subnormal, round the product separately
-// before adding. Cancellation can also flush a fused result to zero, so a
-// tiny result from a nonzero sum needs the same two-rounding path.
-inline float ie_ordered_mac(float x, float w, float sum) {
-    const uint a = ie_mag(x), b = ie_mag(w), c = ie_mag(sum);
-    const bool tiny_product = a && b &&
-        (min(a, b) < 0x800000u || (a >> 23) + (b >> 23) < 128u);
-    if (!tiny_product && (!c || c >= 0x800000u)) {
-        const float next = fma(x, w, sum);
-        if (!c || ie_mag(next) >= 0x800000u) return next;
-    }
-    return ie_add(sum, ie_mul(x, w));
-}
-
-// Only lane zero consumes the result. Keep the four surviving partials
-// intact while gathering them for the final left-to-right additions.
-inline float ie_ordered_sum(float lo, float hi) {
-    float x = ie_add(lo, hi);
-    for (ushort step = 16; step >= 4; step >>= 1)
-        x = ie_add(x, simd_shuffle_xor(x, step));
-    float sum = x;
-    for (ushort i = 1; i < 4; ++i) sum = ie_add(sum, simd_shuffle(x, i));
-    return sum;
 }
 
 // Bounded paths have a normal lattice even after cancellation. Keep
@@ -239,17 +154,6 @@ inline float2 ie_weight_pair(device const uchar *block, uint lane, float outer,
     const float2 levels = float2(as_type<half2>(bits));
     const float factor = float(as_type<half>(ushort((scale & 127u) << 7u)));
     return (levels * factor) * (outer * 0x1p22f);
-}
-
-inline float ie_pair_sum(float2 v) {
-    v += simd_shuffle_xor(v, 16);
-    v += simd_shuffle_xor(v, 8);
-    float s = v.x + v.y;
-    s += simd_shuffle_xor(s, 4);
-    const float a = simd_shuffle(s, 1);
-    const float b = simd_shuffle(s, 2);
-    const float c = simd_shuffle(s, 3);
-    return ((s + a) + b) + c;
 }
 
 // Load four adjacent output columns together for panel banks.
@@ -564,34 +468,6 @@ kernel void inkling_expert_nvfp4_gather(
     if (!g.x) ie_map<4>(p, status, ids, map, i, s);
 }
 
-// Outside the normal lattice, evaluate each dot in original K order,
-// including gradual underflow and cancellation at every fold.
-template<bool Panel, bool Factored = false, typename Pairs>
-inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
-        Pairs x, uint lane, thread bool &bad, float outer = 1.f) {
-    constexpr uint stride = Panel ? 4 : 1;
-    float result = 0;
-    for (uint base = 0; base < k; base += 2048) {
-        float lo = 0, hi = 0;
-        const uint end = min(base + 2048, k);
-        for (uint i = base + lane; i < end; i += 32) {
-            device const uchar *block = w + (i / 64) * 36 * stride;
-            const uint sub = ((i / 16) & 3u) * 8 + (i & 7u);
-            const uint code = block[(4 + sub) * stride] >> ((i & 8u) / 2);
-            const float weight = ie_nv(code, block[(sub / 8) * stride], factor, bad);
-            float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
-            if constexpr (Factored) {
-                value = ie_mul(value, outer);
-                bad |= !ie_finite(value);
-            }
-            if (i & 32u) hi = ie_ordered_mac(value, weight, hi);
-            else lo = ie_ordered_mac(value, weight, lo);
-        }
-        result = ie_add(result, ie_ordered_sum(lo, hi));
-    }
-    return result;
-}
-
 // Pair positions eight apart, just like the ordered panel. Keep the
 // common block scale, but defer the F32 row factor until the consumer.
 kernel void inkling_expert_tensor_gather(
@@ -613,86 +489,6 @@ kernel void inkling_expert_tensor_gather(
     bool bad = false;
     prepared[row * (p.k / 2) + j] = ie_panel_base((a & 15u) | (b << 4), scale, bad);
     if (bad) ie_error(status);
-}
-
-// Independent columns share an activation load, not an accumulator. Each
-// has the same 2048-element split, left-to-right FMAs and final fold.
-template<uint First, uint Count, uint Columns>
-inline void ie_repair_chunk(device const half2 *input, device const uchar *thread *bank,
-        float factor, thread const float *sf, uint lane, thread bool &bad, thread float *result) {
-    float2 sum[Columns] = {};
-#pragma unroll 4
-    for (uint pos = First; pos < First + Count; ++pos) {
-        const float2 x = float2(input[pos * 32 + lane]) * factor;
-        for (uint j = 0; j < Columns; ++j) {
-            device const uchar *block = bank[j] + pos * 144;
-            const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf[j], bad);
-            sum[j] = fma(x, w, sum[j]);
-        }
-    }
-    for (uint j = 0; j < Columns; ++j) result[j] += ie_pair_sum(sum[j]);
-}
-
-template<uint Columns>
-inline void ie_repair_columns(constant InkExpert &p, device atomic_uint *status,
-        device const uchar *weights, device const uchar *up, device ushort *out,
-        device const half2 *input, float factor, float gate, float upper,
-        uint phys, uint base, uint lane, thread uint &flags) {
-    device const uchar *bank[Columns];
-    uint at[Columns];
-    float sf[Columns], result[Columns] = {};
-    bool bad = !ie_factor(factor);
-    for (uint j = 0; j < Columns; ++j) {
-        at[j] = base + ctz(flags);
-        flags &= flags - 1;
-        bank[j] = ie_column<true>(p, weights, up, phys, at[j] % p.n, p.k / 64 * 36);
-        sf[j] = (at[j] & 1u) ? upper : gate;
-        bad |= !ie_factor(sf[j]);
-    }
-    // Pairs are admitted only if both scales are bounded. Otherwise each
-    // column selects its own arithmetic, including a mixed gate/up pair.
-    if (Columns == 1 && (!ie_bounded(factor) || !ie_bounded(sf[0]))) {
-        result[0] = ie_unbounded_dot<true, true>(p.k, bank[0], sf[0], input, lane, bad, factor);
-    } else if (p.split) {
-        ie_repair_chunk<0, 32, Columns>(input, bank, factor, sf, lane, bad, result);
-        ie_repair_chunk<32, 4, Columns>(input, bank, factor, sf, lane, bad, result);
-    } else {
-        ie_repair_chunk<0, 18, Columns>(input, bank, factor, sf, lane, bad, result);
-    }
-    if (simd_any(bad) && !lane) ie_error(status);
-    if (!lane) for (uint j = 0; j < Columns; ++j) out[at[j]] = ie_round(result[j], status);
-}
-
-// Walk the same 16-hit tiles as the tensor producer. Adjacent SIMD groups
-// revisit the same bank and 32 columns for different hits. Each group owns
-// one row of that tile and reads all in-band retry flags before writing.
-kernel void inkling_expert_tensor_repair(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
-        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
-        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
-        device const InkPanelMap &map [[buffer(11)]], device const half2 *prepared [[buffer(12)]],
-        uint2 g [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    if (g.y >= map.size) return;
-    device const InkPanelHits &tile = map.tiles[g.y];
-    const uint simd = g.x / 32, hit = simd % 16, col = (simd / 16) * 32;
-    if (hit >= tile.count || col >= p.n) return;
-    const uint slot = tile.dst[hit], phys = tile.bank;
-    const uint base = slot * p.n + col;
-    uint flags = simd_or(out[base + lane] == ie_retry ? 1u << lane : 0u);
-    if (!flags) return;
-    const uint row = p.slotted ? slot : slot / 8;
-    const float factor = outer[row], gate = factors[phys];
-    const float upper = p.split ? up_factors[phys] : gate;
-    device const half2 *input = prepared + row * (p.k / 2);
-    if (p.split && ie_bounded(factor) && ie_bounded(gate) && ie_bounded(upper)) {
-        while (popcount(flags) >= 2u)
-            ie_repair_columns<2>(p, status, weights, up, out, input, factor, gate, upper,
-                                 phys, base, lane, flags);
-    }
-    while (flags)
-        ie_repair_columns<1>(p, status, weights, up, out, input, factor, gate, upper,
-                             phys, base, lane, flags);
 }
 
 // Fully ordered top-eight NV matvec. Stage adjacent pairs in the same

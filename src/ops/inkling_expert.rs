@@ -33,7 +33,6 @@ const PANEL_MIXED: &str = "inkling_expert_panel_mixed";
 const PANEL_GROUPED: &str = "inkling_expert_panel_packed";
 const TILE_MAP: &str = "inkling_expert_tensor_gather";
 pub(crate) const TILE_DOT: &str = "inkling_expert_tensor_dot";
-const TILE_FIX: &str = "inkling_expert_tensor_repair";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ROWS4: &str = "inkling_expert_mxfp8_rows4";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
@@ -58,7 +57,6 @@ pub(crate) const KERNELS: &[&str] = &[
     PANEL_MIXED,
     PANEL_GROUPED,
     TILE_MAP,
-    TILE_FIX,
     NV_ORDERED_MM,
     MX_ROWS4,
     MX_ORDERED_MV,
@@ -319,12 +317,7 @@ fn encode_part(
                 )
                 .collect()
         };
-        let mut reads: Vec<_> = ranges(false);
-        if name == TILE_FIX {
-            // Repair reads the candidate's in-band flags before replacing them.
-            reads.push(args[8].unwrap().range);
-        }
-        e.set_pending_buffer_ranges(reads, ranges(true));
+        e.set_pending_buffer_ranges(ranges(false), ranges(true));
     }
     // The row-wise top-eight path shares an activation across four
     // SIMD groups of eight columns. The gather needs one thread per expert.
@@ -334,8 +327,11 @@ fn encode_part(
     } else if name == MX_ROWS4 {
         grid.width /= 4;
         1
-    } else if matches!(name, PANEL_GROUPED | TILE_FIX) {
-        // Width counts SIMDs: four-column panels or one 32-column repair row.
+    } else if name == TILE_DOT {
+        // One threadgroup per tile, with up to four SIMDs sharing repair.
+        4.min(pipeline.max_total_threads_per_threadgroup() / 32)
+    } else if name == PANEL_GROUPED {
+        // Width counts four-column panels.
         let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(groups);
         groups
@@ -797,7 +793,6 @@ impl Batch {
                 )?
             {
                 checked_pipeline(r, d, TILE_DOT)?;
-                checked_pipeline(r, d, TILE_FIX)?;
                 encode(e, r, d, TILE_MAP, &p, status, &args, grid)?;
                 map.write = false;
                 args[9] = Some(map);
@@ -805,7 +800,7 @@ impl Batch {
                     plane.write = false;
                 }
                 let tiles = (rows * 8 + 15 * 128) / 16;
-                encode(
+                return encode(
                     e,
                     r,
                     d,
@@ -814,16 +809,6 @@ impl Batch {
                     status,
                     &args,
                     MTLSize::new((n / 32) as u64, tiles as u64, 1),
-                )?;
-                return encode(
-                    e,
-                    r,
-                    d,
-                    TILE_FIX,
-                    &p,
-                    status,
-                    &args,
-                    MTLSize::new((n / 32 * 16) as u64, tiles as u64, 1),
                 );
             }
             // Resolve the consumer before encoding any scratch writes. The
