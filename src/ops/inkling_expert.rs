@@ -39,6 +39,8 @@ const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
 const NV_GATHER: &str = "inkling_expert_nvfp4_gather";
 const MX_GATHER: &str = "inkling_expert_mxfp8_gather";
+const MX_STAGE: &str = "inkling_expert_mxfp8_stage";
+const MX_PREPARED: &str = "inkling_expert_mxfp8_prepared";
 const MX_GROUPED: &str = "inkling_expert_mxfp8_grouped";
 const NV_GROUPED: &str = "inkling_expert_nvfp4_grouped";
 const SWIGLU: &str = "inkling_expert_swiglu";
@@ -64,7 +66,9 @@ pub(crate) const KERNELS: &[&str] = &[
     NV_GATHER,
     NV_GROUPED,
     MX_GATHER,
+    MX_STAGE,
     MX_GROUPED,
+    MX_PREPARED,
     SWIGLU,
     REDUCE,
 ];
@@ -93,7 +97,8 @@ pub struct Activation<'a> {
 pub struct GroupedScratch<'a> {
     /// U32[MAP_WORDS] scratch for tile and sorted slot routing.
     pub map: &'a MlxBuffer,
-    /// NV only: F32[R*8,1152] scratch for paired activations. MX uses no plane.
+    /// F32[R*8,1152] activation scratch, required for NV pairs. For MX,
+    /// supply it to stage decoded rows once, or omit it to decode inline.
     pub pairs: Option<&'a MlxBuffer>,
 }
 
@@ -233,7 +238,7 @@ fn checked_pipeline<'a>(
 ) -> Result<&'a metal::ComputePipelineState> {
     let metal = d.metal_device();
     let pipeline = r.get_pipeline(name, metal)?;
-    let min_threads = if matches!(name, NV_GATHER | MX_GATHER | TILE_MAP) {
+    let min_threads = if matches!(name, NV_GATHER | MX_GATHER | MX_STAGE | TILE_MAP) {
         128
     } else {
         32
@@ -322,7 +327,7 @@ fn encode_part(
     // The row-wise top-eight path shares an activation across four
     // SIMD groups of eight columns. The gather needs one thread per expert.
     let mut grid = grid;
-    let groups = if matches!(name, NV_GATHER | MX_GATHER | TILE_MAP) {
+    let groups = if matches!(name, NV_GATHER | MX_GATHER | MX_STAGE | TILE_MAP) {
         4
     } else if name == MX_ROWS4 {
         grid.width /= 4;
@@ -754,7 +759,7 @@ impl Batch {
             None,
         ];
         if let Some(scratch) = grouped {
-            if nv != scratch.pairs.is_some()
+            if nv && scratch.pairs.is_none()
                 || matches!(projection, Projection::Linear(_))
                 || rows > 128
                 || self.valid.iter().sum::<u32>() != self.rows
@@ -775,6 +780,11 @@ impl Batch {
                 (
                     NV_GATHER,
                     MTLSize::new(k.div_ceil(256) as u64, (1 + a) as u64, 1),
+                )
+            } else if pairs.is_some() {
+                (
+                    MX_STAGE,
+                    MTLSize::new(k.div_ceil(128) as u64, (1 + a) as u64, 1),
                 )
             } else {
                 (MX_GATHER, MTLSize::new(1, 1, 1))
@@ -817,6 +827,8 @@ impl Batch {
                 PANEL_GROUPED
             } else if nv {
                 NV_GROUPED
+            } else if pairs.is_some() {
+                MX_PREPARED
             } else {
                 MX_GROUPED
             };

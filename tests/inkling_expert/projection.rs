@@ -481,9 +481,15 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
     const ROWS: usize = 10;
     let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
     let pairs = alloc(&d, DType::F32, &[ROWS * 8, N / 2]);
-    for (nv, k, split) in [true, false]
+    for (nv, stage, k, split) in [(true, true), (false, false), (false, true)]
         .into_iter()
-        .flat_map(|nv| [(nv, N, true), (nv, N, false), (nv, N / 2, false)])
+        .flat_map(|(nv, stage)| {
+            [
+                (nv, stage, N, true),
+                (nv, stage, N, false),
+                (nv, stage, N / 2, false),
+            ]
+        })
     {
         let mut case = Case::new(&d, nv, k, split, 5, &[5, 5], 8);
         // Omit one of nine experts per row. Hit counts 9, 8, 7, 6 and 10
@@ -509,6 +515,19 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             }
             case.scales.as_mut_slice::<u8>().unwrap()[..row.scales.len()]
                 .copy_from_slice(&row.scales);
+        }
+        if !nv {
+            // Exercise both inclusive fast-path endpoints, their neighbors,
+            // and the highest finite scale in both broadcast and slotted data.
+            for (i, scale) in [(1, 79), (2, 80), (3, 174), (4, 175), (5, 254)] {
+                let row = &mut case.inputs[i];
+                row.scales[0] = scale;
+                row.codes[..32].fill(0x80);
+                row.codes[0] = 1;
+                case.scales.as_mut_slice::<u8>().unwrap()[i * (k / 32)] = scale;
+                case.codes.as_mut_slice::<u8>().unwrap()[i * k..i * k + 32]
+                    .copy_from_slice(&row.codes[..32]);
+            }
         }
         // Row eight is in the two-hit tails for every ten-hit expert, but
         // not the six-hit expert's two-hit tail (rows four and five).
@@ -550,7 +569,7 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
                 &c.status,
                 GroupedScratch {
                     map: &map,
-                    pairs: nv.then_some(&pairs),
+                    pairs: stage.then_some(&pairs),
                 },
             )
         };
@@ -565,6 +584,9 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
         if nv {
             origin(&r, "inkling_expert_nvfp4_gather");
             origin(&r, "inkling_expert_nvfp4_grouped");
+        } else if stage {
+            origin(&r, "inkling_expert_mxfp8_stage");
+            origin(&r, "inkling_expert_mxfp8_prepared");
         } else {
             origin(&r, "inkling_expert_mxfp8_gather");
             origin(&r, "inkling_expert_mxfp8_grouped");
@@ -578,6 +600,18 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             e.commit_and_wait().unwrap();
             assert_ne!(u(&case.status)[0], 0, "accepted invalid MX exponent");
             case.scales.as_mut_slice::<u8>().unwrap()[0] = prev;
+            // A NaN in the last staged block must also take ordered replay.
+            let last = case.codes.as_slice::<u8>().unwrap().len() - 1;
+            let prev = case.codes.as_slice::<u8>().unwrap()[last];
+            for code in [0x7f, 0xff] {
+                case.codes.as_mut_slice::<u8>().unwrap()[last] = code;
+                case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+                let mut e = d.command_encoder().unwrap();
+                project(&case, case.batch, &mut r, &mut e).unwrap();
+                e.commit_and_wait().unwrap();
+                assert_ne!(u(&case.status)[0], 0, "accepted invalid MX code");
+            }
+            case.codes.as_mut_slice::<u8>().unwrap()[last] = prev;
         }
         // A malformed expert cannot index the bank or produce a clean status.
         let original = u(&case.ids)[0];
