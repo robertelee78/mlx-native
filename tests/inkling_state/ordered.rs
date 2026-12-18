@@ -491,9 +491,21 @@ fn ordered_chain_and_gates_preserve_both_contractions_and_round_once() {
         .unwrap();
     let mut unavailable = KernelRegistry::new();
     unavailable.register_source("inkling_state_chain_mix", "invalid Metal source");
+    unavailable.register_source("inkling_state_chain_fold", "invalid Metal source");
     e.start_capture();
     assert!(ctl
         .chain_mix(&mut e, &mut unavailable, &d, &planes, &q, &stats, &x)
+        .is_err());
+    assert!(ctl
+        .chain_mix(
+            &mut e,
+            &mut unavailable,
+            &d,
+            &planes[3..],
+            &qs,
+            &multi,
+            &messages
+        )
         .is_err());
     assert!(ctl
         .chain_mix(&mut e, &mut r, &d, &planes, &q, &odd, &x)
@@ -820,5 +832,32 @@ fn ordered_depth_carries_and_learned_rounding() {
                 );
             }
         }
+    }
+}
+#[test]
+fn single_query_checks_all_source_counts_before_normalization() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let ctl = Controller::new(&d).unwrap();
+    let rows: Vec<_> = (0..5)
+        .map(|j| {
+            f(&d, &[1, W], |i| {
+                ((i * (j + 7) + j * 53) % 479) as f32 / 239. - 1.
+            })
+        })
+        .collect();
+    let q = f(&d, &[W], |i| ((i * 43 + 1) % 307) as f32 / 127. - 1.);
+    for n in 2..=5 {
+        let planes: Vec<_> = rows[..n].iter().collect();
+        let stats = buf(&d, DType::F32, &[1, n * 2]);
+        let out = buf(&d, DType::F32, &[1, W]);
+        let (expected, mixed) = chain_reference(fs(&q), &planes, false);
+        let mut e = d.command_encoder().unwrap();
+        ctl.chain_mix(&mut e, &mut r, &d, &planes, &q, &stats, &out)
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        origin(&r, "inkling_state_chain_fold");
+        assert_eq!(fs(&stats), expected);
+        assert_eq!(fs(&out), mixed);
     }
 }

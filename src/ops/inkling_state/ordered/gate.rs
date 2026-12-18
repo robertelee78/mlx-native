@@ -9,6 +9,7 @@ pub(in crate::ops::inkling_state) const DOWN: &str = "inkling_state_gate_down";
 pub(in crate::ops::inkling_state) const PACK: &str = "inkling_state_gate_norm";
 pub(in crate::ops::inkling_state) const CHAIN_SCORES: &str = "inkling_state_chain_scores";
 pub(in crate::ops::inkling_state) const CHAIN_MIX: &str = "inkling_state_chain_mix";
+pub(in crate::ops::inkling_state) const CHAIN_FOLD: &str = "inkling_state_chain_fold";
 pub(in crate::ops::inkling_state) const CHAIN_NORM: &str = "inkling_state_chain_norm";
 
 const NORM_THREADS: u64 = 512;
@@ -383,8 +384,25 @@ impl Controller {
         let table = arg(&self.depth.table, DType::U32, &[WORDS], false)?;
         let dst = out(dest, &[m * rows, W])?;
         check(e, d, &[a, b, c, h, i, q, st, table, dst])?;
-        let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
         let dims = [n as u32, m as u32];
+        if m == 1 && rows == 1 {
+            // Five SIMD groups per source. On narrower devices keep the
+            // original per-source grid, including its exact contraction.
+            let threads = 160 * n as u64;
+            let fold = pipeline(r, d, CHAIN_FOLD, 32, 0)?;
+            if threads <= fold.max_total_threads_per_threadgroup() {
+                encode(
+                    e,
+                    fold,
+                    &[a, b, c, h, i, q, st, table, dst],
+                    &dims,
+                    MTLSize::new(1, 1, 1),
+                    threads,
+                );
+                return Ok(());
+            }
+        }
+        let mix = pipeline(r, d, CHAIN_MIX, THREADS, 0)?.clone();
         encode(
             e,
             pipeline(r, d, CHAIN_SCORES, THREADS, 0)?,

@@ -72,6 +72,7 @@ pub(crate) const KERNELS: &[&str] = &[
     ordered::gate::PACK,
     ordered::gate::CHAIN_SCORES,
     ordered::gate::CHAIN_MIX,
+    ordered::gate::CHAIN_FOLD,
     ordered::gate::CHAIN_NORM,
 ];
 pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_state.metal");
