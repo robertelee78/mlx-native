@@ -11,6 +11,8 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const SPLIT: &str = "deepseek41_decode_split";
 const REGION: &str = "deepseek41_decode_region";
+const BANK_SPLIT: &str = "deepseek41_decode_bank_split";
+const BANK_REGION: &str = "deepseek41_decode_bank_region";
 const MERGE: &str = "deepseek41_decode_merge";
 const DRAFT: &str = "deepseek41_decode_dspark";
 pub const DEEPSEEK41_DECODE_KERNELS: [&str; 3] = [SPLIT, MERGE, DRAFT];
@@ -18,8 +20,10 @@ pub static DEEPSEEK41_DECODE_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_decode.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    registry.register_source(REGION, DEEPSEEK41_DECODE_SHADER_SOURCE);
-    for name in DEEPSEEK41_DECODE_KERNELS {
+    for name in DEEPSEEK41_DECODE_KERNELS
+        .into_iter()
+        .chain([REGION, BANK_SPLIT, BANK_REGION])
+    {
         registry.register_source(name, DEEPSEEK41_DECODE_SHADER_SOURCE);
     }
 }
@@ -82,6 +86,7 @@ fn ranges(
     output: &MlxBuffer,
     indices: Option<Range>,
     scratch: Option<Range>,
+    donor: Option<Range>,
 ) -> Result<Ranges> {
     let shape = [1, rows, 64, 512];
     let r = Ranges {
@@ -99,6 +104,7 @@ fn ranges(
         if reads
             .iter()
             .chain(indices.iter())
+            .chain(donor.iter())
             .chain(writes[..i].iter().flatten())
             .any(|&(a, b)| lo < b && a < hi)
         {
@@ -140,6 +146,35 @@ pub fn dispatch_deepseek41_decode(
     logical_k: u32,
     policy: DeepSeek41DecodePolicy,
 ) -> Result<()> {
+    dispatch_deepseek41_decode_with_bank(
+        encoder, registry, device, q, slab, window, sinks, top_k, phases, scratch, invalid, output,
+        p, logical_k, policy, None,
+    )
+}
+
+/// Like [`dispatch_deepseek41_decode`], with optional always-visible post-RoPE
+/// BF16 `[1, D/ratio, 512]` keys/values. D is an even donor length in 2..=128.
+/// The bank follows all real picks under the same sink and normalization.
+/// It does not contribute to positions, the real K, or the replay floor.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_decode_with_bank(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    slab: &MlxBuffer,
+    window: &MlxBuffer,
+    sinks: &MlxBuffer,
+    top_k: Option<&MlxBuffer>,
+    phases: &MlxBuffer,
+    scratch: &MlxBuffer,
+    invalid: &MlxBuffer,
+    output: &MlxBuffer,
+    p: &DeepSeek41AttentionParams,
+    logical_k: u32,
+    policy: DeepSeek41DecodePolicy,
+    bank: Option<&MlxBuffer>,
+) -> Result<()> {
     let rows = q.shape().get(1).copied().unwrap_or(0);
     let capacity = slab.shape().get(1).copied().unwrap_or(0);
     let region = rows > 6;
@@ -180,6 +215,7 @@ pub fn dispatch_deepseek41_decode(
     let ids = top_k
         .map(|b| validate(b, DType::I32, &[1, rows, 512], false))
         .transpose()?;
+    let (bank_rows, donor) = super::deepseek41_attention::donor(bank, p.ratio)?;
     let work = validate(scratch, DType::F32, &[rows, 64, 8, 514], true)?;
     let r = ranges(
         rows,
@@ -193,20 +229,22 @@ pub fn dispatch_deepseek41_decode(
         output,
         ids,
         Some(work),
+        donor,
     )?;
     let (kernel, threads, groups) = if region {
-        (REGION, 256, 64)
+        (if bank.is_some() { BANK_REGION } else { REGION }, 256, 64)
     } else {
-        (SPLIT, 128, 4)
+        (if bank.is_some() { BANK_SPLIT } else { SPLIT }, 128, 4)
     };
     let split = pipeline(registry, device, kernel, threads)?.clone();
     let merge = pipeline(registry, device, MERGE, 256)?;
     // The split count uses the full window; each row's actual width sets
     // the cut points inside the shader, including during initial fill.
+    let columns = 128 + logical_k + bank_rows;
     let splits = if region {
-        ((128 + logical_k) / 160).max(1)
+        (columns / 160).max(1)
     } else {
-        (128 + logical_k).div_ceil(32).min(8)
+        columns.div_ceil(32).min(8)
     };
     let params = [
         p.start_pos,
@@ -221,6 +259,7 @@ pub fn dispatch_deepseek41_decode(
     encoder.set_op_kind(CapturedOpKind::Sdpa);
     if encoder.is_capturing() {
         let mut reads = vec![r.q, r.cache, r.incoming, ids.unwrap_or(r.sinks)];
+        reads.extend(donor);
         if region && ids.is_some() {
             reads.push(r.sinks);
         }
@@ -234,10 +273,18 @@ pub fn dispatch_deepseek41_decode(
         (4, KernelArg::Buffer(top_k.unwrap_or(sinks))),
         (5, KernelArg::Buffer(scratch)),
         (6, KernelArg::Buffer(sinks)),
+        (7, KernelArg::Buffer(bank.unwrap_or(slab))),
+        (8, KernelArg::Bytes(as_bytes(&bank_rows))),
     ];
     encoder.encode_threadgroups_with_args(
         &split,
-        if region { &args } else { &args[..6] },
+        if bank.is_some() {
+            &args
+        } else if region {
+            &args[..7]
+        } else {
+            &args[..6]
+        },
         MTLSize::new(groups, rows as u64, splits as u64),
         MTLSize::new(threads, 1, 1),
     );
@@ -291,7 +338,7 @@ pub fn dispatch_deepseek41_dspark_decode(
         return Err(error("requires a 2- or 5-row block in position range"));
     }
     let r = ranges(
-        rows, 128, q, ring, block, sinks, phases, invalid, output, None, None,
+        rows, 128, q, ring, block, sinks, phases, invalid, output, None, None, None,
     )?;
     let pass = pipeline(registry, device, DRAFT, 256)?;
     let params = [start_pos, rows as u32];

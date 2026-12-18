@@ -20,12 +20,26 @@ const FLASH64: &str = "deepseek41_prefill_flash64";
 const GATHER: &str = "deepseek41_prefill_gather";
 const WIDE: &str = "deepseek41_prefill_wide";
 
+const BANK_FLASH: &str = "deepseek41_prefill_bank_flash";
+const BANK_FLASH16: &str = "deepseek41_prefill_bank_flash16";
+const BANK_FLASH64: &str = "deepseek41_prefill_bank_flash64";
+const BANK_GATHER: &str = "deepseek41_prefill_bank_gather";
+const BANK_WIDE: &str = "deepseek41_prefill_bank_wide";
+
 pub const DEEPSEEK41_PREFILL_KERNELS: [&str; 3] = [FLASH, GATHER, WIDE];
 pub static DEEPSEEK41_PREFILL_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_prefill.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_PREFILL_KERNELS.into_iter().chain([FLASH16, FLASH64]) {
+    for name in DEEPSEEK41_PREFILL_KERNELS.into_iter().chain([
+        FLASH16,
+        FLASH64,
+        BANK_FLASH,
+        BANK_FLASH16,
+        BANK_FLASH64,
+        BANK_GATHER,
+        BANK_WIDE,
+    ]) {
         registry.register_source(name, DEEPSEEK41_PREFILL_SHADER_SOURCE);
     }
 }
@@ -82,6 +96,49 @@ pub fn dispatch_deepseek41_prefill(
     logical_k: u32,
     route: DeepSeek41PrefillRoute,
 ) -> Result<()> {
+    dispatch_deepseek41_prefill_with_bank(
+        encoder,
+        registry,
+        device,
+        q,
+        slab,
+        window,
+        sinks,
+        top_k,
+        phases,
+        invalid,
+        output,
+        p,
+        replay_floor,
+        logical_k,
+        route,
+        None,
+    )
+}
+
+/// Like [`dispatch_deepseek41_prefill`], with optional always-visible post-RoPE
+/// BF16 `[1, D/ratio, 512]` keys/values. D is an even donor length in 2..=128.
+/// The bank follows all real picks under the same sink and normalization.
+/// It does not contribute to positions, the real K, or the replay floor.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_prefill_with_bank(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    slab: &MlxBuffer,
+    window: &MlxBuffer,
+    sinks: &MlxBuffer,
+    top_k: Option<&MlxBuffer>,
+    phases: &MlxBuffer,
+    invalid: &MlxBuffer,
+    output: &MlxBuffer,
+    p: &DeepSeek41AttentionParams,
+    replay_floor: u32,
+    logical_k: u32,
+    route: DeepSeek41PrefillRoute,
+    bank: Option<&MlxBuffer>,
+) -> Result<()> {
     use DeepSeek41PrefillRoute::*;
     let [1, rows, HEADS, DIM] = *q.shape() else {
         return Err(error("expected [1, rows, 64, 512] queries"));
@@ -128,6 +185,7 @@ pub fn dispatch_deepseek41_prefill(
     if (logical_k % 64 != 0) != (route == Wide) || (route == Wide && span > 1024 - logical_k) {
         return Err(error("route cannot serve this K or span width"));
     }
+    let (bank_rows, donor) = super::deepseek41_attention::donor(bank, p.ratio)?;
     let query = validate(q, DType::BF16, q.shape(), false)?;
     let cache = validate(slab, DType::BF16, slab.shape(), false)?;
     let incoming = validate(window, DType::BF16, &[1, rows, DIM], false)?;
@@ -147,14 +205,26 @@ pub fn dispatch_deepseek41_prefill(
         if reads
             .iter()
             .chain(&indices)
+            .chain(&donor)
             .chain(&writes[..i])
             .any(|&(x, y)| a < y && x < b)
         {
             return Err(error("writable buffer aliases another argument"));
         }
     }
+    let (flash, flash16, flash64, gather, wide) = if bank.is_some() {
+        (
+            BANK_FLASH,
+            BANK_FLASH16,
+            BANK_FLASH64,
+            BANK_GATHER,
+            BANK_WIDE,
+        )
+    } else {
+        (FLASH, FLASH16, FLASH64, GATHER, WIDE)
+    };
     let name = match route {
-        FlashGrouped if rows == 256 && logical_k == TOP_K => FLASH64,
+        FlashGrouped if rows == 256 && logical_k == TOP_K => flash64,
         // A merged grid keeps the 256-row reduction only when every
         // constituent span, including the first, sees the full pick width.
         FlashGrouped
@@ -165,21 +235,21 @@ pub fn dispatch_deepseek41_prefill(
                 && p.start_pos + 256 >= p.ratio * TOP_K
                 && device.name() == "Apple M5 Ultra" =>
         {
-            FLASH64
+            flash64
         }
-        FlashGrouped => FLASH,
-        GatherGrouped | Gather => GATHER,
-        Wide => WIDE,
+        FlashGrouped => flash,
+        GatherGrouped | Gather => gather,
+        Wide => wide,
     };
     let metal = device.metal_device();
     let pipeline = registry.get_pipeline(name, metal)?;
-    let (pipeline, threads) = if name == FLASH64 {
+    let (pipeline, threads) = if name == flash64 {
         if pipeline.max_total_threads_per_threadgroup() >= 4 * THREADS
             && pipeline.static_threadgroup_memory_length() <= metal.max_threadgroup_memory_length()
         {
             (pipeline, 4 * THREADS)
         } else {
-            (registry.get_pipeline(FLASH16, metal)?, THREADS)
+            (registry.get_pipeline(flash16, metal)?, THREADS)
         }
     } else {
         (pipeline, THREADS)
@@ -205,22 +275,26 @@ pub fn dispatch_deepseek41_prefill(
     if encoder.is_capturing() {
         let mut inputs = reads.to_vec();
         inputs.extend(indices);
+        inputs.extend(donor);
         inputs.push(flag);
         encoder.set_pending_buffer_ranges(inputs, writes.to_vec());
     }
+    let args = [
+        (0, KernelArg::Bytes(as_bytes(&params))),
+        (1, KernelArg::Buffer(slab)),
+        (2, KernelArg::Buffer(window)),
+        (3, KernelArg::Buffer(top_k.unwrap_or(sinks))),
+        (4, KernelArg::Buffer(q)),
+        (5, KernelArg::Buffer(sinks)),
+        (6, KernelArg::Buffer(phases)),
+        (7, KernelArg::Buffer(invalid)),
+        (8, KernelArg::Buffer(output)),
+        (9, KernelArg::Buffer(bank.unwrap_or(slab))),
+        (10, KernelArg::Bytes(as_bytes(&bank_rows))),
+    ];
     encoder.encode_threadgroups_with_args(
         pipeline,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&params))),
-            (1, KernelArg::Buffer(slab)),
-            (2, KernelArg::Buffer(window)),
-            (3, KernelArg::Buffer(top_k.unwrap_or(sinks))),
-            (4, KernelArg::Buffer(q)),
-            (5, KernelArg::Buffer(sinks)),
-            (6, KernelArg::Buffer(phases)),
-            (7, KernelArg::Buffer(invalid)),
-            (8, KernelArg::Buffer(output)),
-        ],
+        if bank.is_some() { &args } else { &args[..9] },
         MTLSize::new((HEADS / 16) as u64 * THREADS / threads, rows as u64, 1),
         MTLSize::new(threads, 1, 1),
     );
