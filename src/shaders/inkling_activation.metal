@@ -99,25 +99,40 @@ struct InkTrial {
 
 // Eight lanes own one block. Each starts with a consecutive pair. The XOR
 // exchanges then reproduce the adjacent-pair 8 -> 4 -> 2 -> 1 MAE tree.
+template<bool NORMAL>
 inline InkTrial ia_trial(uint2 raw, uint peak, uint encoder, uint decoder, uint outer, float reciprocal) {
     constexpr float levels[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     InkTrial t;
-    t.scale = ia_e4(ia_mul(peak, as_type<uint>(as_type<float>(encoder) * reciprocal)));
+    const float block_encoder = as_type<float>(encoder) * reciprocal;
+    t.scale = ia_e4(NORMAL ? as_type<uint>(as_type<float>(peak) * block_encoder)
+                           : ia_mul(peak, as_type<uint>(block_encoder)));
     const uint scale = ia_decode4(t.scale);
-    t.inverse = ia_div(ia_mul(scale, decoder));
+    t.inverse = ia_div(NORMAL ? as_type<uint>(as_type<float>(scale) * as_type<float>(decoder))
+                              : ia_mul(scale, decoder));
     t.packed = 0;
     uint2 errors;
     for (uint i = 0; i < 2; ++i) {
         const uint x = raw[i] & 0x7fffffffu;
-        const uint code = ia_e2(ia_mul(x, t.inverse));
+        const uint code = ia_e2(NORMAL ? as_type<uint>(as_type<float>(x) * as_type<float>(t.inverse))
+                                      : ia_mul(x, t.inverse));
         t.packed |= (code | ((raw[i] >> 28) & 8u)) << (4 * i);
-        const uint y = ia_mul(as_type<uint>(levels[code] * as_type<float>(scale)), outer);
+        const float base = levels[code] * as_type<float>(scale);
+        const uint y = NORMAL ? as_type<uint>(base * as_type<float>(outer))
+                              : ia_mul(as_type<uint>(base), outer);
         t.reconstructed[i] = y | (raw[i] & 0x80000000u);
-        errors[i] = ia_error(y, x, true);
+        errors[i] = NORMAL ? as_type<uint>(fabs(as_type<float>(y) - as_type<float>(x)))
+                           : ia_error(y, x, true);
     }
-    t.error = ia_error(errors.x, errors.y);
-    for (ushort step = 1; step < 8; step *= 2)
-        t.error = ia_error(t.error, simd_shuffle_xor(t.error, step));
+    if (NORMAL) {
+        float error = as_type<float>(errors.x) + as_type<float>(errors.y);
+        for (ushort step = 1; step < 8; step *= 2)
+            error += simd_shuffle_xor(error, step);
+        t.error = as_type<uint>(error);
+    } else {
+        t.error = ia_error(errors.x, errors.y);
+        for (ushort step = 1; step < 8; step *= 2)
+            t.error = ia_error(t.error, simd_shuffle_xor(t.error, step));
+    }
     return t;
 }
 
@@ -156,8 +171,21 @@ inline void ia_nv(constant InkActivation &p, device const ushort *input,
         const uint2 raw = uint2(row[i], row[i + 1]) << 16;
         uint m = max(raw.x & 0x7fffffffu, raw.y & 0x7fffffffu);
         for (ushort step = 1; step < 8; step *= 2) m = max(m, simd_shuffle_xor(m, step));
-        const InkTrial six = ia_trial(raw, m, encoder, decoder, factor, as_type<float>(0x3e2aaaabu)); // RN(1/6)
-        const InkTrial four = ia_trial(raw, m, encoder, decoder, factor, 1.0f / 4.0f);
+        // Row peak and nonzero operands in [2^-45,2^45]: a nonzero scale
+        // is at least 2^-9, so reconstruction is zero or >= 2^-66. Even a
+        // one-ULP difference then stays normal. Keep the same reciprocal,
+        // midpoint and MAE order; replay exceptional SIMD groups together.
+        constexpr uint low = (127u - 45u) << 23, high = (127u + 45u) << 23;
+        const uint2 mag = raw & 0x7fffffffu;
+        const bool ordinary = a >= low && a <= high && all((mag == 0u) | (mag >= low));
+        InkTrial six, four;
+        if (simd_all(ordinary)) {
+            six = ia_trial<true>(raw, m, encoder, decoder, factor, as_type<float>(0x3e2aaaabu));
+            four = ia_trial<true>(raw, m, encoder, decoder, factor, 0.25f);
+        } else {
+            six = ia_trial<false>(raw, m, encoder, decoder, factor, as_type<float>(0x3e2aaaabu));
+            four = ia_trial<false>(raw, m, encoder, decoder, factor, 0.25f);
+        }
         const bool use4 = four.error < six.error;
         const InkTrial best = use4 ? four : six;
         const uint j = base + i;

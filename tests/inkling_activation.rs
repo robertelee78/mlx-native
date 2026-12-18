@@ -183,6 +183,11 @@ fn edge_rows(nv: bool) -> Vec<f32> {
         rows.extend([1., 0.75].repeat(8));
         rows.extend([260., 0.5, -0.25, 0.125].repeat(4));
         rows.extend([wide(0x7f7f), -wide(0x7f7f)].repeat(8));
+        // Ordinary NV trial bounds and their immediate BF16 neighbors.
+        for bits in [0x28ff, 0x2900, 0x2901, 0x55ff, 0x5600, 0x5601] {
+            let x = wide(bits);
+            rows.extend([x, -x, 0., -0.].repeat(4));
+        }
     } else {
         // Unit exponent, every adjacent E4M3 midpoint and both signs.
         let level = |code: usize| {
@@ -227,6 +232,14 @@ fn isolated_rounding_decisions_and_full_width_planes() {
                 full[0] = 1.015625;
                 full[16] = wide(0x3702);
                 full[17] = wide(0x3582);
+                // One SIMD contains a tiny nonzero operand, while the next
+                // has a zero block scale at the largest ordinary row peak.
+                let row = &mut full[k..2 * k];
+                row[0] = wide(0x5600);
+                row[63] = -wide(0x28ff);
+                row[64] = wide(0x2900);
+                row[65] = -0.;
+                row[66] = -wide(0x2901);
             }
             let batch = Batch::new((n / slots) as u32, &[(n / slots) as u32]).unwrap();
             let c = Case::new(&d, &full, k, nv, false);
