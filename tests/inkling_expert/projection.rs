@@ -667,7 +667,6 @@ fn cancellation_above_midpoint(c: &mut Case) {
 #[test]
 fn grouped_panel_filter_matches_ordered_boundaries() {
     let d = MlxDevice::new().unwrap();
-    let mut r = KernelRegistry::new();
     let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
     for rows in [96, 127, 128] {
         let pairs = alloc(&d, DType::F32, &[rows * 8, N / 2]);
@@ -680,7 +679,16 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
             // Force the up column alone through gradual underflow. The gate
             // must still use its normal fold on the same hit and stripe.
             if let Some(up) = &mut c.up {
-                tiny_first_factor(up);
+                if rows == 128 {
+                    // A shared read-only scale plane is legal. Keep the two
+                    // independent packed weight planes and the CPU oracle.
+                    up.factors = c.first.factors.clone();
+                    for (row, gate) in up.source.iter_mut().zip(&c.first.source) {
+                        row.factor = gate.factor;
+                    }
+                } else {
+                    tiny_first_factor(up);
+                }
             }
             let factors = c.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap();
             for (i, factor) in [
@@ -730,11 +738,15 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
                     .unwrap();
                 e.commit_and_wait().unwrap();
             };
+            // A probed tensor pipeline can be cached even if the device
+            // cannot run this grid. Only the selected gather is encoded.
+            let mut r = KernelRegistry::new();
             run(&c, &mut r);
-            if r.pipeline_identity("inkling_expert_tensor_dot").is_ok() {
+            if r.pipeline_identity("inkling_expert_tensor_gather").is_ok() {
+                origin(&r, "inkling_expert_tensor_gather");
                 origin(&r, "inkling_expert_tensor_dot");
-                origin(&r, "inkling_expert_tensor_repair");
             } else {
+                origin(&r, "inkling_expert_nvfp4_gather");
                 origin(&r, "inkling_expert_panel_packed");
             }
             c.check_values("grouped panel filter", true);
@@ -745,6 +757,17 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
                 run(&c, &mut portable);
                 origin(&portable, "inkling_expert_panel_packed");
                 c.check_values("portable panel fallback", true);
+            }
+            if rows == 127 {
+                let last = rows * 8 - 1;
+                let original = u(&c.ids)[last];
+                for id in [u(&c.ids)[last - 1], 128, 82] {
+                    c.ids.as_mut_slice::<u32>().unwrap()[last] = id;
+                    run(&c, &mut r);
+                    assert_ne!(u(&c.status)[0], 0, "accepted invalid tail route {id}");
+                    c.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+                }
+                c.ids.as_mut_slice::<u32>().unwrap()[last] = original;
             }
             let last = c.scales.as_mut_slice::<u8>().unwrap().last_mut().unwrap();
             *last = 127;

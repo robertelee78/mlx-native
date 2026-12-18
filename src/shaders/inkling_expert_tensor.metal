@@ -1,4 +1,4 @@
-// Metal 4 only. Portable gather and ordered retry live in inkling_expert.metal.
+// Metal 4 only. Portable gather and non-tensor projection live in inkling_expert.metal.
 #ifndef MLX_INKLING_EXPERT_H
 #include "inkling_expert.h"
 #endif
@@ -7,16 +7,10 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-kernel void inkling_expert_tensor_dot(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
-        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
-        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
-        device const InkPanelMap &map [[buffer(11)]], device const half4 *prepared [[buffer(12)]],
-        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    if (g.y >= map.size) return;
-    device const InkPanelHits &tile = map.tiles[g.y];
-    const uint col = g.x * 32;
+inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
+        device const float *outer, device const uchar *weights, device const float *factors,
+        device const uchar *up, device const float *up_factors, device ushort *out,
+        device const InkPanelHits &tile, device const half4 *prepared, uint col, uint lane) {
     const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
     const uint pack = (lane & 1) | ((lane >> 2) & 2);
     constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
@@ -143,5 +137,101 @@ kernel void inkling_expert_tensor_dot(
         const bool retry = !center || abs(y) - delta <= as_type<float>(center - 0x8000u)
                                    || abs(y) + delta >= as_type<float>(center + 0x8000u);
         out[at] = retry ? ie_retry : ie_round(y, status);
+    }
+}
+
+// Independent columns share an activation load, not an accumulator. Each
+// has the same 2048-element split, left-to-right FMAs and final fold.
+template<uint First, uint Count, uint Columns>
+inline void ie_repair_chunk(device const half2 *input, device const uchar *thread *bank,
+        float factor, thread const float *sf, uint lane, thread bool &bad, thread float *result) {
+    float2 sum[Columns] = {};
+#pragma unroll 4
+    for (uint pos = First; pos < First + Count; ++pos) {
+        const float2 x = float2(input[pos * 32 + lane]) * factor;
+        for (uint j = 0; j < Columns; ++j) {
+            device const uchar *block = bank[j] + pos * 144;
+            const float2 w = ie_panel_pair(block[16 + 4 * lane], block[4 * (lane / 8)], sf[j], bad);
+            sum[j] = fma(x, w, sum[j]);
+        }
+    }
+    for (uint j = 0; j < Columns; ++j) result[j] += ie_pair_sum(sum[j]);
+}
+
+template<uint Columns>
+inline void ie_repair_columns(constant InkExpert &p, device atomic_uint *status,
+        device const uchar *weights, device const uchar *up, device ushort *out,
+        device const half2 *input, float factor, float gate, float upper,
+        uint phys, uint base, uint lane, thread uint &flags) {
+    device const uchar *bank[Columns];
+    uint at[Columns];
+    float sf[Columns], result[Columns] = {};
+    bool bad = !ie_factor(factor);
+    for (uint j = 0; j < Columns; ++j) {
+        at[j] = base + ctz(flags);
+        flags &= flags - 1;
+        bank[j] = ie_column<true>(p, weights, up, phys, at[j] % p.n, p.k / 64 * 36);
+        sf[j] = (at[j] & 1u) ? upper : gate;
+        bad |= !ie_factor(sf[j]);
+    }
+    // Pairs are admitted only if both scales are bounded. Otherwise each
+    // column selects its own arithmetic, including a mixed gate/up pair.
+    if (Columns == 1 && (!ie_bounded(factor) || !ie_bounded(sf[0]))) {
+        result[0] = ie_unbounded_dot<true, true>(p.k, bank[0], sf[0], input, lane, bad, factor);
+    } else if (p.split) {
+        ie_repair_chunk<0, 32, Columns>(input, bank, factor, sf, lane, bad, result);
+        ie_repair_chunk<32, 4, Columns>(input, bank, factor, sf, lane, bad, result);
+    } else {
+        ie_repair_chunk<0, 18, Columns>(input, bank, factor, sf, lane, bad, result);
+    }
+    if (simd_any(bad) && !lane) ie_error(status);
+    if (!lane) for (uint j = 0; j < Columns; ++j) out[at[j]] = ie_round(result[j], status);
+}
+
+inline void ie_repair_hit(constant InkExpert &p, device atomic_uint *status,
+        device const float *outer, device const uchar *weights, device const float *factors,
+        device const uchar *up, device const float *up_factors, device ushort *out,
+        device const half2 *prepared, uint slot, uint phys, uint col, uint lane) {
+    const uint base = slot * p.n + col;
+    uint flags = simd_or(out[base + lane] == ie_retry ? 1u << lane : 0u);
+    if (!flags) return;
+    const uint row = p.slotted ? slot : slot / 8;
+    const float factor = outer[row], gate = factors[phys];
+    const float upper = p.split ? up_factors[phys] : gate;
+    device const half2 *input = prepared + row * (p.k / 2);
+    if (p.split && ie_bounded(factor) && ie_bounded(gate) && ie_bounded(upper)) {
+        while (popcount(flags) >= 2u)
+            ie_repair_columns<2>(p, status, weights, up, out, input, factor, gate, upper,
+                                 phys, base, lane, flags);
+    }
+    while (flags)
+        ie_repair_columns<1>(p, status, weights, up, out, input, factor, gate, upper,
+                             phys, base, lane, flags);
+}
+
+
+kernel void inkling_expert_tensor_dot(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
+        device const float *up_factors [[buffer(8)]], device ushort *out [[buffer(10)]],
+        device const InkPanelMap &map [[buffer(11)]], device const half4 *prepared [[buffer(12)]],
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        uint group [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
+    if (g.y >= map.size) return;
+    device const InkPanelHits &tile = map.tiles[g.y];
+    const uint col = g.x * 32;
+    // One group owns this entire 16-hit by 32-column tile. The first SIMD
+    // writes either a certified value or a retry sentinel for every live cell,
+    // even when the cooperative layout is incompatible. Publish those stores
+    // before dividing the disjoint rows among the resident SIMD groups.
+    if (group == 0) {
+        ie_certify(p, status, outer, weights, factors, up, up_factors, out,
+                   tile, prepared, col, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint hit = group; hit < tile.count; hit += groups) {
+        ie_repair_hit(p, status, outer, weights, factors, up, up_factors, out,
+                      (device const half2 *)prepared, tile.dst[hit], tile.bank, col, lane);
     }
 }

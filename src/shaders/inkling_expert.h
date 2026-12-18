@@ -84,4 +84,133 @@ struct InkPanelMap { uint size; InkPanelHits tiles[184]; };
 constant ushort ie_retry = 0x7fc1u;
 
 inline bool ie_bounded(float x) { return x >= 0x1p-24f && x <= 0x1p24f; }
+
+// The portable panel projection and the Metal 4 retry must use the same
+// ordered fold, including exceptional inputs and gradual underflow.
+// Float arithmetic can flush subnormal inputs or results even in precise
+// mode. Only the exceptional exponent range needs the exact significand
+// product. Round directly to binary32, including a carry out of bit 23.
+inline float ie_mul(float x, float y) {
+    const uint a = ie_mag(x), b = ie_mag(y), ea = a >> 23, eb = b >> 23;
+    if ((ea && eb && ea + eb >= 128) || ea == 255 || eb == 255) return x * y;
+    const uint sign = (as_type<uint>(x) ^ as_type<uint>(y)) & 0x80000000u;
+    if (!a || !b) return as_type<float>(sign);
+    const int power = int(max(ea, 1u) + max(eb, 1u)) - 300;
+    const ulong product = ulong((a & 0x7fffffu) | (ea ? 0x800000u : 0u)) *
+                                 ((b & 0x7fffffu) | (eb ? 0x800000u : 0u));
+    const uint high = uint(product >> 32);
+    const int lead = high ? 63 - int(clz(high)) : 31 - int(clz(uint(product)));
+    const int shift = max(lead - 23, -149 - power);
+    if (shift > 48) return as_type<float>(sign);
+    uint m = uint(product >> shift);
+    if (shift > 0) {
+        const ulong mid = 1ul << (shift - 1);
+        const ulong tail = product & ((mid << 1) - 1ul);
+        m += uint(tail > mid || (tail == mid && (m & 1u)));
+    }
+    const uint exponent = uint(max(0, power + lead + 126));
+    return as_type<float>(sign | ((exponent << 23) + m));
+}
+
+// When cancellation could produce a subnormal (or a subnormal addend
+// could affect rounding), sum in units 2^32 larger. A subnormal result is
+// already an integral number of binary32 minimum steps.
+inline float ie_lift(float v) {
+    const uint bits = as_type<uint>(v);
+    if (ie_mag(v) >= 0x800000u) return as_type<float>(bits + (32u << 23));
+    const float scaled = float(ie_mag(v)) * 0x1p-117f;
+    return as_type<float>(as_type<uint>(scaled) | (bits & 0x80000000u));
+}
+inline float ie_add(float a, float b) {
+    const uint magnitude = max(ie_mag(a), ie_mag(b));
+    if (magnitude >= (27u << 23) || magnitude == 0) return a + b;
+    const float lifted = ie_lift(a) + ie_lift(b);
+    const uint bits = as_type<uint>(lifted), e = ie_mag(lifted) >> 23;
+    if (e > 32) return as_type<float>(bits - (32u << 23));
+    if (!e) return lifted;
+    return as_type<float>((bits & 0x80000000u) | (((bits & 0x7fffffu) | 0x800000u) >> (33u - e)));
+}
+
+inline float ie_e4(uint code) {
+    const uint e = (code & 127u) >> 3, m = code & 7u;
+    const uint magnitude = e ? ((e + 120u) << 23) | (m << 20)
+                             : as_type<uint>(float(m) * 0.001953125f);
+    return as_type<float>(magnitude | ((code & 128u) << 24));
+}
+inline float ie_nv_base(uint code, uint scale) {
+    constexpr float levels[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float value = (code & 8u) ? -levels[code & 7u] : levels[code & 7u];
+    return value * ie_e4(scale);
+}
+
+inline float ie_nv(uint code, uint scale, float outer, thread bool &bad) {
+    const float decoded = ie_mul(ie_nv_base(code, scale), outer);
+    bad |= scale >= 127 || !ie_finite(decoded);
+    return decoded;
+}
+
+// Fuse ordinary steps. If a nonzero product might consume or produce a
+// subnormal, or the running sum is subnormal, round the product separately
+// before adding. Cancellation can also flush a fused result to zero, so a
+// tiny result from a nonzero sum needs the same two-rounding path.
+inline float ie_ordered_mac(float x, float w, float sum) {
+    const uint a = ie_mag(x), b = ie_mag(w), c = ie_mag(sum);
+    const bool tiny_product = a && b &&
+        (min(a, b) < 0x800000u || (a >> 23) + (b >> 23) < 128u);
+    if (!tiny_product && (!c || c >= 0x800000u)) {
+        const float next = fma(x, w, sum);
+        if (!c || ie_mag(next) >= 0x800000u) return next;
+    }
+    return ie_add(sum, ie_mul(x, w));
+}
+
+// Only lane zero consumes the result. Keep the four surviving partials
+// intact while gathering them for the final left-to-right additions.
+inline float ie_ordered_sum(float lo, float hi) {
+    float x = ie_add(lo, hi);
+    for (ushort step = 16; step >= 4; step >>= 1)
+        x = ie_add(x, simd_shuffle_xor(x, step));
+    float sum = x;
+    for (ushort i = 1; i < 4; ++i) sum = ie_add(sum, simd_shuffle(x, i));
+    return sum;
+}
+
+inline float ie_pair_sum(float2 v) {
+    v += simd_shuffle_xor(v, 16);
+    v += simd_shuffle_xor(v, 8);
+    float s = v.x + v.y;
+    s += simd_shuffle_xor(s, 4);
+    const float a = simd_shuffle(s, 1);
+    const float b = simd_shuffle(s, 2);
+    const float c = simd_shuffle(s, 3);
+    return ((s + a) + b) + c;
+}
+
+// Outside the normal lattice, evaluate each dot in original K order,
+// including gradual underflow and cancellation at every fold.
+template<bool Panel, bool Factored = false, typename Pairs>
+inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
+        Pairs x, uint lane, thread bool &bad, float outer = 1.f) {
+    constexpr uint stride = Panel ? 4 : 1;
+    float result = 0;
+    for (uint base = 0; base < k; base += 2048) {
+        float lo = 0, hi = 0;
+        const uint end = min(base + 2048, k);
+        for (uint i = base + lane; i < end; i += 32) {
+            device const uchar *block = w + (i / 64) * 36 * stride;
+            const uint sub = ((i / 16) & 3u) * 8 + (i & 7u);
+            const uint code = block[(4 + sub) * stride] >> ((i & 8u) / 2);
+            const float weight = ie_nv(code, block[(sub / 8) * stride], factor, bad);
+            float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
+            if constexpr (Factored) {
+                value = ie_mul(value, outer);
+                bad |= !ie_finite(value);
+            }
+            if (i & 32u) hi = ie_ordered_mac(value, weight, hi);
+            else lo = ie_ordered_mac(value, weight, lo);
+        }
+        result = ie_add(result, ie_ordered_sum(lo, hi));
+    }
+    return result;
+}
 #endif

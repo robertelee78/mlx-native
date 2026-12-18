@@ -236,6 +236,9 @@ fn isolated_rounding_decisions_and_full_width_planes() {
                 // has a zero block scale at the largest ordinary row peak.
                 let row = &mut full[k..2 * k];
                 row[0] = wide(0x5600);
+                // A zero block scale maps this subnormal to a nonzero E2M1
+                // magnitude via F32::MAX. Flushing it would change the code.
+                row[47] = -wide(0x0040);
                 row[63] = -wide(0x28ff);
                 row[64] = wide(0x2900);
                 row[65] = -0.;
