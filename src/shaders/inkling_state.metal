@@ -872,6 +872,67 @@ kernel void inkling_state_head(
     }
 }
 
+struct InkHead { uint rows, n, packed; };
+
+// In each 16-bit half the sign is already in place. Restore the biased
+// exponent and widen by bits, including the sign of the second value.
+inline float2 ink_head_pair(uint word) {
+    const uint v = (word & 0x87ff87ffu) + 0x36003600u;
+    return as_type<float2>(uint2(v << 16, v & 0xffff0000u));
+}
+
+template<uint Rows>
+inline void ink_head_rows(constant InkHead &p, device const float2 *x,
+                          device const uint *bank, device float *y,
+                          device const uint *ids, uint tid, uint lane) {
+    const uint row = tid / 32;
+    if (row >= p.n) return;
+    float2 sum[Rows] = {};
+    if (row < p.packed) {
+        device const uint *w = bank + 864 * row + lane;
+#pragma unroll
+        for (uint j = 0; j < 9; ++j) {
+            const uint a = w[j * 96], b = w[j * 96 + 32], c = w[j * 96 + 64];
+            // Bits 11..14 of the three stripes contain the fourth pair.
+            const uint d = ((a >> 11) & 0x000f000fu) | ((b >> 7) & 0x00f000f0u)
+                         | ((c >> 3) & 0x07000700u) | ((c << 1) & 0x80008000u);
+            for (uint r = 0; r < Rows; ++r) {
+                const uint i = lane + 128 * j + r * 1152;
+                sum[r] = fma(x[i], ink_head_pair(a), sum[r]);
+                sum[r] = fma(x[i + 32], ink_head_pair(b), sum[r]);
+                sum[r] = fma(x[i + 64], ink_head_pair(c), sum[r]);
+                sum[r] = fma(x[i + 96], ink_head_pair(d), sum[r]);
+            }
+        }
+    } else {
+        device const uint *w = bank + 864 * p.packed + 1152 * (row - p.packed) + lane;
+#pragma unroll
+        for (uint j = 0; j < 36; ++j) {
+            const uint v = w[32 * j];
+            const float2 pair = as_type<float2>(uint2(v << 16, v & 0xffff0000u));
+            for (uint r = 0; r < Rows; ++r)
+                sum[r] = fma(x[lane + 32 * j + r * 1152], pair, sum[r]);
+        }
+    }
+    for (uint r = 0; r < Rows; ++r) {
+        const float value = ink_project_fold(sum[r]);
+        if (!lane) y[ids[row] + r * p.n] = value;
+    }
+}
+
+kernel void inkling_state_packed_head(
+        constant InkHead &p [[buffer(0)]], device const float2 *x [[buffer(1)]],
+        device const uint *bank [[buffer(2)]], device float *y [[buffer(3)]],
+        device const uint *ids [[buffer(4)]], uint tid [[thread_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    switch (p.rows) {
+        case 1: ink_head_rows<1>(p, x, bank, y, ids, tid, lane); break;
+        case 2: ink_head_rows<2>(p, x, bank, y, ids, tid, lane); break;
+        case 3: ink_head_rows<3>(p, x, bank, y, ids, tid, lane); break;
+        case 4: ink_head_rows<4>(p, x, bank, y, ids, tid, lane); break;
+    }
+}
+
 kernel void inkling_state_gate_norm(
         constant uint &rows [[buffer(0)]], device const float *x [[buffer(1)]],
         device const float *msg [[buffer(2)]], device float *pair [[buffer(3)]],
