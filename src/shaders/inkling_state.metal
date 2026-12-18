@@ -941,3 +941,34 @@ kernel void inkling_state_gate_check(
     if (peak >= 0x7f800000u || (result[i] & 0x7fffu) >= 0x7f80u)
         atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
 }
+
+// Raw projections must be finite after BF16 rounding. The attention
+// product stays F32; check the four normalized BF16 readers as stored.
+kernel void inkling_state_attention_check(
+        constant uint2 &shape [[buffer(0)]], device const uint *q [[buffer(1)]],
+        device const uint *gate [[buffer(2)]], device const uint *rel [[buffer(3)]],
+        device const uint *sink [[buffer(4)]], device const uint *k [[buffer(5)]],
+        device const uint *v [[buffer(6)]], device const uint *dk [[buffer(7)]],
+        device const uint *dv [[buffer(8)]], device const uint *output [[buffer(9)]],
+        device const uint *gated [[buffer(10)]], device const ushort *query [[buffer(11)]],
+        device const ushort *key [[buffer(12)]], device const ushort *value [[buffer(13)]],
+        device const ushort *relative [[buffer(14)]], device atomic_uint *status [[buffer(15)]],
+        uint i [[thread_position_in_grid]]) {
+    const uint rows = shape.x;
+    if (i >= rows * 3072) return;
+    uint peak = max(q[i] & 0x7fffffffu, gate[i] & 0x7fffffffu);
+    uint narrow = query[i] & 0x7fffu;
+    if (i < rows * 2304) peak = max(peak, output[i] & 0x7fffffffu);
+    if (i < rows * 1024) {
+        peak = max(peak, max(k[i] & 0x7fffffffu, v[i] & 0x7fffffffu));
+        narrow = max(narrow, max(key[i] & 0x7fffu, value[i] & 0x7fffu));
+    }
+    if (i < rows * 384) {
+        peak = max(peak, rel[i] & 0x7fffffffu);
+        narrow = max(narrow, relative[i] & 0x7fffu);
+    }
+    if (i < rows * 24) peak = max(peak, sink[i] & 0x7fffffffu);
+    if (shape.y && i < rows * 32) peak = max(peak, max(dk[i] & 0x7fffffffu, dv[i] & 0x7fffffffu));
+    if (peak >= 0x7f7f8000u || narrow >= 0x7f80u || (gated[i] & 0x7fffffffu) >= 0x7f800000u)
+        atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}

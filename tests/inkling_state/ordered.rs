@@ -896,3 +896,97 @@ fn gate_guard_checks_each_plane_and_retains_prior_faults() {
         origin(&r, "inkling_state_gate_check");
     }
 }
+
+#[test]
+fn attention_check_distinguishes_rounding_boundaries_and_preserves_faults() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for (n, mode) in [
+        (60, Attention::Local),
+        (127, Attention::Global { capacity: 128 }),
+    ] {
+        let batch = Batch::new(mode, n as u32, &[lane(0, n as u32)]).unwrap();
+        let q = &[n, H, D][..];
+        let kv = &[n, 8, D][..];
+        let rel = &[n, H, 16][..];
+        let dynamic = &[n, 8, 4][..];
+        let global = matches!(mode, Attention::Global { .. });
+        let mut raw = [
+            q,
+            q,
+            rel,
+            &[n, H],
+            &[n, K],
+            &[n, K],
+            dynamic,
+            dynamic,
+            &[n, W],
+            q,
+        ]
+        .map(|s| f(&d, s, |_| f32::from_bits(0x7f7f7fff)));
+        raw[9]
+            .as_logical_mut_slice::<f32>()
+            .unwrap()
+            .fill(-f32::MAX);
+        let mut norm = [q, kv, kv, rel].map(|s| bf(&d, s, |_| -1.));
+        let mut status = buf(&d, DType::U32, &[1]);
+        let mut run = |batch: Batch,
+                       raw: &[MlxBuffer; 10],
+                       norm: &[MlxBuffer; 4],
+                       with_dynamic: bool|
+         -> mlx_native::Result<u32> {
+            let mut e = d.command_encoder()?;
+            status.as_logical_mut_slice::<u32>()?[0] = 4;
+            batch.dispatch_attention_check(
+                &mut e,
+                &mut r,
+                &d,
+                AttentionPlanes {
+                    q: &raw[0],
+                    gate: &raw[1],
+                    rel: &raw[2],
+                    sink: &raw[3],
+                    k: &raw[4],
+                    v: &raw[5],
+                    dynamic: with_dynamic.then_some((&raw[6], &raw[7])),
+                    output: &raw[8],
+                    gated: &raw[9],
+                    query: &norm[0],
+                    key: &norm[1],
+                    value: &norm[2],
+                    relative: &norm[3],
+                },
+                &status,
+            )?;
+            e.commit_and_wait()?;
+            Ok(status.as_logical_slice::<u32>()?[0])
+        };
+        let partial = Batch::new(mode, n as u32, &[lane(0, n as u32 - 1)]).unwrap();
+        assert!(run(partial, &raw, &norm, global).is_err());
+        assert!(run(batch, &raw, &norm, !global).is_err());
+        assert_eq!(run(batch, &raw, &norm, global).unwrap(), 4);
+        for i in 0..10 {
+            let last = raw[i].element_count() - 1;
+            let limit = if i == 9 { 0x7f800000 } else { 0x7f7f8000 };
+            let active = global || !matches!(i, 6 | 7);
+            for sign in [0, 0x80000000] {
+                raw[i].as_logical_mut_slice::<f32>().unwrap()[last] = f32::from_bits(sign | limit);
+                assert_eq!(
+                    run(batch, &raw, &norm, global).unwrap(),
+                    4 + u32::from(active)
+                );
+                raw[i].as_logical_mut_slice::<f32>().unwrap()[last] =
+                    f32::from_bits(sign | (limit - 1));
+                assert_eq!(run(batch, &raw, &norm, global).unwrap(), 4);
+            }
+        }
+        for i in 0..4 {
+            let last = norm[i].element_count() - 1;
+            norm[i].as_logical_mut_slice::<bf16>().unwrap()[last] = bf16::from_bits(0xff81);
+            assert_eq!(run(batch, &raw, &norm, global).unwrap(), 5);
+            norm[i].as_logical_mut_slice::<bf16>().unwrap()[last] = bf16::from_bits(0xff7f);
+        }
+        assert_eq!(run(batch, &raw, &norm, global).unwrap(), 4);
+        origin(&r, "inkling_state_attention_check");
+    }
+}
