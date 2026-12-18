@@ -195,6 +195,33 @@ fn gate_projection_matches_widened_inputs() {
     }
 }
 
+// A native BF16 conversion may flush either operand. The tiny-input
+// replay must reread its original bits, including in a ragged tile.
+#[test]
+fn narrow_projection_lifts_tiny_operands_at_both_edges() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let (rows, n, k) = (17, 131, 2304);
+    let tiny = f32::from_bits(1 << 16);
+    let x = bf(&d, &[rows, k], |i| match i % k {
+        0 => tiny,
+        2303 => 512.,
+        _ => 0.,
+    });
+    let w = bf(&d, &[n, k], |i| match i % k {
+        0 => 256.,
+        2303 => -tiny,
+        _ => 0.,
+    });
+    let y = f(&d, &[rows, n], |_| f32::NAN);
+    let mut e = d.command_encoder().unwrap();
+    dispatch_ordered_projection(&mut e, &mut r, &d, &x, &w, &y).unwrap();
+    e.commit_and_wait().unwrap();
+    for &value in fs(&y) {
+        assert_eq!(value.to_bits(), (-256. * tiny).to_bits());
+    }
+}
+
 // Preserve all four final partials, including the half SIMD adjacent to an
 // odd column and the last partially occupied token tile. Rounding-sensitive inputs
 // and alternating signs distinguish a sequential sum or SIMD tree from
