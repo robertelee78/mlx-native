@@ -516,6 +516,19 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             case.scales.as_mut_slice::<u8>().unwrap()[..row.scales.len()]
                 .copy_from_slice(&row.scales);
         }
+        if !nv {
+            // Exercise both inclusive fast-path endpoints, their neighbors,
+            // and the highest finite scale in both broadcast and slotted data.
+            for (i, scale) in [(1, 79), (2, 80), (3, 174), (4, 175), (5, 254)] {
+                let row = &mut case.inputs[i];
+                row.scales[0] = scale;
+                row.codes[..32].fill(0x80);
+                row.codes[0] = 1;
+                case.scales.as_mut_slice::<u8>().unwrap()[i * (k / 32)] = scale;
+                case.codes.as_mut_slice::<u8>().unwrap()[i * k..i * k + 32]
+                    .copy_from_slice(&row.codes[..32]);
+            }
+        }
         // Row eight is in the two-hit tails for every ten-hit expert, but
         // not the six-hit expert's two-hit tail (rows four and five).
         let per = if k == N { 1 } else { 8 };
@@ -590,12 +603,14 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             // A NaN in the last staged block must also take ordered replay.
             let last = case.codes.as_slice::<u8>().unwrap().len() - 1;
             let prev = case.codes.as_slice::<u8>().unwrap()[last];
-            case.codes.as_mut_slice::<u8>().unwrap()[last] = 0xff;
-            case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
-            let mut e = d.command_encoder().unwrap();
-            project(&case, case.batch, &mut r, &mut e).unwrap();
-            e.commit_and_wait().unwrap();
-            assert_ne!(u(&case.status)[0], 0, "accepted invalid MX code");
+            for code in [0x7f, 0xff] {
+                case.codes.as_mut_slice::<u8>().unwrap()[last] = code;
+                case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
+                let mut e = d.command_encoder().unwrap();
+                project(&case, case.batch, &mut r, &mut e).unwrap();
+                e.commit_and_wait().unwrap();
+                assert_ne!(u(&case.status)[0], 0, "accepted invalid MX code");
+            }
             case.codes.as_mut_slice::<u8>().unwrap()[last] = prev;
         }
         // A malformed expert cannot index the bank or produce a clean status.
