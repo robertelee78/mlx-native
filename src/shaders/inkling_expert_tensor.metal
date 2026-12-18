@@ -146,7 +146,8 @@ template<uint First, uint Count, uint Columns>
 inline void ie_repair_chunk(device const half2 *input, device const uchar *thread *bank,
         float factor, thread const float *sf, uint lane, thread bool &bad, thread float *result) {
     float2 sum[Columns] = {};
-#pragma unroll 4
+    // Fully unroll W2. Keep W13's longer two-column chains in smaller groups.
+#pragma clang loop unroll_count(Count == 18 ? 18 : 8)
     for (uint pos = First; pos < First + Count; ++pos) {
         const float2 x = float2(input[pos * 32 + lane]) * factor;
         for (uint j = 0; j < Columns; ++j) {

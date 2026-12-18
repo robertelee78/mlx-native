@@ -881,6 +881,12 @@ inline float2 ink_head_pair(uint word) {
     return as_type<float2>(uint2(v << 16, v & 0xffff0000u));
 }
 
+// Bits 11..14 of the three stripes contain the fourth pair.
+inline uint ink_fourth_pair(uint a, uint b, uint c) {
+    return ((a >> 11) & 0x000f000fu) | ((b >> 7) & 0x00f000f0u)
+         | ((c >> 3) & 0x07000700u) | ((c << 1) & 0x80008000u);
+}
+
 template<uint Rows>
 inline void ink_head_rows(constant InkHead &p, device const float2 *x,
                           device const uint *bank, device float *y,
@@ -893,9 +899,7 @@ inline void ink_head_rows(constant InkHead &p, device const float2 *x,
 #pragma unroll
         for (uint j = 0; j < 9; ++j) {
             const uint a = w[j * 96], b = w[j * 96 + 32], c = w[j * 96 + 64];
-            // Bits 11..14 of the three stripes contain the fourth pair.
-            const uint d = ((a >> 11) & 0x000f000fu) | ((b >> 7) & 0x00f000f0u)
-                         | ((c >> 3) & 0x07000700u) | ((c << 1) & 0x80008000u);
+            const uint d = ink_fourth_pair(a, b, c);
             for (uint r = 0; r < Rows; ++r) {
                 const uint i = lane + 128 * j + r * 1152;
                 sum[r] = fma(x[i], ink_head_pair(a), sum[r]);
@@ -930,6 +934,147 @@ kernel void inkling_state_packed_head(
         case 2: ink_head_rows<2>(p, x, bank, y, ids, tid, lane); break;
         case 3: ink_head_rows<3>(p, x, bank, y, ids, tid, lane); break;
         case 4: ink_head_rows<4>(p, x, bank, y, ids, tid, lane); break;
+    }
+}
+
+// One SIMD per column for decode and for full-precision host inputs.
+// Packed weights are always normal. Replay only lanes with tiny inputs.
+template<bool Replay, typename Input>
+inline float2 ink_input_dot(device const Input *x, device const uint *w,
+                            uint lane, thread uint2 &low) {
+    float2 sum = 0;
+#pragma unroll
+    for (uint j = 0; j < 9; ++j) {
+        const uint a = w[j * 96], b = w[j * 96 + 32], c = w[j * 96 + 64];
+        const uint words[4] = {a, b, c, ink_fourth_pair(a, b, c)};
+#pragma unroll
+        for (uint t = 0; t < 4; ++t) {
+            const float2 v = ink_row_input(x[lane + j * 128 + t * 32]);
+            const float2 u = ink_head_pair(words[t]);
+            if (Replay) sum = ink_project_mac(v, u, sum);
+            else {
+                low = min(low, (as_type<uint2>(v) - 1u) & 0x7fffffffu);
+                sum = fma(v, u, sum);
+            }
+        }
+    }
+    return sum;
+}
+
+template<typename Input>
+inline void ink_input_row(constant InkHead &p, device const Input *x,
+                          device const uint *bank, device float *out,
+                          device const uint *ids, uint2 pos, uint lane) {
+    const uint col = pos.x / 32;
+    x += pos.y * 1152;
+    out += pos.y * p.n + ids[col];
+    if (col >= p.packed) {
+        device const uint *w = bank + 864 * p.packed + 1152 * (col - p.packed);
+        ink_project_row<2304>(x, (device const ushort2 *)w, out, 1, lane, lane);
+        return;
+    }
+    uint2 low = ~uint2(0u);
+    device const uint *w = bank + 864 * col + lane;
+    float2 sum = ink_input_dot<false>(x, w, lane, low);
+    if (any(low < 0x7fffffu)) sum = ink_input_dot<true>(x, w, lane, low);
+    const float value = ink_project_fold(sum);
+    if (!lane) *out = value;
+}
+
+#define INK_INPUT(NAME, TYPE) \
+kernel void NAME(constant InkHead &p [[buffer(0)]], device const TYPE *x [[buffer(1)]], \
+                 device const uint *bank [[buffer(2)]], device float *out [[buffer(3)]], \
+                 device const uint *ids [[buffer(4)]], uint2 pos [[thread_position_in_grid]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+    ink_input_row(p, x, bank, out, ids, pos, lane); \
+}
+INK_INPUT(inkling_state_packed_input_bf, ushort2)
+INK_INPUT(inkling_state_packed_input, float2)
+
+// Random access is needed only for the subnormal replay below.
+inline float2 ink_input_pair(device const uint *bank, uint packed, uint col, uint i) {
+    if (col >= packed) {
+        const uint v = bank[packed * 864 + (col - packed) * 1152 + i];
+        return as_type<float2>(uint2(v << 16, v & 0xffff0000u));
+    }
+    device const uint *w = bank + 864 * col + (i / 128) * 96 + i % 32;
+    const uint g = (i / 32) % 4;
+    return ink_head_pair(g == 3 ? ink_fourth_pair(w[0], w[32], w[64]) : w[g * 32]);
+}
+
+// Four complete columns share four input rows. Clamp the final read, not
+// the store; every lane must participate in the ordered shuffle reduction.
+kernel void inkling_state_packed_tile(
+        constant InkHead &p [[buffer(0)]], device const ushort2 *x [[buffer(1)]],
+        device const uint *bank [[buffer(2)]], device float *y [[buffer(3)]],
+        device const uint *ids [[buffer(4)]], uint2 pos [[thread_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint R = 4, C = 4;
+    const uint col = pos.x / 32 * C, first = pos.y * R;
+    float2 acc[R * C] = {};
+    float2 mag = 1.0f;
+    if (col < p.packed) {
+        for (uint g = 0; g < 9; ++g) {
+            uint words[3 * C];
+            for (uint c = 0; c < C; ++c) for (uint z = 0; z < 3; ++z)
+                words[3*c+z] = bank[(col + c) * 864 + g * 96 + z * 32 + lane];
+#pragma unroll
+            for (uint z = 0; z < 4; ++z) {
+                float2 a[R];
+                for (uint j = 0; j < R; ++j) {
+                    const uint i = min(first + j, p.rows - 1) * 1152 + g * 128 + z * 32 + lane;
+                    a[j] = float2(as_type<bfloat2>(x[i]));
+                    mag = min(mag, abs(a[j]));
+                }
+                for (uint c = 0; c < C; ++c) {
+                    const uint v = z == 3 ? ink_fourth_pair(words[3*c], words[3*c+1], words[3*c+2])
+                                          : words[3*c+z];
+                    const float2 w = ink_head_pair(v);
+                    for (uint j = 0; j < R; ++j) acc[j*C+c] = fma(a[j], w, acc[j*C+c]);
+                }
+            }
+        }
+    } else {
+        device const uint *base = bank + p.packed * 864 + (col - p.packed) * 1152;
+        device const ushort2 *w = (device const ushort2 *)base;
+        for (uint i = lane; i < 1152; i += 32) {
+            float2 weight[C];
+            for (uint c = 0; c < C; ++c) {
+                weight[c] = float2(as_type<bfloat2>(w[c * 1152 + i]));
+                mag = min(mag, abs(weight[c]));
+            }
+            for (uint j = 0; j < R; ++j) {
+                const float2 a = float2(as_type<bfloat2>(x[min(first + j, p.rows - 1) * 1152 + i]));
+                mag = min(mag, abs(a));
+                for (uint c = 0; c < C; ++c) acc[j*C+c] = fma(a, weight[c], acc[j*C+c]);
+            }
+        }
+    }
+    // As in ink_project, distinguish real zeros from FTZ by raw bits.
+    if (any(mag < 0x1p-126f)) {
+        uint2 low = ~uint2(0u);
+        for (uint i = lane; i < 1152; i += 32) {
+            if (col >= p.packed) for (uint c = 0; c < C; ++c) {
+                const float2 w = ink_input_pair(bank, p.packed, col + c, i);
+                low = min(low, (as_type<uint2>(w) - 1u) & 0x7fffffffu);
+            }
+            for (uint j = 0; j < R; ++j) {
+                const float2 a = ink_proj_input(x[min(first + j, p.rows - 1) * 1152 + i]);
+                low = min(low, (as_type<uint2>(a) - 1u) & 0x7fffffffu);
+            }
+        }
+        if (any(low < 0x7fffffu)) for (uint j = 0; j < R; ++j) for (uint c = 0; c < C; ++c) {
+            float2 sum = 0;
+            for (uint i = lane; i < 1152; i += 32) {
+                const float2 a = ink_proj_input(x[min(first + j, p.rows - 1) * 1152 + i]);
+                sum = ink_project_mac(a, ink_input_pair(bank, p.packed, col + c, i), sum);
+            }
+            acc[j*C+c] = sum;
+        }
+    }
+    for (uint j = 0; j < R; ++j) for (uint c = 0; c < C; ++c) {
+        const float v = ink_project_fold(acc[j*C+c]);
+        if (!lane && first + j < p.rows) y[(first + j) * p.n + ids[col+c]] = v;
     }
 }
 

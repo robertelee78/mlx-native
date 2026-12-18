@@ -23,7 +23,7 @@ use metal::MTLSize;
 
 mod head;
 pub mod ordered;
-pub use head::PackedHead;
+pub use head::{PackedHead, PackedInput};
 
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
@@ -59,6 +59,9 @@ pub(crate) const KERNELS: &[&str] = &[
     ROW_OUTPUT,
     HEAD,
     head::KERNEL,
+    head::INPUT,
+    head::INPUT_BF,
+    head::TILE,
     PROJECT1,
     PROJECT1_BF,
     PROJECT4,
@@ -362,6 +365,15 @@ pub fn dispatch_row_group(
     d: &MlxDevice,
     ops: &[(&MlxBuffer, &MlxBuffer, &MlxBuffer)],
 ) -> Result<()> {
+    let group = prepare_rows::<8>(ops)?;
+    let group = &group[..ops.len()];
+    check(e, d, group.as_flattened())?;
+    project_rows(e, r, d, group)
+}
+
+fn prepare_rows<'a, const LEN: usize>(
+    ops: &[(&'a MlxBuffer, &'a MlxBuffer, &'a MlxBuffer)],
+) -> Result<[[Arg<'a>; 3]; LEN]> {
     fn row<'a>((x, w, y): (&'a MlxBuffer, &'a MlxBuffer, &'a MlxBuffer)) -> Result<[Arg<'a>; 3]> {
         let &[n, k] = w.shape() else {
             return Err(error("expected a rank-two row weight"));
@@ -384,19 +396,17 @@ pub fn dispatch_row_group(
             out(y, y.shape())?,
         ])
     }
-    if !(1..=8).contains(&ops.len()) {
-        return Err(error("expected one to eight row projections"));
+    if !(1..=LEN).contains(&ops.len()) {
+        return Err(error("invalid row group length"));
     }
-    let mut group = [row(ops[0])?; 8];
-    let group = &mut group[..ops.len()];
+    let mut group = [row(ops[0])?; LEN];
     for (args, &op) in group[1..].iter_mut().zip(&ops[1..]) {
         if op.0.dtype() != ops[0].0.dtype() {
             return Err(error("mixed row projection input types"));
         }
         *args = row(op)?;
     }
-    check(e, d, group.as_flattened())?;
-    project_rows(e, r, d, group)
+    Ok(group)
 }
 
 // Select one pipeline before the first write. Groups may mix K even

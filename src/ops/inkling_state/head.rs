@@ -1,8 +1,12 @@
-//! Lossless target classifier. The input and the reduction stay F32, exactly
-//! as in the wide ordered projection. No persistent expanded weight plane.
+//! Lossless BF16 classifier and attention projections. Keep a single bank
+//! with a compressed prefix and a literal suffix. Never expand a weight plane.
 use super::*;
 
 pub(super) const KERNEL: &str = "inkling_state_packed_head";
+pub(super) const INPUT: &str = "inkling_state_packed_input";
+pub(super) const INPUT_BF: &str = "inkling_state_packed_input_bf";
+pub(super) const TILE: &str = "inkling_state_packed_tile";
+const N: usize = 3072;
 const STRIP: usize = 128;
 const PACKED: usize = W * 3 / 4;
 const BASE: u16 = 108 << 7;
@@ -45,6 +49,15 @@ impl PackedHead {
     pub fn load(
         d: &MlxDevice,
         columns: usize,
+        read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        Self::load_rows(d, columns, 1, read)
+    }
+
+    fn load_rows(
+        d: &MlxDevice,
+        columns: usize,
+        tile: usize,
         mut read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
     ) -> Result<Self> {
         if !(1..=u32::MAX as usize / W).contains(&columns) {
@@ -54,8 +67,7 @@ impl PackedHead {
         let mut scan = |visit: &mut dyn FnMut(usize, &[u16]) -> Result<()>| -> Result<()> {
             for first in (0..columns).step_by(STRIP) {
                 let chunk = &mut strip[..(columns - first).min(STRIP) * W];
-                read(first, chunk)
-                    .map_err(|e| error(&format!("reading classifier row {first}: {e}")))?;
+                read(first, chunk).map_err(|e| error(&format!("reading BF16 row {first}: {e}")))?;
                 for (i, row) in chunk.chunks_exact(W).enumerate() {
                     visit(first + i, row)?;
                 }
@@ -67,6 +79,10 @@ impl PackedHead {
             packed += usize::from(fits(row));
             Ok(())
         })?;
+        // No SIMD tile may straddle the two formats. Leave up to three
+        // additional rows literal without relaxing the two-pass count check.
+        let expected = packed;
+        let packed = packed / tile * tile;
         let words = packed * PACKED + (columns - packed) * W;
         let mut bank = d.alloc_buffer(words * 2, DType::U32, vec![words / 2])?;
         let mut ids = d.alloc_buffer(columns * 4, DType::U32, vec![columns])?;
@@ -76,9 +92,12 @@ impl PackedHead {
         let mut full = full.chunks_exact_mut(W);
         let indices = ids.as_mut_slice::<u32>()?;
         let (mut a, mut b) = (0, packed);
-        let changed = || error("classifier changed during packing");
+        let changed = || error("BF16 matrix changed during packing");
+        let mut seen = 0;
         scan(&mut |i, row| {
-            if fits(row) {
+            let fits = fits(row);
+            seen += usize::from(fits);
+            if fits && a < packed {
                 pack(row, small.next().ok_or_else(changed)?);
                 indices[a] = i as u32;
                 a += 1;
@@ -89,6 +108,9 @@ impl PackedHead {
             }
             Ok(())
         })?;
+        if seen != expected {
+            return Err(changed());
+        }
         Ok(Self { bank, ids, packed })
     }
 
@@ -131,5 +153,118 @@ impl PackedHead {
             256,
         );
         Ok(())
+    }
+}
+
+/// Read-only Q or gate projection. The four-column tile uses one format per SIMD.
+pub struct PackedInput(PackedHead);
+
+impl PackedInput {
+    /// Read stable BF16 [3072,2304] rows as in [PackedHead::load].
+    pub fn load(
+        d: &MlxDevice,
+        read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        PackedHead::load_rows(d, N, 4, read).map(Self)
+    }
+
+    fn args<'a>(&'a self, x: &'a MlxBuffer, y: &'a MlxBuffer) -> Result<[Arg<'a>; 4]> {
+        let &[rows, W] = x.shape() else {
+            return Err(error("invalid attention input"));
+        };
+        if !(1..=16384).contains(&rows) {
+            return Err(error("invalid attention row count"));
+        }
+        let input = if x.dtype() == DType::BF16 {
+            b(x, &[rows, W])?.aligned(8)?
+        } else {
+            f(x, &[rows, W])?.aligned(16)?
+        };
+        let output = match y.shape() {
+            [1, 24, 128] if rows == 1 => out(y, &[1, 24, 128])?,
+            _ => out(y, &[rows, N])?,
+        };
+        Ok([
+            input,
+            arg(&self.0.bank, DType::U32, self.0.bank.shape(), false)?,
+            output,
+            arg(&self.0.ids, DType::U32, &[N], false)?,
+        ])
+    }
+
+    fn encode_input(
+        &self,
+        e: &mut CommandEncoder,
+        pipe: &metal::ComputePipelineState,
+        args: &[Arg<'_>; 4],
+    ) {
+        let x = args[0].buf;
+        let rows = x.shape()[0];
+        let tile = if rows > 1 && x.dtype() == DType::BF16 {
+            4
+        } else {
+            1
+        };
+        encode_part(
+            e,
+            pipe,
+            args,
+            &[rows as u32, N as u32, self.0.packed as u32],
+            MTLSize::new((N / (4 * tile)) as u64, rows.div_ceil(tile) as u64, 1),
+            128,
+        );
+    }
+
+    /// Ordered BF16 or F32 [rows,2304] to F32 [rows,3072].
+    pub fn dispatch(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+    ) -> Result<()> {
+        let args = self.args(x, y)?;
+        check(e, d, &args)?;
+        let name = match (x.dtype(), x.shape()[0]) {
+            (DType::BF16, 1) => INPUT_BF,
+            (DType::BF16, _) => TILE,
+            _ => INPUT,
+        };
+        self.encode_input(e, pipeline(r, d, name, 128, 0)?, &args);
+        e.memory_barrier();
+        Ok(())
+    }
+
+    /// One BF16 query row feeds Q and gate; the other independent BF16
+    /// projections use [dispatch_row_group] triples with K=2304. Validate
+    /// the entire set before encoding, then fence all outputs together.
+    pub fn dispatch_group(
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        pair: [(&Self, &MlxBuffer); 2],
+        dense: &[(&MlxBuffer, &MlxBuffer, &MlxBuffer)],
+    ) -> Result<()> {
+        if x.dtype() != DType::BF16
+            || x.shape() != [1, W]
+            || dense
+                .iter()
+                .any(|(v, _, _)| v.dtype() != DType::BF16 || v.shape() != [1, W])
+        {
+            return Err(error("expected BF16 attention rows"));
+        }
+        let [(q, query), (g, gate)] = pair;
+        let packed = [q.args(x, query)?, g.args(x, gate)?];
+        check(e, d, packed.as_flattened())?;
+        let group = prepare_rows::<6>(dense)?;
+        let group = &group[..dense.len()];
+        check_more(e, d, group.as_flattened(), packed.as_flattened())?;
+        pipeline(r, d, ROW_INPUT, 128, 0)?;
+        let pipe = pipeline(r, d, INPUT_BF, 128, 0)?;
+        q.encode_input(e, pipe, &packed[0]);
+        g.encode_input(e, pipe, &packed[1]);
+        project_rows(e, r, d, group)
     }
 }
