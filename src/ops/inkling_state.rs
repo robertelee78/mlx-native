@@ -21,7 +21,9 @@ use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use metal::MTLSize;
 
+mod head;
 pub mod ordered;
+pub use head::PackedHead;
 
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
@@ -56,6 +58,7 @@ pub(crate) const KERNELS: &[&str] = &[
     ROW_INPUT,
     ROW_OUTPUT,
     HEAD,
+    head::KERNEL,
     PROJECT1,
     PROJECT1_BF,
     PROJECT4,
