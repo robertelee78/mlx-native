@@ -26,6 +26,7 @@ pub mod ordered;
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
 const ATTN: &str = "inkling_state_attention";
+const ATTN_CHECK: &str = "inkling_state_attention_check";
 const WRITE: &str = "inkling_state_writer";
 const COMMIT: &str = "inkling_state_commit";
 const DEPTH: &str = "inkling_state_depth";
@@ -47,6 +48,7 @@ pub(crate) const KERNELS: &[&str] = &[
     Q,
     KV,
     ATTN,
+    ATTN_CHECK,
     WRITE,
     COMMIT,
     DEPTH,
@@ -123,6 +125,24 @@ pub struct VisitCache<'a> {
     pub value_history: &'a MlxBuffer,
     pub attention_history: &'a MlxBuffer,
     pub ffn_history: &'a MlxBuffer,
+}
+/// Unpadded prompt projections and the normalized planes used by attention.
+/// Shapes follow [Batch::dispatch_qkv] and [Batch::dispatch_attention].
+pub struct AttentionPlanes<'a> {
+    pub q: &'a MlxBuffer,
+    pub gate: &'a MlxBuffer,
+    pub rel: &'a MlxBuffer,
+    pub sink: &'a MlxBuffer,
+    pub k: &'a MlxBuffer,
+    pub v: &'a MlxBuffer,
+    pub dynamic: Option<(&'a MlxBuffer, &'a MlxBuffer)>,
+    /// Raw output projection before convolution, F32 `[R,2304]`.
+    pub output: &'a MlxBuffer,
+    pub gated: &'a MlxBuffer,
+    pub query: &'a MlxBuffer,
+    pub key: &'a MlxBuffer,
+    pub value: &'a MlxBuffer,
+    pub relative: &'a MlxBuffer,
 }
 /// Output convolution finish. At a boundary save the **incoming** partial
 /// into a dedicated `[R,2304]` F32 block, not the new attention writer.
@@ -301,7 +321,18 @@ fn encode_part(
     grid: MTLSize,
     threads: u64,
 ) {
-    let mut bindings: [_; 13] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[])));
+    encode_sized::<13>(e, pipe, args, p, grid, threads);
+}
+
+fn encode_sized<const N: usize>(
+    e: &mut CommandEncoder,
+    pipe: &metal::ComputePipelineState,
+    args: &[Arg<'_>],
+    p: &impl bytemuck::Pod,
+    grid: MTLSize,
+    threads: u64,
+) {
+    let mut bindings: [_; N] = std::array::from_fn(|i| (i as u64, KernelArg::Bytes(&[])));
     bindings[0].1 = KernelArg::Bytes(bytemuck::bytes_of(p));
     for (slot, a) in bindings[1..].iter_mut().zip(args) {
         slot.1 = KernelArg::Buffer(a.buf)
@@ -864,6 +895,68 @@ impl Batch {
                 256,
             )
         }
+        Ok(())
+    }
+    /// OR bit zero into the caller's U32 `[1]` status for nonfinite normalized
+    /// BF16, gated F32, or raw projections that overflow on BF16 rounding.
+    /// Only fully active rows: padding can contain arbitrary bits. Initialize
+    /// before the first check and read after the command completes.
+    pub fn dispatch_attention_check(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: AttentionPlanes<'_>,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        if self.p.valid[..self.lanes()]
+            .iter()
+            .any(|&n| n != self.p.stride)
+        {
+            return Err(error("attention check requires fully active rows"));
+        }
+        let n = self.rows();
+        let q = [n, 24, 128];
+        let kv = [n, 8, 128];
+        let rel = [n, 24, 16];
+        let k = f(x.k, &[n, K])?;
+        let v = f(x.v, &[n, K])?;
+        let (dk, dv) = match (self.p.global, x.dynamic) {
+            (1, Some((dk, dv))) => (f(dk, &[n, 8, 4])?, f(dv, &[n, 8, 4])?),
+            (0, None) => (k, v),
+            _ => return Err(error("global KV alone requires both dynamic projections")),
+        };
+        let args = [
+            f(x.q, &q)?,
+            f(x.gate, &q)?,
+            f(x.rel, &rel)?,
+            f(x.sink, &[n, 24])?,
+            k,
+            v,
+            dk,
+            dv,
+            f(x.output, &[n, W])?,
+            f(x.gated, &q)?,
+            b(x.query, &q)?,
+            b(x.key, &kv)?,
+            b(x.value, &kv)?,
+            b(x.relative, &rel)?,
+            Arg {
+                read: true,
+                ..arg(status, DType::U32, &[1], true)?
+            },
+        ];
+        check(e, d, &args)?;
+        let pipe = pipeline(r, d, ATTN_CHECK, 256, 0)?;
+        encode_sized::<16>(
+            e,
+            pipe,
+            &args,
+            &[self.p.rows, self.p.global],
+            MTLSize::new(12 * n as u64, 1, 1),
+            256,
+        );
+        e.memory_barrier();
         Ok(())
     }
     /// F32 projected writer, incoming live stream, residual result `[R,2304]`.
