@@ -642,6 +642,99 @@ impl Batch {
         (self.p.splits > 0).then_some([self.rows(), 24, self.p.splits as usize, 130])
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn queries_args<'a>(
+        &self,
+        q: &'a MlxBuffer,
+        rel: &'a MlxBuffer,
+        qs: &'a MlxBuffer,
+        rs: &'a MlxBuffer,
+        query: &'a MlxBuffer,
+        relative: &'a MlxBuffer,
+    ) -> Result<[Arg<'a>; 6]> {
+        let n = self.rows();
+        let a = [n, 24, 128];
+        let z = [n, 24, 16];
+        Ok([
+            f(q, &a)?,
+            f(rel, &z)?,
+            b(qs, &a[1..])?,
+            b(rs, &z[1..])?,
+            bout(query, &a)?,
+            bout(relative, &z)?,
+        ])
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn kv_args<'a>(
+        &self,
+        cache: &VisitCache<'a>,
+        key: &'a MlxBuffer,
+        value: &'a MlxBuffer,
+        kt: &'a MlxBuffer,
+        vt: &'a MlxBuffer,
+        dynamic: Option<(&'a MlxBuffer, &'a MlxBuffer)>,
+        keys: &'a MlxBuffer,
+        values: &'a MlxBuffer,
+    ) -> Result<[Arg<'a>; 10]> {
+        let n = self.rows();
+        let hist = [self.lanes(), 4, K];
+        let raw = [n, K];
+        let kv = [n, 8, 128];
+        let (dk, dv) = match (self.p.global, dynamic) {
+            (1, Some((k, v))) => (f(k, &[n, 8, 4])?, f(v, &[n, 8, 4])?),
+            (0, None) => (f(key, &raw)?, f(value, &raw)?),
+            _ => return Err(error("global KV alone requires both dynamic projections")),
+        };
+        Ok([
+            f(key, &raw)?,
+            f(value, &raw)?,
+            b(cache.key_history, &hist)?,
+            b(cache.value_history, &hist)?,
+            b(kt, &[4, K])?,
+            b(vt, &[4, K])?,
+            dk,
+            dv,
+            bout(keys, &kv)?,
+            bout(values, &kv)?,
+        ])
+    }
+    /// Prepare the query and KV planes consumed by [Self::dispatch_attention]
+    /// under one output barrier. Inputs follow [Self::dispatch_queries] and
+    /// [Self::dispatch_kv]. Outputs must be disjoint from both sets of inputs,
+    /// each other, and all six planes of the visit cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_qkv(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        q: &MlxBuffer,
+        rel: &MlxBuffer,
+        qs: &MlxBuffer,
+        rs: &MlxBuffer,
+        query: &MlxBuffer,
+        relative: &MlxBuffer,
+        cache: &VisitCache<'_>,
+        key: &MlxBuffer,
+        value: &MlxBuffer,
+        kt: &MlxBuffer,
+        vt: &MlxBuffer,
+        dynamic: Option<(&MlxBuffer, &MlxBuffer)>,
+        keys: &MlxBuffer,
+        values: &MlxBuffer,
+    ) -> Result<()> {
+        let a = self.queries_args(q, rel, qs, rs, query, relative)?;
+        let b = self.kv_args(cache, key, value, kt, vt, dynamic, keys, values)?;
+        check(e, d, &a)?;
+        check_more(e, d, &b, &a)?;
+        self.preserve_cache(cache, &[a[4], a[5], b[8], b[9]])?;
+        let qp = pipeline(r, d, Q, 32, 0)?.clone();
+        let kp = pipeline(r, d, KV, 32, 0)?;
+        let n = self.rows() as u64;
+        encode_part(e, &qp, &a, &self.p, MTLSize::new(24, n, 1), 32);
+        encode(e, kp, &b, &self.p, MTLSize::new(16, n, 1), 32);
+        Ok(())
+    }
     /// Projected F32 `[R,24,128]` and `[R,24,16]` → BF16 same shapes.
     /// BF16 per-head scales. Round projections, scale, L2 clip, round, then
     /// (global only) apply absolute-position log scaling and round again.
@@ -659,16 +752,7 @@ impl Batch {
         relative: &MlxBuffer,
     ) -> Result<()> {
         let n = self.rows();
-        let a = [n, 24, 128];
-        let z = [n, 24, 16];
-        let args = [
-            f(q, &a)?,
-            f(rel, &z)?,
-            b(qs, &a[1..])?,
-            b(rs, &z[1..])?,
-            bout(query, &a)?,
-            bout(relative, &z)?,
-        ];
+        let args = self.queries_args(q, rel, qs, rs, query, relative)?;
         check(e, d, &args)?;
         encode(
             e,
@@ -699,26 +783,7 @@ impl Batch {
         values: &MlxBuffer,
     ) -> Result<()> {
         let n = self.rows();
-        let hist = [self.lanes(), 4, K];
-        let raw = [n, K];
-        let kv = [n, 8, 128];
-        let (dk, dv) = match (self.p.global, dynamic) {
-            (1, Some((k, v))) => (f(k, &[n, 8, 4])?, f(v, &[n, 8, 4])?),
-            (0, None) => (f(key, &raw)?, f(value, &raw)?),
-            _ => return Err(error("global KV alone requires both dynamic projections")),
-        };
-        let args = [
-            f(key, &raw)?,
-            f(value, &raw)?,
-            b(cache.key_history, &hist)?,
-            b(cache.value_history, &hist)?,
-            b(kt, &[4, K])?,
-            b(vt, &[4, K])?,
-            dk,
-            dv,
-            bout(keys, &kv)?,
-            bout(values, &kv)?,
-        ];
+        let args = self.kv_args(cache, key, value, kt, vt, dynamic, keys, values)?;
         check(e, d, &args)?;
         self.preserve_cache(cache, &args[8..])?;
         encode(
