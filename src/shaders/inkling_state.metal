@@ -532,8 +532,9 @@ inline float ink_row_scale(device const float *v, threadgroup float *s, uint t) 
     return ink_ordered_scale(squares, s, t);
 }
 
+template<typename Stats>
 inline void ink_ordered_dot(device const float *v, device const float *q, float scale,
-                            threadgroup float *s, uint t, device float2 *dest) {
+                            threadgroup float *s, uint t, Stats dest) {
     // Every SIMD group must finish reading the scale before scratch reuse.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The one-query GEMV contracts 64 strided FMA chains, then folds
@@ -566,7 +567,8 @@ kernel void inkling_state_ordered_scores(
     ink_ordered_dot(v, q, scale, s, t, stats + g.y * p.n + g.x);
 }
 
-inline void ink_ordered_weights(uint n, device const float2 *st, device const uint *table,
+template<typename Stats>
+inline void ink_ordered_weights(uint n, Stats st, device const uint *table,
                                 threadgroup float *a, uint t) {
     if (t < 32) {
         const float score = t < n ? st[t].y : -INFINITY;
@@ -688,6 +690,36 @@ kernel void inkling_state_chain_mix(
             for (uint k = 0; k < 16; ++k) y[k] = fma(coeff[j], v[16*k] * scale, y[k]);
         }
         for (uint k = 0; k < 16; ++k) dest[row * 2304 + offset + 16*k] = y[k];
+    }
+}
+
+// One query, one row. Five SIMD groups per source preserve both the
+// ordered RMS partials and the 64-lane dot before mixing across sources.
+kernel void inkling_state_chain_fold(
+        constant InkOrdered &p [[buffer(0)]], device const float *a [[buffer(1)]],
+        device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
+        device const float *d [[buffer(4)]], device const float *e [[buffer(5)]],
+        device const float *query [[buffer(6)]], device float2 *stats [[buffer(7)]],
+        device const uint *table [[buffer(8)]], device float *dest [[buffer(9)]],
+        uint t [[thread_index_in_threadgroup]], uint size [[threads_per_threadgroup]]) {
+    if (p.n < 2 || p.n > 5 || p.rows != 1 || size != 160 * p.n) return;
+    const uint j = t / 160, local_id = t % 160;
+    threadgroup float scratch[5 * 144], coeff[5];
+    threadgroup float2 moments[5];
+    threadgroup float *s = scratch + j * 144;
+    device const float *v = ink_chain_plane(j, a, b, c, d, e);
+    const float scale = ink_row_scale(v, s, local_id);
+    ink_ordered_dot(v, query, scale, s, local_id, moments + j);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.n) stats[t] = moments[t];
+    ink_ordered_weights(p.n, moments, table, coeff, t);
+    for (uint i = t; i < 2304; i += size) {
+        float y = 0;
+        for (uint k = 0; k < p.n; ++k) {
+            const float x = ink_chain_plane(k, a, b, c, d, e)[i];
+            y = fma(coeff[k], x * moments[k].x, y);
+        }
+        dest[i] = y;
     }
 }
 
@@ -892,4 +924,20 @@ kernel void inkling_state_gate_finish(
     }
     const float scale = ink_ordered_scale(squares, s, t);
     for (uint i = t; i < 2304; i += size) dest[i] = ink_gate_round(y[i], scale, gamma[i]);
+}
+
+// The pair, rank-64 bottleneck and raw gates can be nonfinite even when
+// a downstream consumer masks the error. Test bits, including signed NaNs.
+kernel void inkling_state_gate_check(
+        constant uint &rows [[buffer(0)]], device const uint *pair [[buffer(1)]],
+        device const uint *mid [[buffer(2)]], device const uint *forget [[buffer(3)]],
+        device const uint *gain [[buffer(4)]], device const ushort *result [[buffer(5)]],
+        device atomic_uint *status [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    const uint n = rows * 2304;
+    if (i >= n) return;
+    uint peak = max(pair[i] & 0x7fffffffu, pair[i+n] & 0x7fffffffu);
+    peak = max(peak, max(forget[i] & 0x7fffffffu, gain[i] & 0x7fffffffu));
+    if (i < rows * 64) peak = max(peak, mid[i] & 0x7fffffffu);
+    if (peak >= 0x7f800000u || (result[i] & 0x7fffu) >= 0x7f80u)
+        atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
 }

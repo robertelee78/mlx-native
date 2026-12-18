@@ -144,9 +144,6 @@ fn real_layer_replay() {
         let rs = narrow("rs", &[H, 16]);
         let query = buf(&d, DType::BF16, &[1, H, D]);
         let relative = buf(&d, DType::BF16, &[1, H, 16]);
-        batch
-            .dispatch_queries(&mut e, &mut r, &d, &q, &rel, &qs, &rs, &query, &relative)
-            .unwrap();
         let prior = |name: &str| {
             let src = field(name);
             bf(&d, &[1, cap, 8, D], |i| {
@@ -184,11 +181,17 @@ fn real_layer_replay() {
         let dyns = global.then(|| [fp("k_dyn", &[1, 8, 4]), fp("v_dyn", &[1, 8, 4])]);
         let k = buf(&d, DType::BF16, &[1, 8, D]);
         let v = buf(&d, DType::BF16, &[1, 8, D]);
-        batch
-            .dispatch_kv(
-                &mut e,
+        let mut prepare = |enc: &mut CommandEncoder, rel_out: &MlxBuffer| {
+            batch.dispatch_qkv(
+                enc,
                 &mut r,
                 &d,
+                &q,
+                &rel,
+                &qs,
+                &rs,
+                &query,
+                rel_out,
                 &cache,
                 &raw[0],
                 &raw[1],
@@ -198,7 +201,20 @@ fn real_layer_replay() {
                 &k,
                 &v,
             )
-            .unwrap();
+        };
+        // An aliased relative output could corrupt the independent KV producer
+        // or live history even though the individual operations are legal.
+        let mut bad = d.command_encoder().unwrap();
+        bad.start_capture();
+        for owner in [&k, &past[2]] {
+            let alias = owner
+                .slice_view(0, H * 16)
+                .with_shape(vec![1, H, 16])
+                .unwrap();
+            assert!(prepare(&mut bad, &alias).is_err());
+        }
+        assert!(bad.take_capture().unwrap().is_empty());
+        prepare(&mut e, &relative).unwrap();
         let profiles = narrow("profiles", &[16, K]);
         let sink = fp("attention/sink", &[1, H]);
         let out_gate = fp("out_gate", &[1, H, D]);

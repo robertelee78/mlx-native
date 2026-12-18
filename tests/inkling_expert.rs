@@ -377,3 +377,61 @@ fn invalid_routes_and_nonfinite_stages_are_sticky() {
         assert!(u(&status)[0] > 0x80000000, "stage {stage}");
     }
 }
+
+#[test]
+fn paired_top8_pack_rejects_cross_aliases_and_keeps_both_error_sources() {
+    use mlx_native::ops::inkling_activation::Planes;
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let batch = Batch::new(1, &[1]).unwrap();
+    let mut logits = alloc(&d, DType::F32, &[1, 8]);
+    let bias = alloc(&d, DType::F32, &[8]);
+    let ids = alloc(&d, DType::U32, &[1, 8]);
+    let weights = alloc(&d, DType::F32, &[1, 8]);
+    let mut x = alloc(&d, DType::BF16, &[1, 2304]);
+    let codes = alloc(&d, DType::U8, &[1, 1152]);
+    let scales = alloc(&d, DType::U8, &[1, 144]);
+    let outer = alloc(&d, DType::F32, &[1]);
+    let mut status = alloc(&d, DType::U32, &[1]);
+    let mut e = d.command_encoder().unwrap();
+    e.start_capture();
+    for sibling in [&weights, &bias] {
+        let alias = sibling.slice_view(0, 1).with_shape(vec![1]).unwrap();
+        let out = Planes {
+            codes: &codes,
+            scales: &scales,
+            outer: Some(&alias),
+        };
+        assert!(batch
+            .dispatch_top8_and_pack(
+                &mut e, &mut r, &d, &logits, &bias, &ids, &weights, &x, out, &status
+            )
+            .is_err());
+    }
+    assert!(e.take_capture().unwrap().is_empty());
+    let out = Planes {
+        codes: &codes,
+        scales: &scales,
+        outer: Some(&outer),
+    };
+    for (router_bad, input_bad) in [(false, false), (false, true), (true, false), (true, true)] {
+        fill(&mut logits, |_| if router_bad { f32::NAN } else { 0.0 });
+        fill(&mut x, |_| if input_bad { bf16::NAN } else { bf16::ONE });
+        fill(&mut status, |_| 0x8000_0000u32);
+        let mut e = d.command_encoder().unwrap();
+        batch
+            .dispatch_top8_and_pack(
+                &mut e, &mut r, &d, &logits, &bias, &ids, &weights, &x, out, &status,
+            )
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        assert_eq!(u(&status)[0] & 0x8000_0000, 0x8000_0000);
+        assert_eq!(u(&status)[0] != 0x8000_0000, router_bad || input_bad);
+        if !router_bad {
+            assert_eq!(u(&ids), &[0, 1, 2, 3, 4, 5, 6, 7]);
+        }
+        if !input_bad {
+            assert_eq!(f(&outer), &[1.0 / 1536.0]);
+        }
+    }
+}
