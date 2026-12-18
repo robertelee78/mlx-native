@@ -717,12 +717,34 @@ inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar
     return result;
 }
 
+// Reuse each decoded activation across every column. NaN here is a private
+// retry marker: reread the original bytes for the ordered exceptional path.
+kernel void inkling_expert_mxfp8_stage(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const uint *ids [[buffer(9)]], device InkMap &map [[buffer(11)]],
+        device float *prepared [[buffer(12)]], uint2 g [[threadgroup_position_in_grid]],
+        uint i [[thread_index_in_threadgroup]]) {
+    if (g.y) {
+        const uint k = g.x * 128 + i;
+        if (k >= p.k) return;
+        const uint at = (g.y - 1) * p.k + k;
+        uint2 limits = 0;
+        const float x = ie_mx_normal(codes[at], scales[at / 32], limits);
+        prepared[at] = any(limits > uint2(126, 94)) ? as_type<float>(0x7fc00000u) : x;
+        return;
+    }
+    if (g.x) return;
+    threadgroup InkRank s;
+    ie_map<4>(p, status, ids, map, i, s);
+}
+
 // Adjacent MX blocks feed independent lo and hi chains for each live hit.
-template<uint H>
+template<uint H, bool Staged>
 inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
         thread const uint *dst, thread const uint *offset,
         device const uchar *thread *bank, device const uchar *codes, device const uchar *scales,
-        device ushort *out, uint2 g, uint lane) {
+        device ushort *out, uint2 g, uint lane, device const float *prepared) {
     uint2 limits = 0;
     float result[4 * H] = {};
     for (uint base = 0; base < p.k / 32; base += 64) {
@@ -737,8 +759,14 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
             }
             for (uint j = 0; j < H; ++j) {
                 const uint at = offset[j] + b * 32 + lane;
-                const float2 x = float2(ie_mx_normal(codes[at], scales[at / 32], limits),
-                                        ie_mx_normal(codes[at + 32], scales[at / 32 + 1], limits));
+                float2 x;
+                if constexpr (Staged) {
+                    x = float2(prepared[at], prepared[at + 32]);
+                    limits.x = max(limits.x, any(isnan(x)) ? 127u : 0u);
+                } else {
+                    x = float2(ie_mx_normal(codes[at], scales[at / 32], limits),
+                               ie_mx_normal(codes[at + 32], scales[at / 32 + 1], limits));
+                }
                 for (uint c = 0; c < 4; ++c)
                     acc[j * 4 + c] = fma(x, weight[c], acc[j * 4 + c]);
             }
@@ -781,15 +809,14 @@ kernel void inkling_expert_mxfp8_rows4(
     for (uint c = 0; c < 4; ++c)
         bank[c] = ie_column<false>(p, weights, up, p.bank[id], g.x * 4 + c, (p.k / 32) * 33);
     const uint offset = (p.slotted ? hit : g.y) * p.k;
-    ie_mx_hits<1>(p, status, &hit, &offset, bank, codes, scales, out, g.xy, lane);
+    ie_mx_hits<1, false>(p, status, &hit, &offset, bank, codes, scales, out, g.xy, lane, nullptr);
 }
 
-kernel void inkling_expert_mxfp8_grouped(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
-        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
-        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]],
-        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+template<bool Staged>
+inline void ie_mx_grouped(constant InkExpert &p, device atomic_uint *status,
+        device const uchar *codes, device const uchar *scales, device const uchar *weights,
+        device const uchar *up, device ushort *out, device const InkMap &map,
+        device const float *prepared, uint2 g, uint lane) {
     if (g.y >= map.size) return;
     device const InkHits &tile = map.tiles[g.y];
     device const uchar *bank[4];
@@ -805,11 +832,30 @@ kernel void inkling_expert_mxfp8_grouped(
         offset[i] = (p.slotted ? hit : hit / 8) * p.k;
     }
     switch (tile.count) {
-        case 1: ie_mx_hits<1>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
-        case 2: ie_mx_hits<2>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
-        case 3: ie_mx_hits<3>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
-        case 4: ie_mx_hits<4>(p, status, dst, offset, bank, codes, scales, out, g, lane); break;
+        case 1: ie_mx_hits<1, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 2: ie_mx_hits<2, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 3: ie_mx_hits<3, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 4: ie_mx_hits<4, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
     }
+}
+
+kernel void inkling_expert_mxfp8_grouped(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
+        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]],
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ie_mx_grouped<false>(p, status, codes, scales, weights, up, out, map, nullptr, g, lane);
+}
+
+kernel void inkling_expert_mxfp8_prepared(
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
+        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]],
+        device const float *prepared [[buffer(12)]],
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ie_mx_grouped<true>(p, status, codes, scales, weights, up, out, map, prepared, g, lane);
 }
 
 inline float ie_cap(float x, uint cap) {
