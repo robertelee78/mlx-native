@@ -25,14 +25,20 @@ struct Lane {
 
 // 0 = padding, 1 = malformed, 2..17 = incoming, >=18 = slab. Use a wide
 // tag so even a slab ending at UINT_MAX cannot collide with the sentinels.
+// Above every possible 32-bit slab offset, including the sentinel bias.
+constant ulong donor_tag = 1ul << 40;
 inline ulong select_key(constant Params &p, device const int *ids, uint row,
-                        uint end, uint width, uint slot) {
+                        uint end, uint width, uint slot, uint donor_rows) {
     if (slot < width) {
         uint pos = end - width + slot;
         if (pos >= p.start) return 2ul + (pos - p.start);
         return 18ul + p.ring + pos % 128;
     }
-    if (slot - width >= p.k || p.ratio == 0) return 0;
+    if (slot - width >= p.k) {
+        const uint donor = slot - width - p.k;
+        return donor < donor_rows ? donor_tag + donor : 0;
+    }
+    if (p.ratio == 0) return 0;
     int idx = ids[row * 512 + slot - width];
     if (idx == -1) return 0;
     if (idx < 0 || uint(idx) >= end / p.ratio) return 1;
@@ -40,7 +46,8 @@ inline ulong select_key(constant Params &p, device const int *ids, uint row,
 }
 
 inline device const bfloat *key(device const bfloat *cache, device const bfloat *block,
-                                ulong tag) {
+                                ulong tag, device const bfloat *bank = nullptr) {
+    if (bank && tag >= donor_tag) return bank + (tag - donor_tag) * 512;
     if (tag >= 18) return cache + (tag - 18) * 512;
     if (tag >= 2) return block + (tag - 2) * 512;
     return nullptr;
@@ -51,7 +58,7 @@ inline device const bfloat *key(device const bfloat *cache, device const bfloat 
 template<typename T, bool draft>
 inline void scores(device const bfloat *q, device const bfloat *cache,
                    device const bfloat *block, threadgroup const ulong *tags,
-                   Lane lane, uint parts, thread float *result) {
+                   Lane lane, uint parts, thread float *result, device const bfloat *bank = nullptr) {
     constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, draft,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
@@ -60,7 +67,7 @@ inline void scores(device const bfloat *q, device const bfloat *cache,
     auto acc = op.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     device const bfloat *keys[4];
-    for (uint i = 0; i < 4; ++i) keys[i] = key(cache, block, tags[lane.row + i * 8]);
+    for (uint i = 0; i < 4; ++i) keys[i] = key(cache, block, tags[lane.row + i * 8], bank);
     uint step = 512 / parts;
     for (uint start = 0; start < 512; start += step) {
         for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
@@ -152,30 +159,34 @@ inline float2 merge_fixed(device const float *row, uint col, float sink, thread 
 
 } // namespace ds41_decode
 
-kernel void deepseek41_decode_split(
+template<bool Bank>
+kernel void ds41_split(
     constant ds41_decode::Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
     device const bfloat *cache [[buffer(2)]], device const bfloat *block [[buffer(3)]],
     device const int *ids [[buffer(4)]], device float *scratch [[buffer(5)]],
+    device const bfloat *bank [[buffer(7)]], constant uint &bank_rows [[buffer(8)]],
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint id [[thread_index_in_simdgroup]]) {
     using namespace ds41_decode;
+    device const bfloat *donor = Bank ? bank : nullptr;
+    const uint extra = Bank ? bank_rows : 0;
     const uint head = group.y * 64 + group.x * 16;
     const uint end = p.start + group.y + 1;
-    const uint width = min(end, 128u), total = width + p.k;
+    const uint width = min(end, 128u), total = width + p.k + extra;
     const uint chunk = (total + p.splits - 1) / p.splits;
     const uint first = group.z * chunk;
     const uint count = min(chunk, total - min(total, first));
     threadgroup ulong tags[128];
     threadgroup float maxima[4][16], sums[4][16];
     threadgroup half2 weights[16 * 128];
-    tags[tid] = tid < count ? select_key(p, ids, group.y, end, width, first + tid) : 0;
+    tags[tid] = tid < count ? select_key(p, ids, group.y, end, width, first + tid, extra) : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     Lane lane(id);
     const uint offset = 32 * sg;
     float score[16] = {};
     if (offset < count) scores<bfloat, false>(q + head * 512, cache, block,
-                                             tags + offset, lane, 1, score);
+                                             tags + offset, lane, 1, score, donor);
     float maximum[2] = {-INFINITY, -INFINITY};
     for (uint e = 0; e < 16; ++e) {
         uint i = (e / 4) % 2;
@@ -232,8 +243,8 @@ kernel void deepseek41_decode_split(
             remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
         for (uint e = 0; e < 16; ++e) right[e] = 0.0f;
         for (uint k = 0; k < count; k += 16) {
-            auto lo = key(cache, block, tags[k + lane.row]);
-            auto hi = key(cache, block, tags[k + lane.row + 8]);
+            auto lo = key(cache, block, tags[k + lane.row], donor);
+            auto hi = key(cache, block, tags[k + lane.row + 8], donor);
             for (uint e = 0; e < 8; ++e) {
                 half2 w = weights[k * 16 + id * 8 + e];
                 high[e] = w.x;
@@ -262,6 +273,10 @@ kernel void deepseek41_decode_split(
         }
     }
 }
+
+typedef decltype(ds41_split<false>) DS41SplitFn;
+template [[host_name("deepseek41_decode_split")]] kernel DS41SplitFn ds41_split<false>;
+template [[host_name("deepseek41_decode_bank_split")]] kernel DS41SplitFn ds41_split<true>;
 
 kernel void deepseek41_decode_merge(
     constant ds41_decode::Params &p [[buffer(0)]], device const float *scratch [[buffer(1)]],
@@ -394,30 +409,34 @@ kernel void deepseek41_decode_dspark(
 // A compiled verify region has more than six rows. Keep one running
 // softmax per SIMD group. The one-part case includes the sink in the
 // first fold; longer compressed prefixes use the ordinary merge pass.
-kernel void deepseek41_decode_region(
+template<bool Bank>
+kernel void ds41_region(
     constant ds41_decode::Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
     device const bfloat *cache [[buffer(2)]], device const bfloat *block [[buffer(3)]],
     device const int *ids [[buffer(4)]], device float *scratch [[buffer(5)]],
     device const float *sinks [[buffer(6)]],
+    device const bfloat *bank [[buffer(7)]], constant uint &bank_rows [[buffer(8)]],
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     using namespace ds41_decode;
+    device const bfloat *donor = Bank ? bank : nullptr;
+    const uint extra = Bank ? bank_rows : 0;
     const uint head = group.y * 64 + group.x;
     const uint end = p.start + group.y + 1;
     const uint width = min(end, 128u);
-    const uint step = (width + p.k + p.splits - 1) / p.splits;
-    const uint limit = min(width + p.k, (group.z + 1) * step);
+    const uint step = (width + p.k + extra + p.splits - 1) / p.splits;
+    const uint limit = min(width + p.k + extra, (group.z + 1) * step);
     float4 query[4], acc[4] = {};
     for (uint j = 0; j < 4; ++j)
         query[j] = float4(*(device const packed_bfloat4 *)(q + head * 512 + lane * 16 + 4 * j));
     float peak = -INFINITY, sum = 0;
     for (uint t = group.z * step + sg; t < limit; t += 8) {
-        const ulong tag = select_key(p, ids, group.y, end, width, t);
+        const ulong tag = select_key(p, ids, group.y, end, width, t, extra);
         if (tag < 2) {
             if (tag) sum = NAN; // Preserve malformed picks through the merge.
             continue;
         }
-        device const bfloat *row = key(cache, block, tag) + lane * 16;
+        device const bfloat *row = key(cache, block, tag, donor) + lane * 16;
         float4 x[4];
         float dot = 0;
         for (uint j = 0; j < 4; ++j) {
@@ -457,3 +476,7 @@ kernel void deepseek41_decode_region(
         scratch[offset + 513] = total;
     }
 }
+
+typedef decltype(ds41_region<false>) DS41RegionFn;
+template [[host_name("deepseek41_decode_region")]] kernel DS41RegionFn ds41_region<false>;
+template [[host_name("deepseek41_decode_bank_region")]] kernel DS41RegionFn ds41_region<true>;

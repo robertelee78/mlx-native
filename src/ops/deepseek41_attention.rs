@@ -54,6 +54,25 @@ fn error(message: &str) -> MlxError {
     MlxError::InvalidArgument(format!("deepseek41_attention: {message}"))
 }
 
+/// The immutable donor is not indexed by real positions. Its only public
+/// coordinates are its own row count and the owning compression ratio.
+pub(super) fn donor(
+    bank: Option<&MlxBuffer>,
+    ratio: u32,
+) -> Result<(u32, Option<crate::encoder::MemRange>)> {
+    let Some(bank) = bank else {
+        return Ok((0, None));
+    };
+    let [1, rows, DIM] = *bank.shape() else {
+        return Err(error("expected donor [1, rows, 512]"));
+    };
+    if !matches!((ratio, rows), (1, 2..=128) | (2, 1..=64)) || (ratio == 1 && rows % 2 != 0) {
+        return Err(error("expected 2..=128 even donor tokens at ratio 1 or 2"));
+    }
+    let range = validate(bank, DType::BF16, bank.shape(), false)?;
+    Ok((rows as u32, Some(range)))
+}
+
 fn pipeline<'a>(
     registry: &'a mut KernelRegistry,
     device: &MlxDevice,
@@ -77,8 +96,15 @@ fn rotary_geometry(input: &MlxBuffer, phases: &MlxBuffer) -> Result<[usize; 4]> 
     let [_, tail] = *phases.shape() else {
         return Err(error("expected [rows, tail] phases"));
     };
-    if rows == 0 || rows > u32::MAX as usize || heads == 0 || heads > HEADS
-        || dim > DIM || dim % 2 != 0 || tail == 0 || tail > dim || tail % 2 != 0
+    if rows == 0
+        || rows > u32::MAX as usize
+        || heads == 0
+        || heads > HEADS
+        || dim > DIM
+        || dim % 2 != 0
+        || tail == 0
+        || tail > dim
+        || tail % 2 != 0
     {
         return Err(error("invalid rotary geometry"));
     }
@@ -214,7 +240,9 @@ pub fn dispatch_deepseek41_dspark_attention(
         || ring.shape() != [1, WINDOW as usize, DIM]
         || !matches!(q.shape(), [1, 2 | 5, HEADS, DIM])
     {
-        return Err(error("invalid DSpark ring, visible length or block geometry"));
+        return Err(error(
+            "invalid DSpark ring, visible length or block geometry",
+        ));
     }
     let p = DeepSeek41AttentionParams {
         start_pos: 0,
@@ -252,22 +280,31 @@ fn dispatch(
         .ok()
         .and_then(|n| p.start_pos.checked_add(n))
         .ok_or_else(|| error("position overflow"))?;
-    let ring_end = p.window_offset.checked_add(WINDOW).ok_or_else(|| error("ring overflow"))?;
+    let ring_end = p
+        .window_offset
+        .checked_add(WINDOW)
+        .ok_or_else(|| error("ring overflow"))?;
     if ring_end as usize > capacity {
         return Err(error("ring exceeds slab capacity"));
     }
     let visible = end.checked_div(p.ratio).unwrap_or(0);
     if visible != 0 {
-        let compressed_end = p.compressed_offset.checked_add(visible)
+        let compressed_end = p
+            .compressed_offset
+            .checked_add(visible)
             .ok_or_else(|| error("compressed extent overflow"))?;
         if compressed_end as usize > capacity
             || (p.compressed_offset < ring_end && p.window_offset < compressed_end)
         {
-            return Err(error("compressed KV exceeds slab capacity or overlaps ring"));
+            return Err(error(
+                "compressed KV exceeds slab capacity or overlaps ring",
+            ));
         }
     }
     if top_k.is_some() != (visible != 0) {
-        return Err(error("top_k required exactly when compressed KV is visible"));
+        return Err(error(
+            "top_k required exactly when compressed KV is visible",
+        ));
     }
 
     let shape = [1, rows, HEADS, DIM];
@@ -283,7 +320,13 @@ fn dispatch(
         .transpose()?;
     let flag = validate(invalid, DType::U32, &[1], true)?;
     let dst = validate(output, DType::BF16, &shape, true)?;
-    let reads = [Some(query), Some(cache), Some(incoming), Some(sink), indices];
+    let reads = [
+        Some(query),
+        Some(cache),
+        Some(incoming),
+        Some(sink),
+        indices,
+    ];
     let writes = [Some(flag), Some(dst), scratch];
     for (i, &range) in writes.iter().enumerate() {
         let Some((start, end)) = range else { continue };
@@ -303,7 +346,11 @@ fn dispatch(
     } else {
         None
     };
-    let finish = pipeline(registry, device, if scores.is_some() { REDUCE } else { FLASH })?;
+    let finish = pipeline(
+        registry,
+        device,
+        if scores.is_some() { REDUCE } else { FLASH },
+    )?;
     let threads = MTLSize::new(THREADS, 1, 1);
     // With no visible compressed keys, disable the entire suffix, including
     // its index reads. The unused Metal binding needs no extra allocation.
