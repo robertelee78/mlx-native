@@ -49,9 +49,11 @@ kernel void inkling_expert_tensor_dot(
         const uint slot = tile.dst[min(r + j * 8, tile.count - 1)];
         base[j] = (p.slotted ? slot : slot / 8) * (p.k / 4) + pack;
     }
-    device const uchar *bank[4];
-    for (uint j = 0; j < 4; ++j)
-        bank[j] = ie_column<true>(p, weights, up, tile.bank, col + r + j * 8, p.k / 64 * 36);
+    // Cooperative B columns r + 8*j belong to the same lane. Feed them
+    // from adjacent physical columns 4*r + j so one uchar4 fetch serves
+    // all four. Undo this permutation before selecting the output scale.
+    device const uchar4 *bank = (device const uchar4 *)ie_column<true>(
+        p, weights, up, tile.bank, col + r * 4, p.k / 64 * 36);
 
     // Each K16 operand is an integer of magnitude <= 12*15 times its
     // block's power of two. Even the sum of absolute products fits in
@@ -77,12 +79,15 @@ kernel void inkling_expert_tensor_dot(
                     const half4 v = prepared[base[j] + pos * 16 + h * 4];
                     for (uint i = 0; i < 4; ++i) a[j * 4 + i] = v[i];
                 }
+                device const uchar4 *ptr = bank + pos * 36;
+                const uchar4 scales = ptr[h];
+                const uint off = 4 + h * 8 + pack * 2;
+                const uchar4 low = ptr[off], high = ptr[off + 1];
+                bad |= any(scales >= uchar4(127));
+                const half4 block_scale = as_type<half4>((ushort4(scales) & 127u) << 7u);
                 for (uint j = 0; j < 4; ++j) {
-                    device const uchar *ptr = bank[j] + pos * 144;
-                    const uchar s = ptr[4 * h];
-                    const uint off = 16 + h * 32 + pack * 8;
-                    const half2 lo = ie_panel_base(ptr[off], s, bad);
-                    const half2 hi = ie_panel_base(ptr[off + 4], s, bad);
+                    const half2 lo = as_type<half2>(ie_pair_bits[low[j]]) * block_scale[j];
+                    const half2 hi = as_type<half2>(ie_pair_bits[high[j]]) * block_scale[j];
                     b[j * 4] = lo.x;
                     b[j * 4 + 1] = lo.y;
                     b[j * 4 + 2] = hi.x;
@@ -115,7 +120,9 @@ kernel void inkling_expert_tensor_dot(
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         const auto index = acc.get_multidimensional_index(i);
         if (index[1] >= tile.count) continue;
-        const uint slot = tile.dst[index[1]], at = slot * p.n + col + index[0];
+        const uint slot = tile.dst[index[1]];
+        const uint channel = col + (index[0] & 7u) * 4 + index[0] / 8;
+        const uint at = slot * p.n + channel;
         const float factor = outer[p.slotted ? slot : slot / 8];
         const float sf = (p.split && (at & 1u)) ? up_factors[tile.bank] : factors[tile.bank];
         if (!ie_bounded(factor) || !ie_bounded(sf)) {
