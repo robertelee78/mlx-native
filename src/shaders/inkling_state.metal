@@ -541,7 +541,13 @@ inline void ink_ordered_dot(device const float *v, device const float *q, float 
     // halves down to four lanes. Do not replace the final left fold.
     if (t < 64) {
         float dot = 0;
-        for (uint i = t; i < 2304; i += 64) dot = fma(q[i], v[i] * scale, dot);
+        // Each of the 64 lanes consumes exactly 2304 / 64 elements. Make
+        // that trip count visible without deriving it from the lane index.
+        #pragma unroll
+        for (uint k = 0; k < 36; ++k) {
+            const uint i = t + k * 64;
+            dot = fma(q[i], v[i] * scale, dot);
+        }
         s[t] = dot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

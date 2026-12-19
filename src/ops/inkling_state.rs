@@ -1046,6 +1046,69 @@ impl Batch {
         );
         Ok(())
     }
+    fn commit_args<'a>(
+        &self,
+        cache: &VisitCache<'a>,
+        keys: &'a MlxBuffer,
+        values: &'a MlxBuffer,
+        raw: [&'a MlxBuffer; 4],
+    ) -> Result<[Arg<'a>; 12]> {
+        let n = self.rows();
+        let [k, v, kh, vh, ah, fh] = self.cache_planes(cache)?;
+        Ok([
+            b(keys, &[n, 8, 128])?,
+            b(values, &[n, 8, 128])?,
+            f(raw[0], &[n, K])?,
+            f(raw[1], &[n, K])?,
+            f(raw[2], &[n, W])?,
+            f(raw[3], &[n, W])?,
+            k,
+            v,
+            kh,
+            vh,
+            ah,
+            fh,
+        ])
+    }
+
+    /// Finish and publish one fully accepted row. Same inputs as an FFN
+    /// writer followed by commit; advance the host only after success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_ffn_commit(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        cache: &VisitCache<'_>,
+        keys: &MlxBuffer,
+        values: &MlxBuffer,
+        raw: [&MlxBuffer; 4],
+        taps: &MlxBuffer,
+        live: &MlxBuffer,
+        result: &MlxBuffer,
+    ) -> Result<()> {
+        if self.rows() != 1 {
+            return Err(error("expected a single accepted FFN row"));
+        }
+        let commit = self.commit_args(cache, keys, values, raw)?;
+        check(e, d, &commit)?;
+        let extra = [b(taps, &[4, W])?, f(live, &[1, W])?, out(result, &[1, W])?];
+        check_more(e, d, &extra, &commit)?;
+        // The only shared mutable binding is FFN history. ink_conv reads
+        // lags 1..=3 from it, never the current slot (lag zero comes from
+        // raw). A multi-row commit could replace those lags before use.
+        let [taps, live, result] = extra;
+        let writer = [commit[5], taps, commit[11].input(), live, live, result];
+        let wp = pipeline(r, d, WRITE, 256, 0)?.clone();
+        let cp = pipeline(r, d, COMMIT, 256, 0)?;
+        let grid = MTLSize::new(9, 1, 1);
+        let mut p = self.p;
+        p.stage = 2;
+        encode_part(e, &wp, &writer, &p, grid, 256);
+        encode(e, cp, &commit, &self.p, grid, 256);
+        Ok(())
+    }
+
     /// Publish only accepted prefixes. `raw` = K, V, attention and FFN
     /// pre-convolution F32 rows in that order. No whole-cache copies. Advance
     /// host cursors by `accepted` after successful command completion only.
@@ -1068,21 +1131,7 @@ impl Batch {
             return Err(error("accepted count exceeds lane prefix"));
         }
         p.valid[..l].copy_from_slice(accepted);
-        let [k, v, kh, vh, ah, fh] = self.cache_planes(cache)?;
-        let args = [
-            b(keys, &[n, 8, 128])?,
-            b(values, &[n, 8, 128])?,
-            f(raw[0], &[n, K])?,
-            f(raw[1], &[n, K])?,
-            f(raw[2], &[n, W])?,
-            f(raw[3], &[n, W])?,
-            k,
-            v,
-            kh,
-            vh,
-            ah,
-            fh,
-        ];
+        let args = self.commit_args(cache, keys, values, raw)?;
         check(e, d, &args)?;
         encode(
             e,

@@ -791,6 +791,105 @@ fn state_cost() {
 }
 
 #[test]
+fn ffn_commit_matches_separate_at_history_and_local_wrap() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let taps = bf(&d, &[4, W], |i| (1 + i / W) as f32 / 9.);
+    let live = f(&d, &[1, W], |i| (i % 17) as f32 / 31.);
+    let out = [0, 1].map(|_| buf(&d, DType::F32, &[1, W]));
+    for (mode, capacity) in [
+        (Attention::Local, 1024),
+        (Attention::Global { capacity: 1029 }, 1029),
+    ] {
+        let planes = [0, 1].map(|_| [0, 1].map(|_| bf(&d, &[1, capacity, 8, D], |_| -7.)));
+        let hist = [0, 1].map(|_| [K, K, W, W].map(|w| bf(&d, &[1, 4, w], |i| (i / w + 1) as f32)));
+        let cache = [0, 1].map(|i| VisitCache {
+            keys: &planes[i][0],
+            values: &planes[i][1],
+            key_history: &hist[i][0],
+            value_history: &hist[i][1],
+            attention_history: &hist[i][2],
+            ffn_history: &hist[i][3],
+        });
+        for pos in (0..6).chain(1020..1029) {
+            let batch = Batch::new(mode, 1, &[lane(pos, 1)]).unwrap();
+            let kv = [0, 1].map(|j| bf(&d, &[1, 8, D], |i| code(pos as usize, j, i, 0)));
+            let raw =
+                [K, K, W, W].map(|w| f(&d, &[1, w], |i| ((i + pos as usize) % 41) as f32 / 23.));
+            let mut e = d.command_encoder().unwrap();
+            if pos == 0 {
+                let multi = Batch::new(mode, 2, &[lane(0, 1)]).unwrap();
+                e.start_capture();
+                for (bad, dst) in [(&multi, &out[1]), (&batch, &raw[2])] {
+                    assert!(bad
+                        .dispatch_ffn_commit(
+                            &mut e,
+                            &mut r,
+                            &d,
+                            &cache[1],
+                            &kv[0],
+                            &kv[1],
+                            raw.each_ref(),
+                            &taps,
+                            &live,
+                            dst
+                        )
+                        .is_err());
+                }
+                assert!(e.take_capture().unwrap().is_empty());
+            }
+            batch
+                .dispatch_writer(
+                    &mut e,
+                    &mut r,
+                    &d,
+                    &cache[0],
+                    &raw[3],
+                    &taps,
+                    &live,
+                    Finish::Ffn,
+                    &out[0],
+                )
+                .unwrap();
+            batch
+                .dispatch_commit(
+                    &mut e,
+                    &mut r,
+                    &d,
+                    &cache[0],
+                    &kv[0],
+                    &kv[1],
+                    raw.each_ref(),
+                    &[1],
+                )
+                .unwrap();
+            batch
+                .dispatch_ffn_commit(
+                    &mut e,
+                    &mut r,
+                    &d,
+                    &cache[1],
+                    &kv[0],
+                    &kv[1],
+                    raw.each_ref(),
+                    &taps,
+                    &live,
+                    &out[1],
+                )
+                .unwrap();
+            e.commit_and_wait().unwrap();
+            assert_eq!(fs(&out[0]), fs(&out[1]));
+            for j in 0..4 {
+                assert_eq!(bs(&hist[0][j]), bs(&hist[1][j]));
+            }
+        }
+        for j in 0..2 {
+            assert_eq!(bs(&planes[0][j]), bs(&planes[1][j]));
+        }
+    }
+}
+
+#[test]
 fn shared_weights_distinct_visit_rings_and_oversized_chunk() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();

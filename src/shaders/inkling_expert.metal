@@ -7,9 +7,6 @@ inline float ie_sum(float x) {
         x = ie_add(x, simd_shuffle_xor(x, step));
     return x;
 }
-inline float ie_sigmoid(float x) {
-    return precise::divide(1.0f, 1.0f + precise::exp(-x));
-}
 
 // BF16 values with exponent in [-56,56] are multiples of 2^-63 and
 // smaller than 2^57. Their products and all rounded partials are on the
@@ -699,6 +696,7 @@ inline float ie_mx_normal(uint x, uint scale, thread uint2 &limits) {
     return ie_mx_values[x] * as_type<float>(scale << 23u);
 }
 
+template<bool Panel>
 inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar *codes,
         device const uchar *scales, uint lane, thread bool &bad) {
     float result = 0;
@@ -706,8 +704,8 @@ inline float ie_mx_ordered_dot(uint k, device const uchar *w, device const uchar
         float lo = 0, hi = 0;
         const uint end = min(base + 2048, k);
         for (uint i = base + lane; i < end; i += 32) {
-            device const uchar *block = w + (i / 32) * 33;
-            const float weight = ie_mx(block[1 + lane], block[0], bad);
+            device const uchar *block = w + (i / 32) * (Panel ? 132 : 33);
+            const float weight = ie_mx(block[Panel ? 4 * lane : 1 + lane], block[Panel ? 128 : 0], bad);
             const float x = ie_mx(codes[i], scales[i / 32], bad);
             if (i & 32u) hi = ie_ordered_mac(x, weight, hi);
             else lo = ie_ordered_mac(x, weight, lo);
@@ -740,7 +738,7 @@ kernel void inkling_expert_mxfp8_stage(
 }
 
 // Adjacent MX blocks feed independent lo and hi chains for each live hit.
-template<uint H, bool Staged>
+template<uint H, bool Staged, bool Panel>
 inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
         thread const uint *dst, thread const uint *offset,
         device const uchar *thread *bank, device const uchar *codes, device const uchar *scales,
@@ -752,10 +750,19 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
         const uint end = min(base + 64, p.k / 32);
         for (uint b = base; b < end; b += 2) {
             float2 weight[4];
-            for (uint i = 0; i < 4; ++i) {
-                device const uchar *a = bank[i] + b * 33;
-                weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], limits),
-                                   ie_mx_normal(a[34 + lane], a[33], limits));
+            if constexpr (Panel) {
+                device const uchar4 *block = (device const uchar4 *)bank[0] + b * 33;
+                const uchar4 va = block[lane], vb = block[33 + lane];
+                const uchar4 sa = block[32], sb = block[65];
+                for (uint i = 0; i < 4; ++i)
+                    weight[i] = float2(ie_mx_normal(va[i], sa[i], limits),
+                                       ie_mx_normal(vb[i], sb[i], limits));
+            } else {
+                for (uint i = 0; i < 4; ++i) {
+                    device const uchar *a = bank[i] + b * 33;
+                    weight[i] = float2(ie_mx_normal(a[1 + lane], a[0], limits),
+                                       ie_mx_normal(a[34 + lane], a[33], limits));
+                }
             }
             for (uint j = 0; j < H; ++j) {
                 const uint at = offset[j] + b * 32 + lane;
@@ -777,7 +784,7 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
         bool bad = false;
         for (uint j = 0; j < H; ++j)
             for (uint c = 0; c < 4; ++c)
-                result[j * 4 + c] = ie_mx_ordered_dot(p.k, bank[c], codes + offset[j],
+                result[j * 4 + c] = ie_mx_ordered_dot<Panel>(p.k, bank[c], codes + offset[j],
                                                       scales + offset[j] / 32, lane, bad);
         if (simd_any(bad) && !lane) ie_error(status);
     }
@@ -786,18 +793,19 @@ inline void ie_mx_hits(constant InkExpert &p, device atomic_uint *status,
             out[dst[j] * p.n + g.x * 4 + c] = ie_round(result[j * 4 + c], status);
 }
 
-// One to four fully active rows: decode the input once per four
-// adjacent columns without materializing the grouped expert map.
-kernel void inkling_expert_mxfp8_rows4(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
-        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
-        device const uint *ids [[buffer(9)]], device ushort *out [[buffer(10)]],
-        uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+// No grouped map needed. Mask padding before reading IDs or activations.
+template<bool Panel>
+inline void ie_mx_rows(constant InkExpert &p, device atomic_uint *status,
+        device const uchar *codes, device const uchar *scales, device const uchar *weights,
+        device const uchar *up, device const uint *ids, device ushort *out, uint3 g, uint lane) {
+    const uint hit = g.y * 8 + g.z;
+    if (Panel && !ie_active(p, g.y)) {
+        if (!lane) for (uint c = 0; c < 4; ++c) out[hit * p.n + g.x * 4 + c] = 0;
+        return;
+    }
     uint current;
     const uint rank = ie_rank(ids + g.y * 8, lane, current);
     const uint id = simd_min(rank == g.z ? current : 128u);
-    const uint hit = g.y * 8 + g.z;
     if (id >= 128 || p.bank[id] >= p.experts) {
         if (!lane) {
             ie_error(status);
@@ -807,12 +815,25 @@ kernel void inkling_expert_mxfp8_rows4(
     }
     device const uchar *bank[4];
     for (uint c = 0; c < 4; ++c)
-        bank[c] = ie_column<false>(p, weights, up, p.bank[id], g.x * 4 + c, (p.k / 32) * 33);
+        bank[c] = ie_column<Panel>(p, weights, up, p.bank[id], g.x * 4 + c, (p.k / 32) * 33);
     const uint offset = (p.slotted ? hit : g.y) * p.k;
-    ie_mx_hits<1, false>(p, status, &hit, &offset, bank, codes, scales, out, g.xy, lane, nullptr);
+    ie_mx_hits<1, false, Panel>(p, status, &hit, &offset, bank, codes, scales, out, g.xy, lane, nullptr);
 }
 
-template<bool Staged>
+#define IE_MX_ROWS(NAME, PANEL) \
+kernel void NAME( \
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]], \
+        device const uint *ids [[buffer(9)]], device ushort *out [[buffer(10)]], \
+        uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    ie_mx_rows<PANEL>(p, status, codes, scales, weights, up, ids, out, g, lane); \
+}
+IE_MX_ROWS(inkling_expert_mxfp8_rows4, false)
+IE_MX_ROWS(inkling_expert_mxfp8_panel_rows, true)
+#undef IE_MX_ROWS
+
+template<bool Staged, bool Panel>
 inline void ie_mx_grouped(constant InkExpert &p, device atomic_uint *status,
         device const uchar *codes, device const uchar *scales, device const uchar *weights,
         device const uchar *up, device ushort *out, device const InkMap &map,
@@ -821,55 +842,48 @@ inline void ie_mx_grouped(constant InkExpert &p, device atomic_uint *status,
     device const InkHits &tile = map.tiles[g.y];
     device const uchar *bank[4];
     uint offset[4], dst[4];
-    const uint width = p.split ? p.n / 2 : p.n;
     for (uint i = 0; i < 4; ++i) {
         const uint col = g.x * 4 + i;
-        const bool upper = p.split && (col & 1u);
-        bank[i] = (upper ? up : weights) +
-            (tile.bank * width + (p.split ? col / 2 : col)) * (p.k / 32) * 33;
+        bank[i] = ie_column<Panel>(p, weights, up, tile.bank, col, (p.k / 32) * 33);
         const uint hit = tile.dst[i < tile.count ? i : 0];
         dst[i] = hit;
         offset[i] = (p.slotted ? hit : hit / 8) * p.k;
     }
     switch (tile.count) {
-        case 1: ie_mx_hits<1, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
-        case 2: ie_mx_hits<2, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
-        case 3: ie_mx_hits<3, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
-        case 4: ie_mx_hits<4, Staged>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 1: ie_mx_hits<1, Staged, Panel>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 2: ie_mx_hits<2, Staged, Panel>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 3: ie_mx_hits<3, Staged, Panel>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
+        case 4: ie_mx_hits<4, Staged, Panel>(p, status, dst, offset, bank, codes, scales, out, g, lane, prepared); break;
     }
 }
 
-kernel void inkling_expert_mxfp8_grouped(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
-        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
-        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]],
-        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    ie_mx_grouped<false>(p, status, codes, scales, weights, up, out, map, nullptr, g, lane);
+#define IE_MX_GROUPED(NAME, PANEL) \
+kernel void NAME( \
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]], \
+        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]], \
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    ie_mx_grouped<false, PANEL>(p, status, codes, scales, weights, up, out, map, nullptr, g, lane); \
 }
+IE_MX_GROUPED(inkling_expert_mxfp8_grouped, false)
+IE_MX_GROUPED(inkling_expert_mxfp8_panel_grouped, true)
+#undef IE_MX_GROUPED
 
-kernel void inkling_expert_mxfp8_prepared(
-        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
-        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
-        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]],
-        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]],
-        device const float *prepared [[buffer(12)]],
-        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    ie_mx_grouped<true>(p, status, codes, scales, weights, up, out, map, prepared, g, lane);
+#define IE_MX_PREPARED(NAME, PANEL) \
+kernel void NAME( \
+        constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]], \
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]], \
+        device const uchar *weights [[buffer(5)]], device const uchar *up [[buffer(7)]], \
+        device ushort *out [[buffer(10)]], device const InkMap &map [[buffer(11)]], \
+        device const float *prepared [[buffer(12)]], \
+        uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    ie_mx_grouped<true, PANEL>(p, status, codes, scales, weights, up, out, map, prepared, g, lane); \
 }
+IE_MX_PREPARED(inkling_expert_mxfp8_prepared, false)
+IE_MX_PREPARED(inkling_expert_mxfp8_panel_prepared, true)
+#undef IE_MX_PREPARED
 
-inline float ie_cap(float x, uint cap) {
-    const uint a = ie_mag(x), e = a >> 23;
-    // In this range tanh is the identity at F32 precision. Preserve the
-    // rounded subnormal quotient before multiplying the cap back in.
-    if (e <= (cap == 4 ? 2u : 5u)) {
-        const uint m = e ? ((a & 0x7fffffu) | 0x800000u) << (e - 1) : a;
-        const uint q = m / cap, rem = (m % cap) * 2;
-        const uint rounded = q + uint(rem > cap || (rem == cap && (q & 1u)));
-        return ie_mul(as_type<float>((as_type<uint>(x) & 0x80000000u) | rounded), float(cap));
-    }
-    return precise::tanh(precise::divide(x, float(cap))) * float(cap);
-}
 
 kernel void inkling_expert_swiglu(
         constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
@@ -879,10 +893,7 @@ kernel void inkling_expert_swiglu(
     if (col >= p.n || g.y >= p.rows * p.slots) return;
     const uint i = g.y * p.n + col;
     if (!ie_active(p, g.y / p.slots)) { mid[i] = 0; return; }
-    const float gate = ie_bf(w13[i * 2]), up = ie_bf(w13[i * 2 + 1]);
-    if (!ie_finite(gate) || !ie_finite(up)) { ie_error(status); mid[i] = 0; return; }
-    const float gated = ie_mul(ie_cap(gate, 4), ie_sigmoid(gate));
-    mid[i] = ie_round(ie_mul(gated, ie_cap(up, 25)), status);
+    mid[i] = ie_mid(w13, i, status);
 }
 
 kernel void inkling_expert_reduce(

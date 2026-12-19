@@ -279,6 +279,116 @@ fn samples(k: usize, stride: usize, valid: &[u32]) -> Vec<f32> {
 }
 
 #[test]
+fn slotted_swiglu_matches_materialized_bf16_before_packing() {
+    use mlx_native::ops::inkling_expert;
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for (stride, valid, prior, bad) in [
+        (1, &[1][..], 0, false),
+        (4, &[4], 0x80000000, false),
+        (5, &[5], 0, false),
+        (7, &[7, 2, 0, 5], 0, false),
+        (7, &[7, 2, 0, 5], 0x80000000, true),
+        (127, &[127], 0, false),
+    ] {
+        let x = samples(1152, stride, valid);
+        let mut w13 = buf(&d, DType::BF16, &[x.len() / 1152, 2304]);
+        let pairs = w13.as_mut_slice::<u16>().unwrap();
+        for (row, src) in pairs.chunks_exact_mut(2304).zip(x.chunks_exact(1152)) {
+            for (i, pair) in row.chunks_exact_mut(2).enumerate() {
+                pair[0] = (src[i].to_bits() >> 16) as u16;
+                pair[1] = (src[1151 - i].to_bits() >> 16) as u16;
+            }
+        }
+        pairs[..10].copy_from_slice(&[
+            0, 0x8000, 0x8001, 0x4080, 0x7f7f, 0xff7f, 0x0080, 0x3f80, 0xc080, 0x0001,
+        ]);
+        if bad {
+            pairs[2303] = 0x7f80;
+            pairs[2304] = 0x7fc0;
+        }
+        let before = pairs.to_vec();
+        let mut split = Case::new(&d, &x, 1152, true, false);
+        let mut fused = Case::new(&d, &x, 1152, true, false);
+        split.status.as_mut_slice::<u32>().unwrap()[0] = prior;
+        fused.status.as_mut_slice::<u32>().unwrap()[0] = prior;
+        let b = Batch::new(stride as u32, valid).unwrap();
+        let mut e = d.command_encoder().unwrap();
+        inkling_expert::Batch::new(stride as u32, valid)
+            .unwrap()
+            .dispatch_swiglu(&mut e, &mut r, &d, &w13, &split.input, &split.status)
+            .unwrap();
+        split.dispatch(&mut e, &mut r, &d, b);
+        b.dispatch_swiglu_nvfp4(&mut e, &mut r, &d, &w13, fused.planes(), &fused.status)
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        origin(&r, "inkling_activation_swiglu_nvfp4");
+        for c in [&split, &fused] {
+            exact(
+                "status",
+                c.status.as_slice::<u32>().unwrap(),
+                &[prior | u32::from(bad)],
+            );
+        }
+        exact("W13", w13.as_slice::<u16>().unwrap(), &before);
+        exact(
+            "codes",
+            fused.codes.as_slice::<u8>().unwrap(),
+            split.codes.as_slice().unwrap(),
+        );
+        exact(
+            "scales",
+            fused.scales.as_slice::<u8>().unwrap(),
+            split.scales.as_slice().unwrap(),
+        );
+        exact(
+            "outer",
+            fused.outer.unwrap().as_slice::<u32>().unwrap(),
+            split.outer.unwrap().as_slice().unwrap(),
+        );
+    }
+}
+
+#[test]
+fn swiglu_rejects_wrong_source_and_aliased_planes_before_dispatch() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut e = d.command_encoder().unwrap();
+    let batch = Batch::new(1, &[1]).unwrap();
+    let c = Case::new(&d, &[0.; 8 * 1152], 1152, true, false);
+    let w13 = buf(&d, DType::BF16, &[8, 2304]);
+    let overlap = c
+        .codes
+        .slice_view(16, 8 * 72)
+        .with_shape(vec![8, 72])
+        .unwrap();
+    for (input, out) in [
+        (&c.input, c.planes()),
+        (
+            &w13,
+            Planes {
+                outer: None,
+                ..c.planes()
+            },
+        ),
+        (
+            &w13,
+            Planes {
+                scales: &overlap,
+                ..c.planes()
+            },
+        ),
+    ] {
+        assert!(batch
+            .dispatch_swiglu_nvfp4(&mut e, &mut r, &d, input, out, &c.status)
+            .is_err());
+    }
+    c.dispatch(&mut e, &mut r, &d, batch);
+    e.commit_and_wait().unwrap();
+    c.check(&reference(&[0.; 8 * 1152], 1152, true));
+}
+
+#[test]
 fn decode_verify_and_prefill_skip_poisoned_slotted_tails() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
