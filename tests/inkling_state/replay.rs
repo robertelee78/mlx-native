@@ -354,7 +354,7 @@ fn real_layer_replay() {
         for name in [
             "queries",
             "kv",
-            "attention",
+            "attention_short",
             "depth",
             "norm",
             "writer",

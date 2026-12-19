@@ -28,7 +28,10 @@ pub use head::{PackedHead, PackedInput, PackedOutput};
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
 const ATTN: &str = "inkling_state_attention";
+const ATTN_SHORT: &str = "inkling_state_attention_short";
+const ATTN_FRESH: &str = "inkling_state_attention_fresh";
 const ATTN_CHECK: &str = "inkling_state_attention_check";
+const PROMPT_CHECK: &str = "inkling_state_prompt_check";
 const WRITE: &str = "inkling_state_writer";
 const COMMIT: &str = "inkling_state_commit";
 const DEPTH: &str = "inkling_state_depth";
@@ -50,7 +53,10 @@ pub(crate) const KERNELS: &[&str] = &[
     Q,
     KV,
     ATTN,
+    ATTN_SHORT,
+    ATTN_FRESH,
     ATTN_CHECK,
+    PROMPT_CHECK,
     WRITE,
     COMMIT,
     DEPTH,
@@ -908,7 +914,16 @@ impl Batch {
             out(output, &query)?,
         ];
         check(e, d, &args)?;
-        let pipe = pipeline(r, d, ATTN, 256, 0)?;
+        // A nonempty one-row batch has one incoming key. A full first lane
+        // covering all rows excludes padding, other lanes and (at zero) prior KV.
+        let (name, threads) = if n == 1 && self.p.start[0] < 256 {
+            (ATTN_SHORT, 256)
+        } else if n <= 128 && self.p.start[0] == 0 && self.p.valid[0] == self.p.rows {
+            (ATTN_FRESH, 128)
+        } else {
+            (ATTN, 256)
+        };
+        let pipe = pipeline(r, d, name, threads, 0)?;
         let mut p = self.p;
         for stage in 0..if p.splits == 0 { 1 } else { 3 } {
             p.stage = stage;
@@ -925,7 +940,7 @@ impl Batch {
                 &args,
                 &p,
                 MTLSize::new(24, n as u64, parts as u64),
-                256,
+                threads,
             )
         }
         Ok(())
@@ -987,6 +1002,59 @@ impl Batch {
             &args,
             &[self.p.rows, self.p.global],
             MTLSize::new(12 * n as u64, 1, 1),
+            256,
+        );
+        e.memory_barrier();
+        Ok(())
+    }
+    /// OR bit one into a shared U32 status if the prompt residual, FFN mix,
+    /// active depth queries or four message mixes contain nonfinite F32.
+    /// One full lane. Residual and FFN: [rows,2304]. Depth: [3*rows,2304]
+    /// with one or three active queries. Messages: [4*rows,2304]. Initialize
+    /// status before the first writer; other bits are preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_prompt_check(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        residual: &MlxBuffer,
+        ffn: &MlxBuffer,
+        depth: Option<(&MlxBuffer, usize)>,
+        messages: Option<&MlxBuffer>,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        if self.p.valid[0] != self.p.rows {
+            return Err(error("prompt validation requires a single full lane"));
+        }
+        let n = self.rows();
+        let residual = f(residual, &[n, W])?;
+        let (depth, queries) = match depth {
+            Some((x, count @ (1 | 3))) => (f(x, &[3 * n, W])?, count as u32),
+            Some(_) => return Err(error("invalid active depth query count")),
+            None => (residual, 0),
+        };
+        let args = [
+            residual,
+            f(ffn, &[n, W])?,
+            depth,
+            match messages {
+                Some(x) => f(x, &[4 * n, W])?,
+                None => residual,
+            },
+            Arg {
+                read: true,
+                ..arg(status, DType::U32, &[1], true)?
+            },
+        ];
+        check(e, d, &args)?;
+        let flags = queries | (u32::from(messages.is_some()) << 2);
+        encode_sized::<6>(
+            e,
+            pipeline(r, d, PROMPT_CHECK, 256, 0)?,
+            &args,
+            &[(n * W) as u32, flags],
+            MTLSize::new(9 * n as u64, 1, 1),
             256,
         );
         e.memory_barrier();

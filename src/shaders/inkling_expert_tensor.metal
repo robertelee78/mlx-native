@@ -57,13 +57,17 @@ inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
     float result[16] = {}, radius[16] = {};
     bool bad = false;
     for (uint pos = 0; pos < p.k / 64; ++pos) {
-        // Ordered path per term: two input products, remaining FMAs
-        // in its 2048 chunk, seven folds and possible split add.
+        // Two input products, remaining FMAs and four butterfly folds.
+        // Write the last three adds as a=s0+s1, b=a+s2, c=b+s3. Charge
+        // a to its leaves, b to |c| and the disjoint s3 leaves, c to |c|.
+        // That costs one extra leaf charge plus 2|c|. For split W13,
+        // |head| <= |total| + |tail| to first order: charge both pairs
+        // of |tail| terms to the tail leaves and the split add to |total|.
         const uint remain = min((pos / 32 + 1) * 32, p.k / 64) - pos;
-        const uint reference = 2 + remain + 7 + (p.k > 2048);
+        const uint reference = 2 + remain + (pos < 32 ? 5 : 9);
 #pragma unroll
         for (uint h = 0; h < 4; ++h) {
-            const float scale = float(reference + 1) * 0x1p-24f;
+            const float scale = (float(reference) + 0x1p-4f) * 0x1p-24f;
             for (uint j = 0; j < 2; ++j) {
                 // MPP requires M >= 16 with two cooperative inputs. The
                 // second octet has no consumers on a half-live tile.
@@ -117,14 +121,15 @@ inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
             continue;
         }
         const float y = (result[i] * sf) * factor;
-        // A = sum |x*w| before scaling, u = 2^-24. Charge each rounded
-        // K16 partial against itself, plus two final scale multiplies.
-        // At most 144 partials, each < 1.001*A for A > 0. The positive
-        // radius sum is < 190*u*A before scaling. Its <=291 roundings
-        // plus higher orders of the <=42 reference and two scale rounds
-        // cost < 60000*u^2*A, covered by the extra u*A above. The smallest
-        // nonzero scaled radius stays normal (at least 2^-92).
-        const float bound = fma(abs(result[i]), 0x1p-23f, radius[i]);
+        // u=2^-24, A=sum |x*w| before scaling. Alongside the running
+        // partials, charge two scale rounds and 2 (W2) or 3 (split W13)
+        // final-value terms. Replacing the ordered total by the estimate
+        // costs only second order. In u^2*A units, <=42 reference rounds
+        // per leaf cost <2000, <=292 radius rounds on <190*u*A cost
+        // <56000, and final-value substitution and scaling cost <2000.
+        // The extra u*A/16 above covers 1048576. All nonzero terms are
+        // normal for bounded factors (minimum scaled radius >= 2^-92).
+        const float bound = fma(abs(result[i]), p.split ? 0x1.4p-22f : 0x1p-22f, radius[i]);
         const float delta = (bound * sf) * factor;
         // Only accept a strict interior interval. Include both ties in
         // repair, as well as zeros so cancellation preserves its sign.

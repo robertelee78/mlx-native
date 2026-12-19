@@ -335,6 +335,109 @@ fn serial_and_joint_causal_sink_wrap_reach_and_masked_nan() {
 }
 
 #[test]
+fn prompt_check_ignores_inactive_planes_and_preserves_other_status_bits() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let rows = 60;
+    let batch = Batch::new(Attention::Local, rows, &[lane(0, rows)]).unwrap();
+    let n = rows as usize;
+    let mut status = buf(&d, DType::U32, &[1]);
+    let mut planes = [1, 1, 3, 4].map(|k| f(&d, &[n * k, W], |_| -f32::MAX));
+    for (plane, query, value) in [
+        (0, 0, f32::INFINITY),
+        (1, 0, -f32::INFINITY),
+        (2, 0, f32::NAN),
+        (2, 2, -f32::NAN),
+        (3, 3, f32::from_bits(0xff80_0001)),
+    ] {
+        let pos = (query + 1) * n * W - 1;
+        planes[plane].as_mut_slice::<f32>().unwrap()[pos] = value;
+        for (queries, msg) in [(0, false), (1, false), (3, false), (0, true), (1, true), (3, true)] {
+            let mut e = d.command_encoder().unwrap();
+            status.as_mut_slice::<u32>().unwrap()[0] = 5;
+            batch
+                .dispatch_prompt_check(
+                    &mut e,
+                    &mut r,
+                    &d,
+                    &planes[0],
+                    &planes[1],
+                    (queries != 0).then_some((&planes[2], queries)),
+                    msg.then_some(&planes[3]),
+                    &status,
+                )
+                .unwrap();
+            e.commit_and_wait().unwrap();
+            let active = plane < 2 || (plane == 2 && query < queries) || (plane == 3 && msg);
+            assert_eq!(status.as_slice::<u32>().unwrap()[0], if active { 7 } else { 5 });
+        }
+        planes[plane].as_mut_slice::<f32>().unwrap()[pos] = -f32::MAX;
+    }
+    origin(&r, "inkling_state_prompt_check");
+}
+
+// The masked second lane forces the general reduction. The first lane has
+// identical inputs including unused cache poisoned with NaNs. Head zero ties
+// the sink; head one has a dominant sink that underflows the PV weights.
+fn compare_attention(
+    d: &MlxDevice,
+    r: &mut KernelRegistry,
+    live: Lane,
+    rows: usize,
+    local: bool,
+) {
+    let mut single = AttentionCase::new(d, &[live], rows, local);
+    if !local && live.valid as usize == rows {
+        let mode = Attention::Global {
+            capacity: single.cap as u32,
+        };
+        single.batch = Batch::serial_tile(mode, live).unwrap();
+    }
+    let mut joint = AttentionCase::new(d, &[live, lane(0, 0)], rows, local);
+    for case in [&mut single, &mut joint] {
+        for row in 0..live.valid as usize {
+            let h = row * H;
+            case.q.as_mut_slice::<bf16>().unwrap()[h * D..(h + 1) * D].fill(bf16::ZERO);
+            case.rel.as_mut_slice::<bf16>().unwrap()[h * 16..(h + 1) * 16].fill(bf16::ZERO);
+            case.sink.as_mut_slice::<f32>().unwrap()[h..h + 2].copy_from_slice(&[0., 256.]);
+        }
+    }
+    let mut e = d.command_encoder().unwrap();
+    single.encode(&mut e, r, d);
+    joint.encode(&mut e, r, d);
+    e.commit_and_wait().unwrap();
+    let expected = &fs(&joint.out)[..rows * H * D];
+    assert!(expected.iter().all(|v| v.is_finite()));
+    assert_eq!(
+        fs(&single.out)
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a.to_bits() != b.to_bits()),
+        None,
+        "rows={rows} {live:?} local={local}"
+    );
+}
+
+#[test]
+fn short_attention_matches_padded_batch_bitwise_at_stripe_and_tile_edges() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for local in [true, false] {
+        for keys in [1, 7, 8, 9, 31, 32, 33, 127, 128, 129, 255, 256, 257] {
+            compare_attention(&d, &mut r, lane(keys - 1, 1), 1, local);
+        }
+        for rows in [2, 7, 32, 33, 127, 128, 129] {
+            compare_attention(&d, &mut r, lane(0, rows), rows as usize, local);
+        }
+        compare_attention(&d, &mut r, lane(1, 128), 128, local);
+        compare_attention(&d, &mut r, lane(0, 127), 128, local);
+    }
+    origin(&r, "inkling_state_attention_short");
+    origin(&r, "inkling_state_attention_fresh");
+    origin(&r, "inkling_state_attention");
+}
+
+#[test]
 fn dense_tile_preserves_serial_reduction_after_the_first_key_block() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
