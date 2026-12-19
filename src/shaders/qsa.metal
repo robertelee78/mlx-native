@@ -76,7 +76,14 @@ kernel void qsa_prepare(device const uint *table [[buffer(0)]],
     record[128 + i] = sg < 2 ? cs : sn;
 }
 
-kernel void qsa_pool(device const uint *table [[buffer(0)]],
+// In a contiguous single-sequence plan raw includes only the incomplete
+// prefix and this window. The difference is a multiple of four tokens.
+inline uint qsa_pool_base(device const QsaRow &r) {
+    return (r.count - 1 - r.raw) / 4;
+}
+
+template<bool Append>
+kernel void pool_rows(device const uint *table [[buffer(0)]],
                      device const bfloat *raw [[buffer(1)]],
                      device const bfloat *weight [[buffer(2)]],
                      device bfloat *pools [[buffer(3)]],
@@ -91,8 +98,33 @@ kernel void qsa_pool(device const uint *table [[buffer(0)]],
         const float sum = float(p[0]) + float(p[256]) + float(p[512]) + float(p[768]);
         mean[j] = float(bfloat(sum * 0.25f));
     }
-    qsa_normalize(mean, weight, first[128], first[192],
-                  pools + ulong(r.pool + r.count / 4 - 1) * 128, lane);
+    uint dst = r.pool + r.count / 4 - 1;
+    if constexpr (Append) dst -= qsa_pool_base(r);
+    qsa_normalize(mean, weight, first[128], first[192], pools + ulong(dst) * 128, lane);
+}
+template [[host_name("qsa_pool")]] kernel decltype(pool_rows<false>) pool_rows<false>;
+template [[host_name("qsa_append_pool")]] kernel decltype(pool_rows<true>) pool_rows<true>;
+
+inline void score_block(device const QsaRow &r, device const bfloat *q,
+                        device const bfloat *committed, device const bfloat *suffix,
+                        device float *scores, uint base, uint2 group, ushort sg, ushort lane) {
+    const uint block = 8 * group.x + sg;
+    if (block >= r.blocks) return;
+    const ulong dest = ulong(group.y) * r.blocks + block;
+    if (block >= r.count / 4) {
+        if (lane == 0) scores[dest] = -INFINITY;
+        return;
+    }
+    device const bfloat *p = (block < base ? committed + ulong(block) * 128
+                                          : suffix + ulong(r.pool + block - base) * 128) + lane;
+    const float4 key = float4(float(p[0]), float(p[32]), float(p[64]), float(p[96]));
+    float score = 0.0f;
+    for (uint h = 0; h < 4; ++h) {
+        device const bfloat *x = q + (group.y * 4 + h) * 128 + lane;
+        const float s = simd_sum(dot(key, float4(float(x[0]), float(x[32]), float(x[64]), float(x[96]))));
+        score += s < 0.0f ? 0.0f : s;
+    }
+    if (lane == 0) scores[dest] = score / sqrt(128.0f);
 }
 
 kernel void qsa_scores(device const uint *table [[buffer(0)]],
@@ -102,23 +134,19 @@ kernel void qsa_scores(device const uint *table [[buffer(0)]],
                        uint2 group [[threadgroup_position_in_grid]],
                        ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]]) {
+    score_block(qsa_row(table, group.y), q, pool, pool, scores, 0, group, sg, lane);
+}
+
+kernel void qsa_append_scores(device const uint *table [[buffer(0)]],
+                              device const bfloat *q [[buffer(1)]],
+                              device const bfloat *committed [[buffer(2)]],
+                              device const bfloat *suffix [[buffer(3)]],
+                              device float *scores [[buffer(4)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
     device const QsaRow &r = qsa_row(table, group.y);
-    const uint block = 8 * group.x + sg;
-    if (block >= r.blocks) return;
-    const ulong dest = ulong(group.y) * r.blocks + block;
-    if (block >= r.count / 4) {
-        if (lane == 0) scores[dest] = -INFINITY;
-        return;
-    }
-    device const bfloat *p = pool + ulong(r.pool + block) * 128 + lane;
-    const float4 key = float4(float(p[0]), float(p[32]), float(p[64]), float(p[96]));
-    float score = 0.0f;
-    for (uint h = 0; h < 4; ++h) {
-        device const bfloat *x = q + (group.y * 4 + h) * 128 + lane;
-        const float s = simd_sum(dot(key, float4(float(x[0]), float(x[32]), float(x[64]), float(x[96]))));
-        score += s < 0.0f ? 0.0f : s;
-    }
-    if (lane == 0) scores[dest] = score / sqrt(128.0f);
+    score_block(r, q, committed, suffix, scores, qsa_pool_base(r), group, sg, lane);
 }
 
 inline uint qsa_key(float score) {
@@ -243,14 +271,27 @@ inline uint qsa_slot(uint i, uint complete) {
     return i < complete ? i : 2048 + (i - complete);
 }
 
-kernel void qsa_logits(device const uint *table [[buffer(0)]],
-                       device const bfloat *q [[buffer(1)]],
-                       device const bfloat *k [[buffer(2)]],
-                       device const int *indices [[buffer(3)]],
-                       device float *logits [[buffer(4)]],
-                       uint2 group [[threadgroup_position_in_grid]],
-                       ushort sg [[simdgroup_index_in_threadgroup]],
-                       ushort lane [[thread_index_in_simdgroup]]) {
+// A split bank has one unpadded contiguous sequence. Its suffix starts
+// at the *physical* prefix length, not the token ID or absolute position.
+// The validated plan supplies one live query per row. Keep the contiguous
+// ABI and compile out its branch, including for arbitrary mapped columns.
+template<bool Split>
+inline device const bfloat *qsa_data(device const bfloat *bank, device const bfloat *append,
+                                   uint col, uint kv_head, uint prefix) {
+    if constexpr (Split) {
+        if (col >= prefix) {
+            bank = append;
+            col -= prefix;
+        }
+    }
+    return bank + (ulong(col) * 2 + kv_head) * 256;
+}
+
+template<bool Split>
+inline void qsa_dots(device const uint *table, device const bfloat *q,
+                    device const bfloat *k, device const bfloat *append,
+                    device const int *indices, device float *logits,
+                    uint2 group, ushort sg, ushort lane) {
     const uint row = group.y / 16, kv_head = (group.y % 16) / 8;
     device const QsaRow &r = qsa_row(table, row);
     const uint i = group.x * 8 + sg, complete = min(r.count / 4, 512u) * 4;
@@ -261,7 +302,7 @@ kernel void qsa_logits(device const uint *table [[buffer(0)]],
         if (lane == 0) logits[dst] = NAN;
         return;
     }
-    device const bfloat *key = k + (ulong(col) * 2 + kv_head) * 256;
+    device const bfloat *key = qsa_data<Split>(k, append, uint(col), kv_head, r.count-row-1);
     device const bfloat *query = q + ulong(group.y) * 256;
     float dot_product = 0.0f;
     for (uint d = lane; d < 256; d += 32) dot_product += float(key[d]) * float(query[d]);
@@ -270,23 +311,39 @@ kernel void qsa_logits(device const uint *table [[buffer(0)]],
     if (lane == 0) logits[dst] = float(bfloat(score)) * (1.0f / 16.0f);
 }
 
-kernel void qsa_reduce(device const uint *table [[buffer(0)]],
-                       device const bfloat *v [[buffer(1)]],
-                       device const int *indices [[buffer(2)]],
-                       device float *probabilities [[buffer(3)]],
-                       device bfloat *out [[buffer(4)]],
+kernel void qsa_logits(device const uint *table [[buffer(0)]],
+                       device const bfloat *q [[buffer(1)]],
+                       device const bfloat *k [[buffer(2)]],
+                       device const int *indices [[buffer(3)]],
+                       device float *logits [[buffer(4)]],
                        uint2 group [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]],
                        ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]]) {
+    qsa_dots<false>(table,q,k,k,indices,logits,group,sg,lane);
+}
+
+kernel void qsa_append_logits(device const uint *table [[buffer(0)]],
+                              device const bfloat *q [[buffer(1)]],
+                              device const bfloat *k [[buffer(2)]],
+                              device const bfloat *append [[buffer(3)]],
+                              device const int *indices [[buffer(4)]],
+                              device float *logits [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    qsa_dots<true>(table,q,k,append,indices,logits,group,sg,lane);
+}
+
+template<bool Split>
+inline void qsa_mix(device const uint *table, device const bfloat *v, device const bfloat *append,
+                    device const int *indices, device float *probabilities, device bfloat *out,
+                    uint2 group, uint tid, ushort sg, ushort lane, threadgroup float *tile,
+                    threadgroup int *columns, threadgroup float *partial) {
     const uint row = group.y / 16, kv_head = (group.y % 16) / 8;
     device const QsaRow &r = qsa_row(table, row);
     const uint complete = min(r.count / 4, 512u) * 4;
     const uint length = complete + r.count % 4;
     device float *p = probabilities + ulong(group.y) * r.slots;
-    threadgroup float tile[2051];
-    threadgroup int columns[2051];
-    threadgroup float partial[8];
     float m = -INFINITY;
     for (uint i = tid; i < length; i += 256) {
         m = max(m, p[i]);
@@ -313,10 +370,113 @@ kernel void qsa_reduce(device const uint *table [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float value = 0;
-    for (uint i = 0; i < length; ++i) {
+    uint i = 0;
+    if constexpr (Split) {
+        // Overlap independent gathers, not the sum. Keep the selected score
+        // order and every F32 rounding point, including the incomplete block.
+        constexpr uint depth = 16;
+        const uint prefix = r.count-row-1;
+        for (; i+depth <= length; i+=depth) {
+            float values[depth];
+            #pragma unroll
+            for (uint j = 0; j < depth; ++j) {
+                const uint col = uint(columns[i+j]);
+                // Split plans always have a nonempty prefix. An invalid
+                // index poisons this head without addressing outside either bank.
+                const uint safe = col < r.kv_rows ? col : 0;
+                const float term = float(qsa_data<true>(v,append,safe,kv_head,prefix)[tid]);
+                values[j] = col < r.kv_rows ? term : NAN;
+            }
+            #pragma unroll
+            for (uint j = 0; j < depth; ++j) value += tile[i+j] * values[j];
+        }
+    }
+    for (; i < length; ++i) {
         const uint col = uint(columns[i]);
         if (col >= r.kv_rows) { value = NAN; break; }
-        value += tile[i] * float(v[(ulong(col) * 2 + kv_head) * 256 + tid]);
+        value += tile[i] * float(qsa_data<Split>(v, append, col, kv_head, r.count-row-1)[tid]);
     }
     out[ulong(group.y) * 256 + tid] = bfloat(value);
+}
+
+kernel void qsa_reduce(device const uint *table [[buffer(0)]],
+                       device const bfloat *v [[buffer(1)]],
+                       device const int *indices [[buffer(2)]],
+                       device float *probabilities [[buffer(3)]],
+                       device bfloat *out [[buffer(4)]],
+                       uint2 group [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tile[2051], partial[8];
+    threadgroup int columns[2051];
+    qsa_mix<false>(table,v,v,indices,probabilities,out,group,tid,sg,lane,tile,columns,partial);
+}
+
+kernel void qsa_append_reduce(device const uint *table [[buffer(0)]],
+                              device const bfloat *v [[buffer(1)]],
+                              device const bfloat *append [[buffer(2)]],
+                              device const int *indices [[buffer(3)]],
+                              device float *probabilities [[buffer(4)]],
+                              device bfloat *out [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tile[2051], partial[8];
+    threadgroup int columns[2051];
+    qsa_mix<true>(table,v,append,indices,probabilities,out,group,tid,sg,lane,tile,columns,partial);
+}
+
+// Group 0..17 normalizes 16 Q and 2 K heads, in the precise order
+// consumed by the causal path. Other groups append V and join index Q/K.
+// Host phases are BF16 M-RoPE cos[64],sin[64], including the repeated half.
+kernel void qsa_heads(device const bfloat *q_gate [[buffer(0)]],
+                      device const bfloat *k [[buffer(1)]],
+                      device const bfloat *v [[buffer(2)]],
+                      device const bfloat *iq [[buffer(3)]],
+                      device const bfloat *ik [[buffer(4)]],
+                      device const bfloat *qn [[buffer(5)]],
+                      device const bfloat *kn [[buffer(6)]],
+                      device const bfloat *phase [[buffer(7)]],
+                      device bfloat *query [[buffer(8)]],
+                      device bfloat *key [[buffer(9)]],
+                      device bfloat *value [[buffer(10)]],
+                      device bfloat *index [[buffer(11)]],
+                      uint2 group [[threadgroup_position_in_grid]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    const ulong row=group.y;
+    const uint h=group.x;
+    if (h >= 18) {
+        const uint offset=(h-18)*128+lane;
+        for(uint j=0;j<128;j+=32) {
+            const uint i=offset+j;
+            if (i<512) {
+                value[row*512+i]=v[row*512+i];
+                index[row*640+i]=iq[row*512+i];
+            } else {
+                index[row*640+i]=ik[row*128+i-512];
+            }
+        }
+        return;
+    }
+    device const bfloat *src=h<16 ? q_gate+row*8192+h*512 : k+row*512+(h-16)*256;
+    device const bfloat *weight=h<16 ? qn : kn;
+    device bfloat *dst=h<16 ? query+(row*16+h)*256 : key+row*512+(h-16)*256;
+    threadgroup float square[256];
+    float x[8];
+    for(ushort i=0;i<8;++i){
+        x[i]=float(src[32*i+lane]);
+        square[32*i+lane]=x[i]*x[i];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float sum=0.0f;
+    for(ushort i=0;i<256;++i) sum+=square[i];
+    const float inv=1.0f/precise::sqrt(sum*(1.0f/256.0f)+1e-6f);
+    bfloat n[8];
+    for(ushort i=0;i<8;++i) n[i]=bfloat((x[i]*inv)*(1.0f+float(weight[32*i+lane])));
+    const float c=float(phase[row*128+lane]),s=float(phase[row*128+64+lane]);
+    dst[lane]=bfloat(float(bfloat(float(n[0])*c))-float(bfloat(float(n[1])*s)));
+    dst[lane+32]=bfloat(float(bfloat(float(n[1])*c))+float(bfloat(float(n[0])*s)));
+    for(ushort i=2;i<8;++i) dst[32*i+lane]=n[i];
 }

@@ -58,7 +58,15 @@ kernel void gd_down(constant GroupedDeltaParams &p [[buffer(0)]],
     bool live = gd_active(p, g.y);
     float dot = 0;
     if (live) {
-        for (uint i = lane; i < n; i += 32) dot += float(x[g.y*n+i]) * float(w[i]);
+        // Expose independent loads without changing the lane's ordered sum
+        // or the SIMD reduction. The reduced-width control uses the tail.
+        uint i = lane;
+        for (; i + 7*32 < n; i += 8*32) {
+            #pragma unroll
+            for (uint a = 0; a < 8; ++a)
+                dot += float(x[g.y*n+i+32*a]) * float(w[i+32*a]);
+        }
+        for (; i < n; i += 32) dot += float(x[g.y*n+i]) * float(w[i]);
     }
     float z = float(T(float(T(simd_sum(dot))) * 0.25f));
     if (lane == 0) {
@@ -149,7 +157,7 @@ kernel void gd_ple(constant GroupedDeltaParams &p [[buffer(0)]],
         norm[base+i] = T(vals[i/256] * inv * (1.0f + float(wc[offset+i])));
 }
 
-template<typename T>
+template<typename T,bool Accumulate=false>
 kernel void gd_conv(constant GroupedDeltaParams &p [[buffer(0)]],
                     device const T *x [[buffer(1)]], device const T *w [[buffer(2)]],
                     device const T *add [[buffer(3)]], device const T *history [[buffer(4)]],
@@ -172,7 +180,10 @@ kernel void gd_conv(constant GroupedDeltaParams &p [[buffer(0)]],
     }
     y = float(T(y));
     float activated = float(T(y * gd_sigmoid(y)));
-    out[t*c+i] = T(keep == 9 ? activated + float(add[t*c+i]) : activated);
+    // Rounding here is observable before addition to the hidden stream.
+    T delta=T(keep == 9 ? activated + float(add[t*c+i]) : activated);
+    if constexpr(Accumulate) out[t*c+i]=T(float(out[t*c+i])+float(delta));
+    else out[t*c+i]=delta;
 }
 
 template<typename T>
@@ -194,7 +205,7 @@ kernel void gd_gates(constant GroupedDeltaParams &p [[buffer(0)]],
 
 // One SIMD group owns four contiguous V columns. Each lane retains four K
 // rows across the whole window. The physical state is [head,K,V], not [V,K].
-template<typename T>
+template<typename T, uint Groups=8, bool Full=false>
 kernel void gd_scan(constant GroupedDeltaParams &p [[buffer(0)]],
                     device const T *q [[buffer(1)]], device const T *k [[buffer(2)]],
                     device const T *v [[buffer(3)]], device const float *log_decay [[buffer(4)]],
@@ -202,16 +213,16 @@ kernel void gd_scan(constant GroupedDeltaParams &p [[buffer(0)]],
                     device packed_float4 *state [[buffer(7)]], device T *out [[buffer(8)]],
                     device packed_float4 *capture [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    uint head = g.y, col = g.x*8+sg;
+    uint head = g.y, col = g.x*Groups+sg;
     if (head >= 32 || col >= 32) return;
     uint base = (head*128+lane*4)*32+col;
     float4 s[4];
     for (uint i = 0; i < 4; ++i) s[i] = float4(initial[base+i*32]);
-    bool packed = (p.flags & 1) != 0;
+    bool packed = Full || (p.flags & 1) != 0;
     for (uint t = 0; t < p.rows; ++t) {
         uint dst = (t*32+head)*128 + col*4;
         float4 y = 0.0f;
-        if (gd_active(p,t)) {
+        if (Full || gd_active(p,t)) {
             uint qi = t*(packed ? 8192 : 2048) + (head/2)*128 + lane*4;
             uint ki = qi + (packed ? 2048 : 0);
             uint vi = dst + (packed ? (t+1)*4096 : 0);
@@ -235,7 +246,7 @@ kernel void gd_scan(constant GroupedDeltaParams &p [[buffer(0)]],
             y = simd_sum(y);
         }
         if (lane == 0) for (uint j = 0; j < 4; ++j) out[dst+j] = T(y[j]);
-        if (p.flags & 2) for (uint i = 0; i < 4; ++i)
+        if (!Full && (p.flags & 2)) for (uint i = 0; i < 4; ++i)
             capture[t*131072+base+i*32] = packed_float4(s[i]);
     }
     for (uint i = 0; i < 4; ++i) state[base+i*32] = packed_float4(s[i]);
@@ -263,6 +274,81 @@ kernel void gd_gate(constant GroupedDeltaParams &p [[buffer(0)]],
     }
 }
 
+// Preserve the same K=lane+32*i scalar order and SIMD reduction as gd_down.
+// Each SIMD handles several independent token rows for one output channel.
+template<uint R>
+kernel void gd_down_rows(constant GroupedDeltaParams &p [[buffer(0)]],
+    device const bfloat *x [[buffer(1)]], device const bfloat *down [[buffer(2)]],
+    device const bfloat *inject [[buffer(3)]], device bfloat *low [[buffer(4)]],
+    device bfloat *coeff [[buffer(5)]], uint2 g [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint j=g.x*8+sg, row=g.y*R;
+    if (j>=256+4*p.flags || row>=p.rows) return;
+    device const bfloat *w=j<256 ? down+j*8192 : inject+(j-256)*8192;
+    float dot[R]={};
+    for(uint k=0;k<8192;k+=256) {
+        #pragma unroll
+        for(uint b=0;b<8;++b) {
+            uint z=k+b*32+lane;
+            float weight=float(w[z]);
+            #pragma unroll
+            for(uint r=0;r<R;++r) {
+                uint t=min(row+r,p.rows-1);
+                dot[r]+=float(x[t*8192+z])*weight;
+            }
+        }
+    }
+    #pragma unroll
+    for(uint r=0;r<R;++r) {
+        float z=float(bfloat(float(bfloat(simd_sum(dot[r])))*0.25f));
+        uint t=row+r;
+        if(lane==0 && t<p.rows) {
+            bool live=t>=p.first && t<p.end;
+            float sig=1.0f/(1.0f+precise::exp(-z));
+            if(j<256)low[t*256+j]=live?bfloat(z*sig):0.0bf;
+            else coeff[t*4+j-256]=live?bfloat(2.0f*float(bfloat(sig))):0.0bf;
+        }
+    }
+}
+
+template<uint R>
+kernel void gd_read_rows(constant GroupedDeltaParams &p [[buffer(0)]],
+    device const bfloat *x [[buffer(1)]],device const bfloat *low [[buffer(2)]],
+    device const bfloat *up [[buffer(3)]],device bfloat *out [[buffer(4)]],
+    uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint i=g.x*8+sg, row=g.y*R;
+    if (i>=2048 || row>=p.rows) return;
+    float4 dots[R]={};
+    #pragma unroll
+    for(uint z=0;z<8;++z) {
+        uint k=z*32+lane;
+        float4 w;
+        #pragma unroll
+        for(uint s=0;s<4;++s)w[s]=float(up[(s*2048+i)*256+k]);
+        #pragma unroll
+        for(uint r=0;r<R;++r)dots[r]+=float(low[min(row+r,p.rows-1)*256+k])*w;
+    }
+    #pragma unroll
+    for(uint r=0;r<R;++r){
+        float4 dot=simd_sum(dots[r]);
+        uint t=row+r;
+        if(lane==0 && t<p.rows){
+            float acc=0;
+            #pragma unroll
+            for(uint s=0;s<4;++s){
+                float sig=1.0f/(1.0f+precise::exp(-float(bfloat(dot[s]))));
+                acc+=float(bfloat(float(bfloat(sig))*float(x[(t*4+s)*2048+i])));
+            }
+            out[t*2048+i]=t>=p.first && t<p.end?bfloat(acc*0.25f):0.0bf;
+        }
+    }
+}
+template [[host_name("grouped_delta_down_rows_bf16")]] kernel decltype(gd_down_rows<4>) gd_down_rows<4>;
+template [[host_name("grouped_delta_read_rows_bf16")]] kernel decltype(gd_read_rows<4>) gd_read_rows<4>;
+template [[host_name("grouped_delta_down_fixed_bf16")]] kernel decltype(gd_down_rows<1>) gd_down_rows<1>;
+template [[host_name("grouped_delta_read_fixed_bf16")]] kernel decltype(gd_read_rows<1>) gd_read_rows<1>;
+
 template [[host_name("grouped_delta_norm_f32")]] kernel decltype(gd_norm<float>) gd_norm<float>;
 template [[host_name("grouped_delta_norm_bf16")]] kernel decltype(gd_norm<bfloat>) gd_norm<bfloat>;
 template [[host_name("grouped_delta_down_f32")]] kernel decltype(gd_down<float>) gd_down<float>;
@@ -275,9 +361,42 @@ template [[host_name("grouped_delta_ple_f32")]] kernel decltype(gd_ple<float>) g
 template [[host_name("grouped_delta_ple_bf16")]] kernel decltype(gd_ple<bfloat>) gd_ple<bfloat>;
 template [[host_name("grouped_delta_conv_f32")]] kernel decltype(gd_conv<float>) gd_conv<float>;
 template [[host_name("grouped_delta_conv_bf16")]] kernel decltype(gd_conv<bfloat>) gd_conv<bfloat>;
+template [[host_name("grouped_delta_ple_add_bf16")]] kernel decltype(gd_conv<bfloat,true>) gd_conv<bfloat,true>;
 template [[host_name("grouped_delta_gates_f32")]] kernel decltype(gd_gates<float>) gd_gates<float>;
 template [[host_name("grouped_delta_gates_bf16")]] kernel decltype(gd_gates<bfloat>) gd_gates<bfloat>;
 template [[host_name("grouped_delta_scan_f32")]] kernel decltype(gd_scan<float>) gd_scan<float>;
 template [[host_name("grouped_delta_scan_bf16")]] kernel decltype(gd_scan<bfloat>) gd_scan<bfloat>;
+template [[host_name("grouped_delta_scan_wide")]] kernel decltype(gd_scan<bfloat,2,true>) gd_scan<bfloat,2,true>;
+template [[host_name("grouped_delta_scan_short")]] kernel decltype(gd_scan<bfloat,4,true>) gd_scan<bfloat,4,true>;
 template [[host_name("grouped_delta_gate_f32")]] kernel decltype(gd_gate<float>) gd_gate<float>;
 template [[host_name("grouped_delta_gate_bf16")]] kernel decltype(gd_gate<bfloat>) gd_gate<bfloat>;
+
+// Normalize the rounded stream value; both raw and normalized planes stay live.
+kernel void grouped_delta_write_norm_bf16(constant GroupedDeltaParams &p [[buffer(0)]],
+    device const bfloat *x [[buffer(1)]], device const bfloat *coeff [[buffer(2)]],
+    device const bfloat *y [[buffer(3)]], device bfloat *out [[buffer(4)]],
+    device const bfloat *w [[buffer(5)]], device bfloat *norm [[buffer(6)]],
+    uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= p.rows || g.x >= 4) return;
+    uint origin = (g.y*4+g.x)*2048+tid;
+    if (!gd_active(p,g.y)) {
+        for (uint j=0; j<8; ++j) out[origin+j*256] = norm[origin+j*256] = 0.0bf;
+        return;
+    }
+    float scale = float(coeff[g.y*4+g.x]);
+    float values[8], sum = 0;
+    #pragma unroll
+    for (uint j=0; j<8; ++j) {
+        float branch = float(bfloat(float(y[g.y*2048+tid+j*256])*scale));
+        bfloat v = bfloat(float(x[origin+j*256])+branch);
+        out[origin+j*256] = v;
+        values[j] = float(v);
+        sum += values[j]*values[j];
+    }
+    threadgroup float scratch[8];
+    float inv = rsqrt(gd_sum(sum,scratch,tid)/2048.0f+1e-6f);
+    #pragma unroll
+    for (uint j=0; j<8; ++j)
+        norm[origin+j*256] = bfloat(values[j]*inv*(1.0f+float(w[g.x*2048+tid+j*256])));
+}
+

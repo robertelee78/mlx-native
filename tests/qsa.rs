@@ -9,12 +9,14 @@ use mlx_native::{DType, KernelPipelineOrigin, KernelRegistry, MlxBuffer, MlxDevi
 mod b2;
 #[path = "qsa/bench.rs"]
 mod bench;
+#[path = "qsa/pool_cost.rs"]
+mod pool_cost;
 
 fn setup() -> (MlxDevice, QsaKernels) {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     let kernels = QsaKernels::new(&device, &mut registry).unwrap();
-    for name in KERNELS {
+    for name in KERNELS.into_iter().chain(APPEND_KERNELS) {
         let id = registry.pipeline_identity(name).unwrap();
         assert!(id.precise_fp32_math);
         match std::env::var("MLX_PRECOMPILED_METALLIB").as_deref() {
@@ -114,7 +116,7 @@ fn phase(p: QsaPosition) -> Vec<f32> {
     out
 }
 fn normalize(x: &[f32], norm: &[f32], phases: &[f32]) -> Vec<f32> {
-    let inv = (x.iter().map(|a| a * a).sum::<f32>() / 128. + 1e-6)
+    let inv = (x.iter().map(|a| a * a).sum::<f32>() / x.len() as f32 + 1e-6)
         .sqrt()
         .recip();
     let n: Vec<_> = x
@@ -424,6 +426,107 @@ fn million_position_decode_index_and_lower_rank_ties() {
 }
 
 #[test]
+fn pool_append_preserves_prefix_and_matches_full_causal_scores() {
+    let (d, k) = setup();
+    let qn = data(&d, &[128], 37);
+    let kn = data(&d, &[128], 39);
+    for (cut, n) in [
+        (1usize, 1usize),
+        (2, 4),
+        (3, 9),
+        (4, 1),
+        (5, 2),
+        (6, 4),
+        (7, 9),
+        (2047, 128),
+        (524287, 5),
+        (CONTEXT - 1, 1),
+    ] {
+        let total = cut + n;
+        let old = cut / 4;
+        let complete = total / 4;
+        let queries: Vec<_> = (cut..total).map(pos).collect();
+        let plan = QsaPlan::new(&d, total, complete.max(1), &[contiguous(cut, &queries)]).unwrap();
+        let x = data(&d, &[n, 640], 41);
+        let mut prior = alloc(&d, DType::BF16, &[old + 1, 128]);
+        let mut all = alloc(&d, DType::BF16, &[complete.max(1), 128]);
+        let src = prior.as_logical_mut_slice::<bf16>().unwrap();
+        for (i, block) in src[..old * 128].chunks_exact_mut(128).enumerate() {
+            block[i % 128] = bf16::from_f32(((i * 37) % 251 + 1) as f32);
+        }
+        src[old * 128..].fill(bf16::from_f32(-8192.));
+        all.as_logical_mut_slice::<bf16>().unwrap()[..old * 128].copy_from_slice(&src[..old * 128]);
+        let mut suffix = alloc(&d, DType::BF16, &[(complete - old).max(1), 128]);
+        suffix
+            .as_logical_mut_slice::<bf16>()
+            .unwrap()
+            .fill(bf16::from_f32(8192.));
+        let iq = || alloc(&d, DType::BF16, &[n, 4, 128]);
+        let raw = || data(&d, &[plan.raw_rows(), 256], 28);
+        let scores = || alloc(&d, DType::F32, &[n, plan.score_width()]);
+        let indices = || alloc(&d, DType::I32, &[n, SELECTION_WIDTH]);
+        let (qa, qb, ra, rb, sa, sb, ia, ib) = (
+            iq(),
+            iq(),
+            raw(),
+            raw(),
+            scores(),
+            scores(),
+            indices(),
+            indices(),
+        );
+        let mut enc = d.command_encoder().unwrap();
+        k.prepare(&mut enc, &plan, &x, &qn, &kn, &qa, &ra, &all)
+            .unwrap();
+        k.score(&mut enc, &plan, &qa, &all, &sa).unwrap();
+        k.select(&mut enc, &plan, &sa, &ia).unwrap();
+        {
+            let mut append = |tokens, tail: &MlxBuffer| {
+                k.index_append(
+                    &mut enc,
+                    &plan,
+                    &x,
+                    &qn,
+                    &kn,
+                    QsaPoolPrefix::new(&prior, tokens),
+                    &qb,
+                    &rb,
+                    tail,
+                    &sb,
+                )
+            };
+            assert!(append(cut - 1, &suffix).is_err());
+            assert!(append(cut, &prior).is_err());
+            append(cut, &suffix).unwrap();
+        }
+        k.select(&mut enc, &plan, &sb, &ib).unwrap();
+        enc.commit_and_wait().unwrap();
+        let kept = prior.as_logical_slice::<bf16>().unwrap();
+        let full = all.as_logical_slice::<bf16>().unwrap();
+        let changed = suffix.as_logical_slice::<bf16>().unwrap();
+        assert!(kept[..old * 128] == full[..old * 128]);
+        assert!(kept[old * 128..].iter().all(|x| x.to_f32() == -8192.));
+        assert_eq!(
+            &changed[..(complete - old) * 128],
+            &full[old * 128..complete * 128]
+        );
+        if complete == old {
+            assert!(changed.iter().all(|x| x.to_f32() == 8192.));
+        }
+        assert_eq!(values(&qa), values(&qb));
+        assert_eq!(values(&ra), values(&rb));
+        assert!(
+            sa.as_logical_slice::<f32>().unwrap() == sb.as_logical_slice::<f32>().unwrap(),
+            "score mismatch at {cut}+{n}"
+        );
+        assert_eq!(
+            ia.as_logical_slice::<i32>().unwrap(),
+            ib.as_logical_slice::<i32>().unwrap()
+        );
+    }
+}
+
+#[test]
 fn rejects_unsupported_geometry_and_views_before_dispatch() {
     let (d, k) = setup();
     let rows = [pos(0), pos(1), pos(2), pos(3)];
@@ -563,4 +666,178 @@ fn long_decode_reads_only_scored_rows_and_three_open_tokens() {
         &p,
     );
     compare("32K decode GQA", &values(&out), &o);
+}
+
+#[test]
+fn split_prefix_equals_contiguous_at_open_and_competitive_cuts() {
+    let (d, kernels) = setup();
+    for (prefix, rows) in [(1, 1), (2, 4), (127, 128), (2045, 9), (32770, 1)] {
+        let n = prefix + rows;
+        let queries: Vec<_> = (prefix..n).map(pos).collect();
+        let plan = QsaPlan::new(&d, n, (n / 4).max(1), &[contiguous(prefix, &queries)]).unwrap();
+        let blocks = plan.score_width();
+        // Positive increasing scores keep the newest complete group selected.
+        let scores = upload(
+            &d,
+            DType::F32,
+            &[rows, blocks],
+            &(0..rows * blocks)
+                .map(|i| (i % blocks) as f32)
+                .collect::<Vec<_>>(),
+        );
+        let q = data(&d, &[rows, 16, 256], 37);
+        let banks = |seed| {
+            let joint = data(&d, &[n, 2, 256], seed);
+            let mut old = alloc(&d, DType::BF16, &[n + 1, 512]);
+            let split = prefix * 512;
+            let (history, new) = joint.as_logical_slice::<bf16>().unwrap().split_at(split);
+            let slot = old.as_logical_mut_slice::<bf16>().unwrap();
+            slot[..split].copy_from_slice(history);
+            slot[split..].fill(bf16::NAN);
+            let suffix = upload(&d, DType::BF16, &[rows, 2, 256], new);
+            (joint, old, suffix)
+        };
+        let (keys, old_k, k) = banks(71);
+        let (values, old_v, v) = banks(91);
+        let run = |split: bool| {
+            let indices = alloc(&d, DType::I32, &[rows, SELECTION_WIDTH]);
+            let probs = alloc(&d, DType::F32, &[rows, 16, plan.probability_width()]);
+            let out = alloc(&d, DType::BF16, &[rows, 16, 256]);
+            let mut enc = d.command_encoder().unwrap();
+            if split {
+                let mut append = |plan: &QsaPlan, cut| {
+                    kernels.attention_append(
+                        &mut enc,
+                        plan,
+                        &scores,
+                        &q,
+                        QsaPrefix::new(&old_k, &old_v, cut),
+                        &k,
+                        &v,
+                        &indices,
+                        &probs,
+                        &out,
+                    )
+                };
+                assert!(append(&plan, prefix - 1).is_err());
+                let mut holes = queries.clone();
+                holes[0] = None;
+                let padded = QsaPlan::new(&d, n, blocks, &[contiguous(prefix, &holes)]).unwrap();
+                assert!(append(&padded, prefix).is_err());
+                let slack =
+                    QsaPlan::new(&d, n + 1, blocks, &[contiguous(prefix, &queries)]).unwrap();
+                assert!(append(&slack, prefix).is_err());
+                append(&plan, prefix).unwrap();
+            } else {
+                kernels
+                    .attention(
+                        &mut enc, &plan, &scores, &q, &keys, &values, &indices, &probs, &out,
+                    )
+                    .unwrap();
+            }
+            enc.commit_and_wait().unwrap();
+            (indices, probs, out)
+        };
+        let (i, p, o) = run(false);
+        let (j, q2, z) = run(true);
+        assert_eq!(
+            i.as_logical_slice::<i32>().unwrap(),
+            j.as_logical_slice::<i32>().unwrap()
+        );
+        assert_eq!(
+            p.as_logical_slice::<f32>().unwrap(),
+            q2.as_logical_slice::<f32>().unwrap()
+        );
+        assert_eq!(
+            o.as_logical_slice::<bf16>().unwrap(),
+            z.as_logical_slice::<bf16>().unwrap()
+        );
+        for (old, full) in [(&old_k, &keys), (&old_v, &values)] {
+            let (prior, unused) = old
+                .as_logical_slice::<bf16>()
+                .unwrap()
+                .split_at(prefix * 512);
+            assert_eq!(
+                prior,
+                &full.as_logical_slice::<bf16>().unwrap()[..prior.len()]
+            );
+            assert!(unused.iter().all(|v| v.is_nan()));
+        }
+    }
+}
+
+#[test]
+fn joined_heads_preserve_rounded_mrope_and_exclude_interleaved_gates() {
+    let (d, kernels) = setup();
+    for r in [1, 3, 127, 128] {
+        let queries: Vec<_> = (CONTEXT - r..CONTEXT).map(pos).collect();
+        let plan = QsaPlan::new(&d, r, (r / 4).max(1), &[contiguous(0, &queries)]).unwrap();
+        let mut projected =
+            [8192, 512, 512, 512, 128].map(|width| data(&d, &[r, width], (width + 311 * r) as u32));
+        for (i, b) in projected.iter_mut().enumerate() {
+            for (j, x) in b
+                .as_logical_mut_slice::<bf16>()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                let code = (j as u32)
+                    .wrapping_mul(0xd116af2d)
+                    .wrapping_add((i * 7027) as u32);
+                let shift = ((code >> 25) % 21) as i32 - 10;
+                *x = bf16::from_f32(x.to_f32() * 2.0f32.powi(shift));
+                if i == 0 && j % 512 >= 256 {
+                    *x = bf16::NAN;
+                }
+            }
+        }
+        let qn = data(&d, &[256], 767);
+        let kn = data(&d, &[256], 91);
+        let table: Vec<_> = queries
+            .iter()
+            .flat_map(|p| phase(p.unwrap()))
+            .map(bf16::from_f32)
+            .collect();
+        let phases = upload(&d, DType::BF16, &[r, 128], &table);
+        let q = alloc(&d, DType::BF16, &[r, 16, 256]);
+        let k = alloc(&d, DType::BF16, &[r, 2, 256]);
+        let v = alloc(&d, DType::BF16, &[r, 2, 256]);
+        let index = alloc(&d, DType::BF16, &[r, 640]);
+        let mut enc = d.command_encoder().unwrap();
+        assert!(kernels
+            .heads(&mut enc, &plan, &projected, &qn, &kn, &phases, &q, &k, &k, &index)
+            .is_err());
+        kernels
+            .heads(
+                &mut enc, &plan, &projected, &qn, &kn, &phases, &q, &k, &v, &index,
+            )
+            .unwrap();
+        enc.commit_and_wait().unwrap();
+        let rotary = values(&phases);
+        for (input, norm, observed, heads, stride) in [
+            (&projected[0], &qn, &q, 16, 512),
+            (&projected[1], &kn, &k, 2, 256),
+        ] {
+            let src = values(input);
+            let weights = values(norm);
+            let result = observed.as_logical_slice::<bf16>().unwrap();
+            for (head, x) in src.chunks_exact(stride).enumerate() {
+                let row = head / heads;
+                let expected = normalize(&x[..256], &weights, &rotary[128 * row..128 * (row + 1)]);
+                for (j, want) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        result[256 * head + j].to_bits(),
+                        bf16::from_f32(want).to_bits(),
+                        "{r} rows, {heads} heads, head {head}, channel {j}"
+                    );
+                }
+            }
+        }
+        assert_eq!(values(&v), values(&projected[2]));
+        let (iq, ik) = (values(&projected[3]), values(&projected[4]));
+        for (i, x) in values(&index).chunks_exact(640).enumerate() {
+            assert_eq!(&x[..512], &iq[i * 512..i * 512 + 512]);
+            assert_eq!(&x[512..], &ik[i * 128..i * 128 + 128]);
+        }
+    }
 }

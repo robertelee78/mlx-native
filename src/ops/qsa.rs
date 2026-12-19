@@ -24,6 +24,14 @@ pub const KERNELS: [&str; 7] = [
     "qsa_logits",
     "qsa_reduce",
 ];
+/// Pipelines used to prepare split heads and read an immutable prefix.
+pub const APPEND_KERNELS: [&str; 5] = [
+    "qsa_append_logits",
+    "qsa_append_reduce",
+    "qsa_heads",
+    "qsa_append_pool",
+    "qsa_append_scores",
+];
 pub const CONTEXT: usize = 1 << 20;
 pub const SELECTION_WIDTH: usize = 2048 + 3;
 
@@ -84,6 +92,7 @@ pub struct QsaPlan {
     blocks: usize,
     slots: usize,
     completes_block: bool,
+    contiguous_prefix: Option<usize>,
 }
 
 // Compute frequencies once, not a device pow() per coordinate. The same
@@ -95,6 +104,9 @@ static INVERSE_FREQUENCIES: LazyLock<[u32; 32]> = LazyLock::new(|| {
 impl QsaPlan {
     /// `kv_rows` and `pool_rows` are capacities of the flattened banks. Both
     /// need at least one addressable row even for a completely padded batch.
+    /// Append plans describe occupied rows, not allocation slack: use the
+    /// exact prefix plus suffix for KV and max(1, floor(total / 4)) pools
+    /// for index append. Prefix buffers may have additional capacity.
     pub fn new(
         device: &MlxDevice,
         kv_rows: usize,
@@ -109,6 +121,7 @@ impl QsaPlan {
         }
         let (mut rows, mut raw, mut mapped, mut longest) = (0usize, 0usize, 0usize, 0usize);
         let mut completes_block = false;
+        let mut contiguous_prefix = None;
         let mut spans = Vec::with_capacity(sequences.len());
         for seq in sequences {
             if seq.queries.is_empty()
@@ -128,6 +141,14 @@ impl QsaPlan {
                 valid += 1;
             }
             let count = seq.prefix + valid;
+            if sequences.len() == 1
+                && matches!(seq.columns, QsaColumns::Contiguous(0))
+                && valid == seq.queries.len()
+                && count == kv_rows
+                && seq.prefix != 0
+            {
+                contiguous_prefix = Some(seq.prefix);
+            }
             let pool = seq.pool_start as usize;
             if count > CONTEXT || pool + count / 4 > pool_rows {
                 return Err(invalid("sequence exceeds context or pool bank"));
@@ -230,6 +251,7 @@ impl QsaPlan {
             blocks,
             slots,
             completes_block,
+            contiguous_prefix,
         })
     }
 
@@ -266,6 +288,33 @@ impl QsaPlan {
     }
 }
 
+/// Immutable slot planes `[capacity,512]` holding the first `rows` physical
+/// K and V records. No mutable views or slot slack are exposed to the caller.
+pub struct QsaPrefix<'a> {
+    keys: &'a MlxBuffer,
+    values: &'a MlxBuffer,
+    rows: usize,
+}
+
+impl<'a> QsaPrefix<'a> {
+    pub fn new(keys: &'a MlxBuffer, values: &'a MlxBuffer, rows: usize) -> Self {
+        Self { keys, values, rows }
+    }
+}
+
+/// Read-only committed pool capacity. The open group, if present, is not
+/// a score candidate and is recomputed from the carried raw rows.
+pub struct QsaPoolPrefix<'a> {
+    pools: &'a MlxBuffer,
+    tokens: usize,
+}
+
+impl<'a> QsaPoolPrefix<'a> {
+    pub fn new(pools: &'a MlxBuffer, tokens: usize) -> Self {
+        Self { pools, tokens }
+    }
+}
+
 /// Preflight all pipelines once, before encoding or mutating a cache.
 pub struct QsaKernels {
     device: u64,
@@ -276,6 +325,11 @@ pub struct QsaKernels {
     select: ComputePipelineState,
     logits: ComputePipelineState,
     reduce: ComputePipelineState,
+    append_logits: ComputePipelineState,
+    append_reduce: ComputePipelineState,
+    heads: ComputePipelineState,
+    append_pool: ComputePipelineState,
+    append_scores: ComputePipelineState,
 }
 
 impl QsaKernels {
@@ -295,6 +349,7 @@ impl QsaKernels {
             Ok(pass.clone())
         };
         let [project, prepare, pool, scores, select, logits, reduce] = KERNELS;
+        let [append_logits, append_reduce, heads, append_pool, append_scores] = APPEND_KERNELS;
         Ok(Self {
             device: metal_device_registry_id(metal),
             project: pipeline(project)?,
@@ -304,9 +359,65 @@ impl QsaKernels {
             select: pipeline(select)?,
             logits: pipeline(logits)?,
             reduce: pipeline(reduce)?,
+            append_logits: pipeline(append_logits)?,
+            append_reduce: pipeline(append_reduce)?,
+            heads: pipeline(heads)?,
+            append_pool: pipeline(append_pool)?,
+            append_scores: pipeline(append_scores)?,
         })
     }
 
+    /// Normalize split GQA projections and join index Q/K without crossing
+    /// the CPU. Append only the new K/V suffix; the calling graph owns both
+    /// the old planes and any rounded phase table used by these rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heads(
+        &self,
+        enc: &mut CommandEncoder,
+        plan: &QsaPlan,
+        projected: &[MlxBuffer; 5],
+        q_norm: &MlxBuffer,
+        k_norm: &MlxBuffer,
+        phase: &MlxBuffer,
+        q: &MlxBuffer,
+        k: &MlxBuffer,
+        v: &MlxBuffer,
+        index: &MlxBuffer,
+    ) -> Result<()> {
+        let r = plan.rows;
+        let [q_gate, key, value, iq, ik] = projected;
+        self.validate(
+            enc,
+            plan,
+            &[
+                (q_gate, DType::BF16, &[r, 8192]),
+                (key, DType::BF16, &[r, 512]),
+                (value, DType::BF16, &[r, 512]),
+                (iq, DType::BF16, &[r, 512]),
+                (ik, DType::BF16, &[r, 128]),
+                (q_norm, DType::BF16, &[256]),
+                (k_norm, DType::BF16, &[256]),
+                (phase, DType::BF16, &[r, 128]),
+                (q, DType::BF16, &[r, 16, 256]),
+                (k, DType::BF16, &[r, 2, 256]),
+                (v, DType::BF16, &[r, 2, 256]),
+                (index, DType::BF16, &[r, 640]),
+            ],
+            8,
+        )?;
+        run(
+            enc,
+            &self.heads,
+            [
+                q_gate, key, value, iq, ik, q_norm, k_norm, phase, q, k, v, index,
+            ],
+            4,
+            23,
+            r,
+            32,
+        );
+        Ok(())
+    }
     fn validate(
         &self,
         enc: &CommandEncoder,
@@ -391,6 +502,8 @@ impl QsaKernels {
     /// space for each valid query. Only new records and newly completed entries
     /// of `pools[pool_rows,128]` are written. Keep the last incomplete records
     /// (including group-start phases) on continuation, not the pooled keys.
+    /// After rollback, restore the raw rows at the accepted cut. If absent,
+    /// rewind to the preceding group boundary and replay up to three rows.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
@@ -437,6 +550,84 @@ impl QsaKernels {
                 32,
             );
         }
+        Ok(())
+    }
+
+    /// Prepare and score a single contiguous suffix without copying any
+    /// already completed pools. Only `floor(end/4) - floor(prefix/4)` rows
+    /// of `suffix` are written. Supply one unused row if that count is zero.
+    /// Seed the open group in `raw` as for [`Self::prepare`]. For prefixes of
+    /// one to three tokens the prior pool has one unused row or more.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_append(
+        &self,
+        enc: &mut CommandEncoder,
+        plan: &QsaPlan,
+        projected: &MlxBuffer,
+        q_norm: &MlxBuffer,
+        k_norm: &MlxBuffer,
+        prior: QsaPoolPrefix<'_>,
+        index_q: &MlxBuffer,
+        raw: &MlxBuffer,
+        suffix: &MlxBuffer,
+        scores: &MlxBuffer,
+    ) -> Result<()> {
+        let r = plan.rows;
+        let cap = prior.pools.shape().first().copied().unwrap_or(0);
+        let old = prior.tokens / 4;
+        // Exact occupancy forces pool_start == 0 whenever a block is read.
+        if plan.contiguous_prefix != Some(prior.tokens)
+            || plan.pools != (plan.kv / 4).max(1)
+            || !(old.max(1)..=CONTEXT / 4).contains(&cap)
+        {
+            return Err(invalid(
+                "pool append requires a contiguous prefix and exact KV and pool occupancy",
+            ));
+        }
+        self.validate(
+            enc,
+            plan,
+            &[
+                (projected, DType::BF16, &[r, 640]),
+                (q_norm, DType::BF16, &[128]),
+                (k_norm, DType::BF16, &[128]),
+                (prior.pools, DType::BF16, &[cap, 128]),
+                (index_q, DType::BF16, &[r, 4, 128]),
+                (raw, DType::BF16, &[plan.raw, 256]),
+                (suffix, DType::BF16, &[(plan.pools - old).max(1), 128]),
+                (scores, DType::F32, &[r, plan.blocks]),
+            ],
+            4,
+        )?;
+        run(
+            enc,
+            &self.prepare,
+            [&plan.table, projected, q_norm, index_q, raw],
+            2,
+            1,
+            r,
+            128,
+        );
+        if plan.completes_block {
+            run(
+                enc,
+                &self.append_pool,
+                [&plan.table, raw, k_norm, suffix],
+                1,
+                1,
+                r,
+                32,
+            );
+        }
+        run(
+            enc,
+            &self.append_scores,
+            [&plan.table, index_q, prior.pools, suffix, scores],
+            1,
+            plan.blocks.div_ceil(8),
+            r,
+            256,
+        );
         Ok(())
     }
 
@@ -560,6 +751,83 @@ impl QsaKernels {
             enc,
             &self.reduce,
             [&plan.table, v, indices, probabilities, output],
+            2,
+            1,
+            r * 16,
+            256,
+        );
+        Ok(())
+    }
+
+    /// Like `attention`, but for a single unpadded contiguous sequence with
+    /// physical column zero as its origin. Only `[rows,2,256]` new records
+    /// are staged. Neither slot plane is written, including beyond the cut.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_append(
+        &self,
+        enc: &mut CommandEncoder,
+        plan: &QsaPlan,
+        scores: &MlxBuffer,
+        q: &MlxBuffer,
+        prefix: QsaPrefix<'_>,
+        k: &MlxBuffer,
+        v: &MlxBuffer,
+        indices: &MlxBuffer,
+        probabilities: &MlxBuffer,
+        output: &MlxBuffer,
+    ) -> Result<()> {
+        let r = plan.rows;
+        let cap = prefix.keys.shape().first().copied().unwrap_or(0);
+        if plan.contiguous_prefix != Some(prefix.rows) || !(prefix.rows..=CONTEXT).contains(&cap) {
+            return Err(invalid(
+                "split banks require a contiguous prefix and exact KV occupancy",
+            ));
+        }
+        self.validate(
+            enc,
+            plan,
+            &[
+                (scores, DType::F32, &[r, plan.blocks]),
+                (q, DType::BF16, &[r, 16, 256]),
+                (prefix.keys, DType::BF16, &[cap, 512]),
+                (prefix.values, DType::BF16, &[cap, 512]),
+                (k, DType::BF16, &[r, 2, 256]),
+                (v, DType::BF16, &[r, 2, 256]),
+                (indices, DType::I32, &[r, SELECTION_WIDTH]),
+                (probabilities, DType::F32, &[r, 16, plan.slots]),
+                (output, DType::BF16, &[r, 16, 256]),
+            ],
+            6,
+        )?;
+        run(
+            enc,
+            &self.select,
+            [&plan.table, scores, indices],
+            1,
+            1,
+            r,
+            256,
+        );
+        run(
+            enc,
+            &self.append_logits,
+            [&plan.table, q, prefix.keys, k, indices, probabilities],
+            1,
+            plan.slots.div_ceil(8),
+            r * 16,
+            256,
+        );
+        run(
+            enc,
+            &self.append_reduce,
+            [
+                &plan.table,
+                prefix.values,
+                v,
+                indices,
+                probabilities,
+                output,
+            ],
             2,
             1,
             r * 16,

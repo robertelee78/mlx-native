@@ -214,6 +214,8 @@ fn main() {
             || stem == "deepseek41_projection"
             || stem == "deepseek41_rms"
             || stem == "grouped_delta"
+            || stem == "grouped_delta_single"
+            || stem == "grouped_delta_exact"
             || stem == "inkling_activation"
             || stem == "inkling_expert"
             || stem == "inkling_expert_tensor"

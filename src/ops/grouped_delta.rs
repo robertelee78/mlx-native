@@ -13,6 +13,8 @@ use crate::{
 };
 use metal::{ComputePipelineState, MTLSize};
 
+pub mod single;
+
 /// Maximum physical window. Longer sequences carry the previous final state.
 pub const MAX_ROWS: u32 = 256;
 /// Full post-token F32 snapshots cost 2 MiB per physical row.
@@ -77,6 +79,16 @@ pub(crate) const KERNELS: [[&str; 2]; 9] = [
     ["grouped_delta_scan_f32", "grouped_delta_scan_bf16"],
     ["grouped_delta_gate_f32", "grouped_delta_gate_bf16"],
 ];
+pub(crate) const RESIDUAL_ROWS: [&str; 8] = [
+    "grouped_delta_down_rows_bf16",
+    "grouped_delta_read_rows_bf16",
+    "grouped_delta_write_norm_bf16",
+    "grouped_delta_down_fixed_bf16",
+    "grouped_delta_read_fixed_bf16",
+    "grouped_delta_ple_add_bf16",
+    "grouped_delta_scan_wide",
+    "grouped_delta_scan_short",
+];
 
 fn invalid(reason: &'static str) -> MlxError {
     MlxError::InvalidArgument(format!("grouped_delta: {reason}"))
@@ -89,6 +101,14 @@ fn pipeline<'a>(
     dtype: DType,
 ) -> Result<&'a ComputePipelineState> {
     let name = KERNELS[op as usize][usize::from(dtype == DType::BF16)];
+    named_pipeline(registry, device, name)
+}
+
+fn named_pipeline<'a>(
+    registry: &'a mut KernelRegistry,
+    device: &MlxDevice,
+    name: &'static str,
+) -> Result<&'a ComputePipelineState> {
     let metal = device.metal_device();
     let p = registry.get_pipeline(name, metal)?;
     if p.thread_execution_width() != 32
@@ -175,6 +195,18 @@ fn launch(
     groups: usize,
     rows: usize,
 ) {
+    launch_grid(enc, pipeline, params, bufs, groups, rows, 256);
+}
+
+fn launch_grid(
+    enc: &mut CommandEncoder,
+    pipeline: &ComputePipelineState,
+    params: &[u32; 5],
+    bufs: &[&MlxBuffer],
+    groups: usize,
+    rows: usize,
+    threads: u64,
+) {
     let mut args: [_; 10] =
         std::array::from_fn(|_| (0, KernelArg::Bytes(bytemuck::bytes_of(params))));
     for (i, b) in bufs.iter().enumerate() {
@@ -184,7 +216,7 @@ fn launch(
         pipeline,
         &args[..=bufs.len()],
         MTLSize::new(groups as u64, rows as u64, 1),
-        MTLSize::new(256, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
 }
 
@@ -212,6 +244,14 @@ pub struct ResidualRead<'a> {
     pub low: &'a MlxBuffer,
     pub mixed: &'a MlxBuffer,
 }
+/// Optional inputs to the preceding residual write. When provided the
+/// following read's input is a destination, not an initialized source.
+#[derive(Clone, Copy)]
+pub struct ResidualWrite<'a> {
+    pub original: &'a MlxBuffer,
+    pub injection: &'a MlxBuffer,
+    pub branch: &'a MlxBuffer,
+}
 
 /// Read `[T,4H]` into `[T,H]` and optional injection coefficients. Leaves
 /// the original unnormalized input intact for the subsequent branch write.
@@ -222,18 +262,65 @@ pub fn dispatch_residual_read(
     rows: Rows,
     a: ResidualRead<'_>,
 ) -> Result<()> {
+    residual_read(enc, reg, dev, rows, a, None, Reduction::Standard)
+}
+
+/// Share weight reads over groups of four BF16 rows. Active and padded
+/// rows have the same ownership and scalar reduction as the untiled path.
+pub fn dispatch_residual_read_rows(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: ResidualRead<'_>,
+) -> Result<()> {
+    residual_read(enc, reg, dev, rows, a, None, Reduction::Tiled)
+}
+
+/// Select fixed 2048-by-256 reductions without changing lane or storage order.
+pub fn dispatch_residual_fixed(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: ResidualRead<'_>,
+    preceding: Option<ResidualWrite<'_>>,
+) -> Result<()> {
+    residual_read(enc, reg, dev, rows, a, preceding, Reduction::Fixed)
+}
+
+enum Reduction {
+    Standard,
+    Tiled,
+    Fixed,
+}
+
+fn residual_read(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: ResidualRead<'_>,
+    preceding: Option<ResidualWrite<'_>>,
+    reduction: Reduction,
+) -> Result<()> {
     let (h, r) = profile(a.input)?;
+    if preceding.is_some() && (h != 2048 || a.input.dtype() != DType::BF16) {
+        return Err(invalid("combined residual requires BF16 width 2048"));
+    }
     let t = rows.len as usize;
     let d = a.input.dtype();
     let p = rows.params(h, u32::from(a.injection.is_some()))?;
     let weight_shape = [4, 4 * h];
     let coeff_shape = [t, 4];
+    let original_shape = [t, 4 * h];
+    let branch_shape = [t, h];
     check(
         enc,
         dev,
         d,
         [
-            (a.input, d, &[t, 4 * h], false),
+            (a.input, d, &[t, 4 * h], preceding.is_some()),
             (a.norm, d, &[4 * h], false),
             (a.down, d, &[r, 4 * h], false),
             (a.up, d, &[4 * h, r], false),
@@ -248,13 +335,63 @@ pub fn dispatch_residual_read(
                 .map_or((a.norm, d, &[4 * h][..], false), |(_, o)| {
                     (o, d, &coeff_shape[..], true)
                 }),
+            preceding.map_or((a.norm, d, &[4 * h][..], false), |v| {
+                (v.original, d, &original_shape[..], false)
+            }),
+            preceding.map_or((a.norm, d, &[4 * h][..], false), |v| {
+                (v.injection, d, &coeff_shape[..], false)
+            }),
+            preceding.map_or((a.norm, d, &[4 * h][..], false), |v| {
+                (v.branch, d, &branch_shape[..], false)
+            }),
         ],
     )?;
-    let norm = pipeline(reg, dev, Op::Norm, d)?.clone();
-    let down = pipeline(reg, dev, Op::Down, d)?.clone();
-    let read = pipeline(reg, dev, Op::Read, d)?;
+    let norm = if preceding.is_some() {
+        named_pipeline(reg, dev, "grouped_delta_write_norm_bf16")?
+    } else {
+        pipeline(reg, dev, Op::Norm, d)?
+    }
+    .clone();
+    let full = d == DType::BF16 && h == 2048;
+    let wide = full && t >= 4 && matches!(reduction, Reduction::Tiled);
+    let fixed = full && matches!(reduction, Reduction::Fixed);
+    let (down, down_rows) = if fixed {
+        (named_pipeline(reg, dev, RESIDUAL_ROWS[3])?.clone(), t)
+    } else if wide {
+        (
+            named_pipeline(reg, dev, RESIDUAL_ROWS[0])?.clone(),
+            t.div_ceil(4),
+        )
+    } else {
+        (pipeline(reg, dev, Op::Down, d)?.clone(), t)
+    };
+    let (read, read_rows) = if fixed {
+        (named_pipeline(reg, dev, RESIDUAL_ROWS[4])?, t)
+    } else if wide {
+        (named_pipeline(reg, dev, RESIDUAL_ROWS[1])?, t.div_ceil(4))
+    } else {
+        (pipeline(reg, dev, Op::Read, d)?, t)
+    };
     let (weight, inject) = a.injection.unwrap_or((a.norm, a.low));
-    launch(enc, &norm, &p, &[a.input, a.norm, a.normalized], 4, t);
+    if let Some(w) = preceding {
+        launch(
+            enc,
+            &norm,
+            &p,
+            &[
+                w.original,
+                w.injection,
+                w.branch,
+                a.input,
+                a.norm,
+                a.normalized,
+            ],
+            4,
+            t,
+        );
+    } else {
+        launch(enc, &norm, &p, &[a.input, a.norm, a.normalized], 4, t);
+    }
     enc.memory_barrier();
     launch(
         enc,
@@ -262,7 +399,7 @@ pub fn dispatch_residual_read(
         &p,
         &[a.normalized, a.down, weight, a.low, inject],
         (r + 4 * p[4] as usize).div_ceil(8),
-        t,
+        down_rows,
     );
     enc.memory_barrier();
     launch(
@@ -271,7 +408,7 @@ pub fn dispatch_residual_read(
         &p,
         &[a.normalized, a.low, a.up, a.mixed],
         h / 8,
-        t,
+        read_rows,
     );
     Ok(())
 }
@@ -397,6 +534,32 @@ pub fn dispatch_causal_conv(
     rows: Rows,
     a: CausalConv<'_>,
 ) -> Result<()> {
+    convolution(enc, reg, dev, rows, a, false)
+}
+
+/// Add the already-rounded PLE result into a live BF16 residual in place.
+/// The preceding query read must finish first. Inactive rows are zeroed.
+pub fn dispatch_ple_accumulate(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: CausalConv<'_>,
+) -> Result<()> {
+    if a.ple_gated.is_none() || a.input.dtype() != DType::BF16 {
+        return Err(invalid("PLE residual needs BF16 gate"));
+    }
+    convolution(enc, reg, dev, rows, a, true)
+}
+
+fn convolution(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: CausalConv<'_>,
+    accumulate: bool,
+) -> Result<()> {
     let c = if a.ple_gated.is_some() {
         4 * profile(a.input)?.0
     } else {
@@ -422,7 +585,11 @@ pub fn dispatch_causal_conv(
     )?;
     launch(
         enc,
-        pipeline(reg, dev, Op::Conv, d)?,
+        if accumulate {
+            named_pipeline(reg, dev, RESIDUAL_ROWS[5])?
+        } else {
+            pipeline(reg, dev, Op::Conv, d)?
+        },
         &p,
         &[a.input, a.weight, add, a.history, a.next_history, a.output],
         c.div_ceil(256),
@@ -509,6 +676,29 @@ pub fn dispatch_delta_scan(
     rows: Rows,
     a: DeltaScan<'_>,
 ) -> Result<()> {
+    delta_scan(enc, reg, dev, rows, a, false)
+}
+
+/// Select the packed BF16 grid only for full windows with no tape. All
+/// other inputs retain exact padding, capture and split-tensor semantics.
+pub fn dispatch_delta_grid(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: DeltaScan<'_>,
+) -> Result<()> {
+    delta_scan(enc, reg, dev, rows, a, rows.len > 1)
+}
+
+fn delta_scan(
+    enc: &mut CommandEncoder,
+    reg: &mut KernelRegistry,
+    dev: &MlxDevice,
+    rows: Rows,
+    a: DeltaScan<'_>,
+    specialize: bool,
+) -> Result<()> {
     if a.capture.is_some() && rows.len > MAX_CAPTURE_ROWS {
         return Err(invalid("snapshot window exceeds bound"));
     }
@@ -552,9 +742,20 @@ pub fn dispatch_delta_scan(
             ),
         ],
     )?;
-    launch(
+    let (pipeline, simds) = if specialize
+        && d == DType::BF16
+        && packed
+        && a.capture.is_none()
+        && rows.valid == rows.len
+    {
+        let (id, n) = if t <= 4 { (7, 4) } else { (6, 2) };
+        (named_pipeline(reg, dev, RESIDUAL_ROWS[id])?, n)
+    } else {
+        (pipeline(reg, dev, Op::Scan, d)?, 8)
+    };
+    launch_grid(
         enc,
-        pipeline(reg, dev, Op::Scan, d)?,
+        pipeline,
         &p,
         &[
             q,
@@ -567,8 +768,9 @@ pub fn dispatch_delta_scan(
             a.output,
             a.capture.unwrap_or(a.state),
         ],
-        4,
+        32 / simds,
         32,
+        (simds * 32) as u64,
     );
     Ok(())
 }

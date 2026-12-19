@@ -263,6 +263,59 @@ fn full_rank_read_write_and_separate_collapse() {
             compare(name, actual, expected);
         }
         assert_eq!(read(&input), x);
+        if d == BF16 {
+            // Preserve both rounding boundaries through the next mixer,
+            // including the inactive rows on either side of a live range.
+            let joined = empty(&dev, d, &[4, C]);
+            let coeff = empty(&dev, d, &[4, 4]);
+            let prior = ResidualWrite {
+                original: &input,
+                injection: &inject,
+                branch: &branch,
+            };
+            let args = ResidualRead {
+                input: &written,
+                injection: Some((&c, &coeff)),
+                ..read_args
+            };
+            let mut enc = dev.command_encoder().unwrap();
+            dispatch_residual_read(&mut enc, &mut reg, &dev, rows, args).unwrap();
+            enc.commit_and_wait().unwrap();
+            let reference = [&z, &low, &mixed, &coeff].map(read);
+            let mut enc = dev.command_encoder().unwrap();
+            assert!(dispatch_residual_fixed(
+                &mut enc,
+                &mut reg,
+                &dev,
+                rows,
+                ResidualRead {
+                    input: &input,
+                    ..args
+                },
+                Some(prior)
+            )
+            .is_err());
+            dispatch_residual_fixed(
+                &mut enc,
+                &mut reg,
+                &dev,
+                rows,
+                ResidualRead {
+                    input: &joined,
+                    ..args
+                },
+                Some(prior),
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(read(&joined), read(&written));
+            assert_eq!([&z, &low, &mixed, &coeff].map(read), reference);
+            let mut enc = dev.command_encoder().unwrap();
+            dispatch_residual_read_rows(&mut enc, &mut reg, &dev, rows, args).unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!([&z, &low, &mixed, &coeff].map(read), reference);
+            assert_eq!(read(&input), x);
+        }
     }
 }
 
@@ -385,6 +438,35 @@ fn ple_sign_zero_tiny_and_dilated_history() {
             }
         }
         compare("ple.conv", &out, &result);
+        if d == BF16 {
+            let residual = upload(&dev, d, &[n, C], &samples(n * C, 456, 0.35));
+            let mut expected = read(&residual);
+            for (i, (v, dv)) in expected.iter_mut().zip(read(&out)).enumerate() {
+                *v = if (1..12).contains(&(i / C)) {
+                    round(d, *v + dv)
+                } else {
+                    0.
+                };
+            }
+            let mut enc = dev.command_encoder().unwrap();
+            dispatch_ple_accumulate(
+                &mut enc,
+                &mut reg,
+                &dev,
+                rows,
+                CausalConv {
+                    input: &norm,
+                    weight: &w,
+                    ple_gated: Some(&gated),
+                    history: &tail,
+                    next_history: &next,
+                    output: &residual,
+                },
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            assert_eq!(read(&residual), expected);
+        }
         assert_eq!(read(&next), history);
     }
 }
@@ -534,7 +616,7 @@ fn grouped_scan_chunk_decode_and_accepted_prefix() {
                    cap: Option<&MlxBuffer>,
                    rows| {
             let mut enc = dev.command_encoder().unwrap();
-            dispatch_delta_scan(
+            dispatch_delta_grid(
                 &mut enc,
                 reg,
                 &dev,
@@ -575,6 +657,30 @@ fn grouped_scan_chunk_decode_and_accepted_prefix() {
         exact(&split, &output);
         exact(&verify_end, &final_state);
         exact(&tape.slice_view((S * 4) as u64, S), &final_state);
+        if d == BF16 {
+            let short = empty(&dev, d, &[2, 32, D]);
+            let end = empty(&dev, F32, &[32, D, D]);
+            let mut enc = dev.command_encoder().unwrap();
+            dispatch_delta_grid(
+                &mut enc,
+                &mut reg,
+                &dev,
+                Rows::full(2),
+                DeltaScan {
+                    qkv: Qkv::Packed(&view(&qkv, 63, &[2, C])),
+                    log_decay: &view(&decay, 63, &[2, 32]),
+                    beta: &view(&beta, 63, &[2, 32]),
+                    initial: &checkpoint,
+                    state: &end,
+                    output: &short,
+                    capture: None,
+                },
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            exact(&end, &final_state);
+            exact(&short, &view(&output, 63, &[2, 32, D]));
+        }
         let accepted = tape.slice_view(0, S).with_shape(vec![32, D, D]).unwrap();
         run(&mut reg, 64, 1, &accepted, &checkpoint, None, Rows::full(1));
         exact(&checkpoint, &final_state);
