@@ -352,7 +352,14 @@ fn prompt_check_ignores_inactive_planes_and_preserves_other_status_bits() {
     ] {
         let pos = (query + 1) * n * W - 1;
         planes[plane].as_mut_slice::<f32>().unwrap()[pos] = value;
-        for (queries, msg) in [(0, false), (1, false), (3, false), (0, true), (1, true), (3, true)] {
+        for (queries, msg) in [
+            (0, false),
+            (1, false),
+            (3, false),
+            (0, true),
+            (1, true),
+            (3, true),
+        ] {
             let mut e = d.command_encoder().unwrap();
             status.as_mut_slice::<u32>().unwrap()[0] = 5;
             batch
@@ -369,7 +376,10 @@ fn prompt_check_ignores_inactive_planes_and_preserves_other_status_bits() {
                 .unwrap();
             e.commit_and_wait().unwrap();
             let active = plane < 2 || (plane == 2 && query < queries) || (plane == 3 && msg);
-            assert_eq!(status.as_slice::<u32>().unwrap()[0], if active { 7 } else { 5 });
+            assert_eq!(
+                status.as_slice::<u32>().unwrap()[0],
+                if active { 7 } else { 5 }
+            );
         }
         planes[plane].as_mut_slice::<f32>().unwrap()[pos] = -f32::MAX;
     }
@@ -379,13 +389,7 @@ fn prompt_check_ignores_inactive_planes_and_preserves_other_status_bits() {
 // The masked second lane forces the general reduction. The first lane has
 // identical inputs including unused cache poisoned with NaNs. Head zero ties
 // the sink; head one has a dominant sink that underflows the PV weights.
-fn compare_attention(
-    d: &MlxDevice,
-    r: &mut KernelRegistry,
-    live: Lane,
-    rows: usize,
-    local: bool,
-) {
+fn compare_attention(d: &MlxDevice, r: &mut KernelRegistry, live: Lane, rows: usize, local: bool) {
     let mut single = AttentionCase::new(d, &[live], rows, local);
     if !local && live.valid as usize == rows {
         let mode = Attention::Global {
