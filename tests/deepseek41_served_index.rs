@@ -72,8 +72,6 @@ impl Case {
             .copy_from_slice(&self.weights);
         let mut scores = alloc(DType::F32, vec![b, r, n]);
         scores.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
-        let size = deepseek41_indexer_topk_scratch_elements(b, r, n).unwrap();
-        let workspace = alloc(DType::I32, vec![b, r, size / (b * r)]);
         let mut output = alloc(DType::I32, vec![b, r, STRIDE]);
         output.as_mut_slice::<i32>().unwrap().fill(-99);
         let params = DeepSeek41IndexerParams {
@@ -106,6 +104,8 @@ impl Case {
                 .unwrap_err();
                 assert!(error.to_string().contains("at least 128 queries"));
             }
+            let size = deepseek41_indexer_topk_scratch_elements(b, r, n).unwrap();
+            let workspace = alloc(DType::I32, vec![b, r, size / (b * r)]);
             dispatch_deepseek41_indexer_into_served(
                 &mut enc, registry, device, &q, &kv, &weights, &scores, &workspace, &output, STRIDE,
                 COLUMN, &params,
@@ -126,9 +126,10 @@ impl Case {
 
         let scores = scores.as_slice::<f32>().unwrap();
         let output = output.as_slice::<i32>().unwrap();
+        let mut ranked = Vec::new();
         for row in 0..b * r {
             let visible = (self.start + row % r + 1) / self.ratio;
-            let mut ranked = Vec::with_capacity(visible);
+            ranked.clear();
             for key in 0..n {
                 let expected = if key < visible {
                     score(row, key)
@@ -149,7 +150,7 @@ impl Case {
             ranked.sort_unstable_by_key(|&(key, _)| key);
             let mut expected = [-99; STRIDE];
             expected[COLUMN..COLUMN + K].fill(-1);
-            for (slot, (key, _)) in ranked.into_iter().enumerate() {
+            for (slot, &(key, _)) in ranked.iter().enumerate() {
                 expected[COLUMN + slot] = OFFSET + key as i32;
             }
             assert_eq!(
@@ -433,6 +434,61 @@ fn short_register_rows_keep_causal_ties_across_octets_and_simd_groups() {
             }
         }
         c.check(&device, &mut registry, |row, key| score(row / rows, key));
+    }
+}
+
+#[test]
+fn dense_radix_boundaries_keep_sparse_winners_and_first_cutoff_ties() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let rows = 512;
+    for (keys, stripes) in [
+        (131_071, false),
+        (131_072, true),
+        (524_288, true),
+        (524_289, false),
+    ] {
+        let mut registry = KernelRegistry::new();
+        let mut c = Case::new(1, rows, keys, 2 * keys - rows, 2);
+        for row in 0..rows {
+            c.q[row * HEADS * DIM] = bf16::ONE;
+            c.weights[row * HEADS] = 1.;
+        }
+        // Underfill at the lower boundary; ties spanning all eight stripes
+        // at the upper one. Final winners become visible row by row.
+        let score = |key: usize| {
+            if key + 3 >= keys {
+                3.
+            } else if key % 1536 == 0 {
+                2.
+            } else if key % 512 == 0 {
+                1.
+            } else {
+                f32::NEG_INFINITY
+            }
+        };
+        for key in 0..keys {
+            c.kv[key * DIM] = bf16::from_f32(score(key));
+        }
+        c.check(&device, &mut registry, |_, key| score(key));
+        let kernel = if stripes {
+            "deepseek41_served_stripes_i32"
+        } else {
+            "deepseek41_served_index_topk_i32"
+        };
+        let origin = registry.pipeline_identity(kernel).unwrap().origin;
+        let runtime = matches!(
+            std::env::var("MLX_PRECOMPILED_METALLIB").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        );
+        let expected = if runtime {
+            mlx_native::KernelPipelineOrigin::RuntimeSource
+        } else {
+            mlx_native::KernelPipelineOrigin::PrecompiledMetallib
+        };
+        assert_eq!(origin, expected);
     }
 }
 

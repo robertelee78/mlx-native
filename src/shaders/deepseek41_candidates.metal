@@ -70,13 +70,14 @@ inline uint2 candidate_at(device const uint *scores, device const int *mask,
 // Select the kth key in four MSB-first histogram passes, not k scans. Eight
 // SIMD groups each own one contiguous stripe range and a private histogram.
 // The returned second component is the quota at the exact cutoff score.
-template <bool compact>
+template <bool compact, bool stripes>
 inline uint2 candidate_cutoff(
         device const uint *scores, device const int *mask,
         uint size, uint valid, uint n, uint k,
         uint begin, uint end, uint tid, uint sg, uint lane,
-        threadgroup atomic_uint *bins, threadgroup uint2 *shared) {
+        threadgroup atomic_uint *bins, threadgroup uint2 *shared, thread uint2 &counts) {
     if (n <= k) return uint2(0);
+    uint better = 0, equal = 0;
     uint prefix = 0, known = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (uint i = tid; i < 8 * 256; i += 256) {
@@ -113,13 +114,26 @@ inline uint2 candidate_cutoff(
         prefix = shared[8].x;
         k = shared[8].y;
         known |= 255u << shift;
+        if (stripes) {
+            // A better key first exceeds the cutoff at exactly one digit:
+            // each pass counted only keys matching the preceding prefix.
+            const uint chosen = (prefix >> shift) & 255u;
+            for (uint j = lane; j < 256; j += 32) {
+                if (j > chosen)
+                    better += atomic_load_explicit(bins + 256 * sg + j, memory_order_relaxed);
+            }
+            if (!shift) equal = atomic_load_explicit(bins + 256 * sg + chosen, memory_order_relaxed);
+            // The next cooperative reset writes other SIMD groups' bins.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
+    if (stripes) counts = uint2(simd_sum(better), equal);
     return uint2(prefix, prefix == 0 ? 0u : k);
 }
 
 // Rank by original position within the winners. Count strictly-better and
 // tied keys separately so the first quota ties win, including across stripes.
-template <bool compact = false>
+template <bool compact = false, bool stripes = false>
 inline void candidate_select(
         device const uint *scores, device const int *mask, device int *out,
         uint size, uint valid, uint n, uint k, int offset,
@@ -136,15 +150,18 @@ inline void candidate_select(
     const uint span = ((n + 255u) / 256u) * 32u;
     const uint begin = sg * span;
     const uint end = min(n, begin + span);
-    const uint2 cut = candidate_cutoff<compact>(scores, mask, size, valid, n, k, begin, end,
-                                               tid, sg, lane, bins, shared);
-    uint better = 0, equal = 0;
-    for (uint i = begin + lane; i < end; i += 32) {
-        const uint key = candidate_at<compact>(scores, mask, size, valid, i).x;
-        better += uint(key > cut.x);
-        equal += uint(key == cut.x);
+    uint2 counts;
+    const uint2 cut = candidate_cutoff<compact, stripes>(scores, mask, size, valid, n, k,
+                                                       begin, end, tid, sg, lane, bins, shared, counts);
+    if (!stripes || n <= k) {
+        uint better = 0, equal = 0;
+        for (uint i = begin + lane; i < end; i += 32) {
+            const uint key = candidate_at<compact>(scores, mask, size, valid, i).x;
+            better += uint(key > cut.x);
+            equal += uint(key == cut.x);
+        }
+        counts = uint2(simd_sum(better), simd_sum(equal));
     }
-    const uint2 counts = uint2(simd_sum(better), simd_sum(equal));
     if (lane == 0) shared[sg] = counts;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint2 prior = uint2(0);
@@ -192,7 +209,8 @@ kernel void deepseek41_candidate_blocks_i32(
 
 // Served index scores contain only finite values or -inf (including
 // nonfinite dots). Unlike block maxima, no newest position is pinned.
-kernel void deepseek41_served_index_topk_i32(
+template <bool stripes>
+kernel void served_index_topk(
         constant CandidateParams &p [[buffer(0)]],
         device const uint *scores   [[buffer(1)]],
         device int *output          [[buffer(2)]],
@@ -204,10 +222,15 @@ kernel void deepseek41_served_index_topk_i32(
     threadgroup atomic_uint bins[8 * 256];
     threadgroup uint2 shared[9];
     const uint n = candidate_reachable(p, row);
-    candidate_select(scores + ulong(row) * p.width, nullptr,
-                     output + ulong(row) * layout.x + layout.y, 1, n, n, p.capacity, p.offset,
-                     tid, sg, lane, bins, shared);
+    candidate_select<false, stripes>(scores + ulong(row) * p.width, nullptr,
+                                     output + ulong(row) * layout.x + layout.y,
+                                     1, n, n, p.capacity, p.offset, tid, sg, lane, bins, shared);
 }
+
+template [[host_name("deepseek41_served_index_topk_i32")]]
+kernel decltype(served_index_topk<false>) served_index_topk<false>;
+template [[host_name("deepseek41_served_stripes_i32")]]
+kernel decltype(served_index_topk<true>) served_index_topk<true>;
 
 // Only trailing -1 padding is legal. Check before scattering winners by ID.
 inline bool bad_candidate(device const int *mask, uint i, int block, uint limit) {

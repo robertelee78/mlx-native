@@ -754,6 +754,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             output,
             [output_layout.row_stride, output_layout.column_offset],
             params,
+            matches!(selection, Selection::Radix),
         );
     };
 

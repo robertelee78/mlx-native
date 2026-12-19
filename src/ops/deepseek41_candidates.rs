@@ -21,6 +21,7 @@ const MASKED: &str = "deepseek41_candidate_masked_topk_i32";
 const GATHERED: &str = "deepseek41_candidate_gathered_topk_i32";
 const GATHERED_REGISTER: &str = "deepseek41_gathered_register_i32";
 const CAUSAL: &str = "deepseek41_served_index_topk_i32";
+const STRIPES: &str = "deepseek41_served_stripes_i32";
 const REGISTER_5: &str = "deepseek41_served_register_5";
 const REGISTER_16: &str = "deepseek41_served_register_16";
 const PUBLISH_9: &str = "deepseek41_served_publish_9";
@@ -33,6 +34,7 @@ pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(CAUSAL, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    registry.register_source(STRIPES, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_5, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_16, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(PUBLISH_9, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
@@ -214,6 +216,7 @@ pub(super) fn publish_causal(
 
 /// The served indexer has already validated both views, the causal extent,
 /// and the strided destination. Raw scores stay live for block selection.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn select_causal(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
@@ -222,6 +225,7 @@ pub(super) fn select_causal(
     output: &MlxBuffer,
     layout: [u32; 2],
     index: &DeepSeek41IndexerParams,
+    bank_free_prefill: bool,
 ) -> Result<()> {
     let p = Params {
         queries: index.query_len,
@@ -236,6 +240,16 @@ pub(super) fn select_causal(
     let (kernel, threads) = match (p.queries, p.width) {
         (1..=6, ..=40960) => (REGISTER_5, 1024),
         (1..=6, _) => (REGISTER_16, 1024),
+        // Only the measured dense tile. A padded width alone says nothing
+        // about the number of causal keys available to each query.
+        (512, 131_072..=524_288)
+            if bank_free_prefill
+                && index.batch == 1
+                && p.ratio == 2
+                && p.start + p.queries == 2 * p.width =>
+        {
+            (STRIPES, THREADS)
+        }
         _ => (CAUSAL, THREADS),
     };
     let select = pipeline(registry, device, kernel)?;
