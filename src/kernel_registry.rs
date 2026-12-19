@@ -1961,8 +1961,24 @@ impl KernelRegistry {
         sources.insert("deepseek_tail_rope_bf16".into(), deepseek_rope_src);
         let sdpa_decode_src: &'static str = include_str!("shaders/sdpa_decode.metal");
         sources.insert("sdpa_decode".into(), sdpa_decode_src);
-        for name in crate::ops::grouped_delta::KERNELS.iter().flatten() {
+        for name in crate::ops::grouped_delta::KERNELS
+            .iter()
+            .flatten()
+            .chain(&crate::ops::grouped_delta::RESIDUAL_ROWS)
+        {
             sources.insert((*name).into(), include_str!("shaders/grouped_delta.metal"));
+        }
+        for name in crate::ops::grouped_delta::single::NAMES {
+            sources.insert(
+                name.into(),
+                include_str!("shaders/grouped_delta_single.metal"),
+            );
+        }
+        for name in crate::ops::grouped_delta::single::EXACT_NAMES {
+            sources.insert(
+                name.into(),
+                include_str!("shaders/grouped_delta_exact.metal"),
+            );
         }
         for kernel in crate::ops::inkling_activation::KERNELS {
             sources.insert((*kernel).into(), crate::ops::inkling_activation::SOURCE);
@@ -1977,7 +1993,10 @@ impl KernelRegistry {
         for kernel in crate::ops::inkling_state::KERNELS {
             sources.insert((*kernel).into(), crate::ops::inkling_state::SOURCE);
         }
-        for name in crate::ops::qsa::KERNELS {
+        for name in crate::ops::qsa::KERNELS
+            .into_iter()
+            .chain(crate::ops::qsa::APPEND_KERNELS)
+        {
             sources.insert(name.into(), include_str!("shaders/qsa.metal"));
         }
 
