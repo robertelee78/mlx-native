@@ -46,6 +46,16 @@ impl Case {
         registry: &mut KernelRegistry,
         score: impl Fn(usize, usize) -> f32,
     ) {
+        self.check_path(device, registry, false, score);
+    }
+
+    fn check_path(
+        &self,
+        device: &MlxDevice,
+        registry: &mut KernelRegistry,
+        replay: bool,
+        score: impl Fn(usize, usize) -> f32,
+    ) {
         let (b, r, n) = (self.batch, self.rows, self.keys);
         let alloc = |dtype: DType, shape: Vec<usize>| -> MlxBuffer {
             let size = shape.iter().product::<usize>() * dtype.size_of();
@@ -78,6 +88,9 @@ impl Case {
             offset: OFFSET,
         };
         let mut enc = device.command_encoder().unwrap();
+        if replay {
+            enc.start_capture();
+        }
         if r > 256 {
             dispatch_deepseek41_served_index_radix(
                 &mut enc, registry, device, &q, &kv, &weights, &scores, &output, STRIDE, COLUMN,
@@ -98,6 +111,16 @@ impl Case {
                 COLUMN, &params,
             )
             .unwrap();
+        }
+        if replay {
+            // Both score -> chunk IDs and chunk IDs -> final output must
+            // survive graph scheduling when explicit barriers are stripped.
+            let mut nodes = enc.take_capture().unwrap();
+            let count = nodes.len();
+            nodes.retain(|n| !matches!(n, mlx_native::CapturedNode::Barrier));
+            assert_eq!(count - nodes.len(), 2);
+            let graph = mlx_native::ComputeGraph::from_nodes(nodes);
+            assert_eq!(graph.encode_with_barriers(&mut enc), 2);
         }
         enc.commit_and_wait().unwrap();
 
@@ -378,6 +401,13 @@ fn short_register_rows_keep_causal_ties_across_octets_and_simd_groups() {
         (1, 6, 69632, 69626, 1),
         (1, 2, 131072, 131070, 1),
         (1, 1, 131073, 131072, 1), // larger than a register row
+        (2, 6, 131073, 0, 2),      // empty first row and batched padding
+        (2, 3, 131079, 262155, 2), // partially visible tail, tied cutoff
+        (1, 2, 262145, 262143, 1), // ninth chunk
+        (1, 4, 524289, 1048574, 2), // seventeenth chunk
+        (1, 5, 1048576, 1048571, 1), // all 32 chunks
+        (1, 1, 1048577, 1048576, 1), // beyond the last merge specialization
+        (1, 7, 131073, 131066, 1), // prefill, not long decode
     ] {
         let mut c = Case::new(batch, rows, keys, start, ratio);
         for row in 0..batch * rows {
@@ -404,6 +434,44 @@ fn short_register_rows_keep_causal_ties_across_octets_and_simd_groups() {
         }
         c.check(&device, &mut registry, |row, key| score(row / rows, key));
     }
+}
+
+#[test]
+fn long_decode_replays_sparse_winners_across_chunks_with_strided_padding() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let keys = 131_079;
+    let rows = 6;
+    let mut c = Case::new(2, rows, keys, 2 * keys - rows, 2);
+    for row in 0..2 * rows {
+        c.q[row * HEADS * DIM] = bf16::ONE;
+        c.weights[row * HEADS] = 1.;
+    }
+    // Fewer than 512 finite entries, with holes in every chunk. The
+    // high-scoring final keys become visible on different query rows.
+    let score = |batch: usize, key: usize| {
+        if key + 3 >= keys {
+            2.
+        } else if key % 1024 == batch {
+            1.
+        } else {
+            f32::NEG_INFINITY
+        }
+    };
+    for batch in 0..2 {
+        for key in 0..keys {
+            let v = score(batch, key);
+            c.kv[(batch * keys + key) * DIM] = if v.is_finite() {
+                bf16::from_f32(v)
+            } else {
+                bf16::INFINITY
+            };
+        }
+    }
+    c.check_path(&device, &mut registry, true, |row, key| score(row / rows, key));
 }
 
 #[test]

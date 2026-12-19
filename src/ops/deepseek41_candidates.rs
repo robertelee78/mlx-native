@@ -7,7 +7,7 @@
 
 use metal::{ComputePipelineState, MTLSize};
 
-use super::deepseek41_indexer::{DeepSeek41IndexerParams, DEEPSEEK41_INDEXER_TOP_K};
+use super::deepseek41_indexer::{buffer_range, DeepSeek41IndexerParams, DEEPSEEK41_INDEXER_TOP_K};
 use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -24,6 +24,10 @@ const CAUSAL: &str = "deepseek41_served_index_topk_i32";
 const REGISTER_5: &str = "deepseek41_served_register_5";
 const REGISTER_16: &str = "deepseek41_served_register_16";
 const PUBLISH_9: &str = "deepseek41_served_publish_9";
+const CHUNK_32K: &str = "deepseek41_served_chunk_32k";
+const MERGE_4: &str = "deepseek41_served_merge_4";
+const MERGE_8: &str = "deepseek41_served_merge_8";
+const MERGE_16: &str = "deepseek41_served_merge_16";
 const THREADS: u64 = 256;
 pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
@@ -32,6 +36,9 @@ pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(REGISTER_5, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_16, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(PUBLISH_9, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    for name in [CHUNK_32K, MERGE_4, MERGE_8, MERGE_16] {
+        registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
+    }
     registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(GATHERED_REGISTER, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     for name in DEEPSEEK41_CANDIDATE_KERNELS {
@@ -246,6 +253,80 @@ pub(super) fn select_causal(
         ],
         MTLSize::new(u64::from(index.batch) * u64::from(index.query_len), 1, 1),
         MTLSize::new(threads, 1, 1),
+    );
+    Ok(())
+}
+
+/// Rows of 5..=32 chunks use at most 16,384 ordered IDs per row in
+/// the existing validated merge workspace. Never overwrite score storage.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_long(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    scores: &MlxBuffer,
+    workspace: &MlxBuffer,
+    output: &MlxBuffer,
+    layout: [u32; 2],
+    index: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    const CHUNK: u32 = 32_768;
+    let p = Params {
+        queries: index.query_len,
+        width: index.kv_len,
+        start: index.start_pos,
+        ratio: index.ratio,
+        block_size: CHUNK,
+        blocks: index.kv_len.div_ceil(CHUNK),
+        capacity: index.top_k,
+        offset: index.offset,
+    };
+    let merge = match p.blocks {
+        5..=8 => MERGE_4,
+        9..=16 => MERGE_8,
+        17..=32 => MERGE_16,
+        _ => return Err(invalid("unsupported chunk count")),
+    };
+    let chunks = pipeline(registry, device, CHUNK_32K)?.clone();
+    let finish = pipeline(registry, device, merge)?;
+    if chunks.max_total_threads_per_threadgroup() < 1024
+        || finish.max_total_threads_per_threadgroup() < 1024
+    {
+        return Err(invalid("unsupported register selection geometry"));
+    }
+    let rows = u64::from(index.batch) * u64::from(p.queries);
+    encoder.set_op_kind(CapturedOpKind::Other);
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(vec![buffer_range(scores)], vec![buffer_range(workspace)]);
+    }
+    encoder.encode_threadgroups_with_args(
+        &chunks,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&p))),
+            (1, KernelArg::Buffer(scores)),
+            (2, KernelArg::Buffer(workspace)),
+        ],
+        MTLSize::new(u64::from(p.blocks), rows, 1),
+        MTLSize::new(1024, 1, 1),
+    );
+    encoder.memory_barrier();
+    if encoder.is_capturing() {
+        encoder.set_pending_buffer_ranges(
+            vec![buffer_range(scores), buffer_range(workspace)],
+            vec![buffer_range(output)],
+        );
+    }
+    encoder.encode_threadgroups_with_args(
+        finish,
+        &[
+            (0, KernelArg::Bytes(as_bytes(&p))),
+            (1, KernelArg::Buffer(scores)),
+            (2, KernelArg::Buffer(workspace)),
+            (3, KernelArg::Buffer(output)),
+            (4, KernelArg::Bytes(as_bytes(&layout))),
+        ],
+        MTLSize::new(rows, 1, 1),
+        MTLSize::new(1024, 1, 1),
     );
     Ok(())
 }

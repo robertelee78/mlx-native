@@ -374,7 +374,7 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
 }
 
 template<uint S, bool publish>
-inline void register_row(constant CandidateParams &p, device const uint *scores,
+inline void register_row(int offset, device const uint *scores,
                          device int *out, device int *candidates,
                          threadgroup atomic_uint *bins, threadgroup uint2 *scan,
                          threadgroup int *selected, uint valid, uint tid, uint sg, uint lane) {
@@ -410,7 +410,7 @@ inline void register_row(constant CandidateParams &p, device const uint *scores,
         const uint pos = uint(block) * 8 + tid % 2 * 4 + i;
         keys[i] = block >= 0 && pos < valid ? served_rank(scores[pos]) : 0;
     }
-    register_select<4, false>(keys, bins, scan, selected, out, p.offset, tid, sg, lane);
+    register_select<4, false>(keys, bins, scan, selected, out, offset, tid, sg, lane);
 }
 
 template <uint S>
@@ -428,7 +428,7 @@ kernel void register_topk(constant CandidateParams &p [[buffer(0)]],
     const uint valid = candidate_reachable(p, row);
     scores += ulong(row) * p.width;
     out += ulong(row) * layout.x + layout.y;
-    register_row<S, false>(p, scores, out, nullptr, bins, scan, selected, valid, tid, sg, lane);
+    register_row<S, false>(p.offset, scores, out, nullptr, bins, scan, selected, valid, tid, sg, lane);
 }
 
 kernel void deepseek41_served_publish_9(
@@ -442,7 +442,7 @@ kernel void deepseek41_served_publish_9(
     threadgroup atomic_uint bins[2048];
     threadgroup uint2 scan[33];
     threadgroup int selected[512];
-    register_row<9, true>(p, scores, out, candidates, bins, scan, selected,
+    register_row<9, true>(p.offset, scores, out, candidates, bins, scan, selected,
                           candidate_reachable(p, 0), tid, sg, lane);
 }
 
@@ -450,6 +450,66 @@ template [[host_name("deepseek41_served_register_5")]]
 kernel decltype(register_topk<5>) register_topk<5>;
 template [[host_name("deepseek41_served_register_16")]]
 kernel decltype(register_topk<16>) register_topk<16>;
+
+// A global winner must be one of its chunk's 512 best entries. Keep
+// chunk lists in source order, so register_select also breaks global
+// score ties by position. Scratch holds raw row-local IDs, not offsets.
+kernel void deepseek41_served_chunk_32k(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *scores [[buffer(1)]],
+        device int *ids [[buffer(2)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    threadgroup int selected[512];
+    const uint base = group.x * p.block_size;
+    const uint limit = candidate_reachable(p, group.y);
+    const uint valid = min(p.block_size, limit - min(limit, base));
+    scores += ulong(group.y) * p.width + base;
+    ids += (ulong(group.y) * p.blocks + group.x) * 512;
+    register_row<4, false>(int(base), scores, ids, nullptr, bins, scan, selected,
+                           valid, tid, sg, lane);
+}
+
+template<uint S>
+kernel void served_merge_chunks(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *scores [[buffer(1)]],
+        device const int *ids [[buffer(2)]],
+        device int *out [[buffer(3)]],
+        constant uint2 &layout [[buffer(4)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    threadgroup int selected[512];
+    scores += ulong(row) * p.width;
+    ids += ulong(row) * p.blocks * 512;
+    uint keys[S];
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint pos = tid * S + i;
+        const int id = pos < p.blocks * 512 ? ids[pos] : -1;
+        keys[i] = id < 0 ? 0 : served_rank(scores[id]);
+    }
+    register_select<S, true>(keys, bins, scan, selected, out, 0, tid, sg, lane);
+    if (tid < 512) {
+        const int winner = selected[tid];
+        out[ulong(row) * layout.x + layout.y + tid] = winner < 0 ? -1 : ids[winner] + p.offset;
+    }
+}
+
+template [[host_name("deepseek41_served_merge_4")]]
+kernel decltype(served_merge_chunks<4>) served_merge_chunks<4>;
+template [[host_name("deepseek41_served_merge_8")]]
+kernel decltype(served_merge_chunks<8>) served_merge_chunks<8>;
+template [[host_name("deepseek41_served_merge_16")]]
+kernel decltype(served_merge_chunks<16>) served_merge_chunks<16>;
 
 // One thread owns two contiguous octets. Validate the mask before any
 // scatter, including when all causally visible positions fit in the output.
