@@ -127,7 +127,7 @@ fn validate_buffer(buf: &MlxBuffer, name: &str, dtype: DType, shape: &[usize]) -
         .map_err(|error| MlxError::InvalidArgument(format!("deepseek41_indexer: {name}: {error}")))
 }
 
-fn buffer_range(buffer: &MlxBuffer) -> (usize, usize) {
+pub(super) fn buffer_range(buffer: &MlxBuffer) -> (usize, usize) {
     let start = buffer.contents_ptr() as usize + buffer.byte_offset() as usize;
     (start, start + buffer.data_byte_len())
 }
@@ -756,6 +756,22 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             params,
         );
     };
+
+    if score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE
+        && (1..=6).contains(&queries)
+        && (131_073..=1_048_576).contains(&kv_len)
+    {
+        return super::deepseek41_candidates::select_long(
+            encoder,
+            registry,
+            device,
+            scratch,
+            topk_scratch,
+            output,
+            [output_layout.row_stride, output_layout.column_offset],
+            params,
+        );
+    }
 
     let plan = DeepSeek41IndexerTopKPlan {
         block_threads: TOPK_BLOCK_THREADS as u32,
