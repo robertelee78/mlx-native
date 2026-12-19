@@ -163,6 +163,7 @@ fn packed_output_restores_mixed_rows_and_replays_across_stripes() {
         match (col, k) {
             (0, 1) => bf16::from_bits(0x3680).to_f32(),
             (0, 193) => 0.0625,
+            (0, _) => bf16::from_bits(0x3600).to_f32(), // 2^-19
             (9, 255) => bf16::from_bits(0x007f).to_f32(),
             (101, 256) => 65536.,
             (147, 3071) => -0.,
@@ -210,13 +211,16 @@ fn packed_output_restores_mixed_rows_and_replays_across_stripes() {
     }
     // A normal accumulator makes the subnormal FMA visible. These two
     // terms share lane zero's y chain; the latter uses the fourth stripe.
-    // A NaN in another row must not suppress replay in the finite rows.
+    // No zero can open the replay gate. All other terms in column zero
+    // cancel in pairs at ±2^-126. Poison the last y in lane zero, after
+    // the tiny term, so a sibling NaN cannot hide a missing replay.
     for (rows, poison) in [(1, None), (4, Some(0)), (4, Some(3)), (5, None)] {
         let x = f(&d, &[rows, N], |i| match i % N {
             1 => f32::from_bits(0x0a00_0000), // 2^-107
-            193 if Some(i / N) == poison => f32::NAN,
             193 => f32::from_bits(0x0040_0000), // 2^-127
-            _ => 0.,
+            3009 if Some(i / N) == poison => f32::NAN,
+            k if k / 64 % 2 == 0 => f32::from_bits(0x0a00_0000),
+            _ => -f32::from_bits(0x0a00_0000),
         });
         let y = buf(&d, DType::F32, &[rows, W]);
         let mut e = d.command_encoder().unwrap();
