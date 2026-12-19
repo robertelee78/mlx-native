@@ -270,6 +270,21 @@ impl Prepared<'_> {
         if let Some(outer) = out.outer {
             args[5].1 = KernelArg::Buffer(outer);
         }
+        // One group owns a row. Spread short NV batches over more SIMDs;
+        // the slotted down input already has eight rows per token.
+        let preferred = match (p.width, p.rows) {
+            (2304, ..=32) => 768,
+            (2304, _) | (1152, ..=32) => 512,
+            _ => threads,
+        };
+        let threads = if out.outer.is_some()
+            && preferred > threads
+            && pipeline.max_total_threads_per_threadgroup() >= preferred
+        {
+            preferred
+        } else {
+            threads
+        };
         encoder.set_op_kind(CapturedOpKind::Other);
         if encoder.is_capturing() {
             encoder

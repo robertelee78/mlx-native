@@ -23,7 +23,7 @@ use metal::MTLSize;
 
 mod head;
 pub mod ordered;
-pub use head::{PackedHead, PackedInput};
+pub use head::{PackedHead, PackedInput, PackedOutput};
 
 const Q: &str = "inkling_state_queries";
 const KV: &str = "inkling_state_kv";
@@ -62,6 +62,9 @@ pub(crate) const KERNELS: &[&str] = &[
     head::INPUT,
     head::INPUT_BF,
     head::TILE,
+    head::OUTPUT,
+    head::OUTPUT_SHORT,
+    head::OUTPUT_TILE,
     PROJECT1,
     PROJECT1_BF,
     PROJECT4,

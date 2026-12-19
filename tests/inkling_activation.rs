@@ -285,6 +285,9 @@ fn decode_verify_and_prefill_skip_poisoned_slotted_tails() {
     for (stride, valid) in [
         (1, &[1][..]),
         (1, &[1, 0, 1, 1]),
+        (5, &[4]),
+        (32, &[32]),
+        (33, &[31]),
         (7, &[7, 2, 0, 5]),
         (8, &[8]),
         (19, &[19]),
