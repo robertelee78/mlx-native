@@ -140,12 +140,12 @@ template<bool CONTROL>
 inline void ia_nv(constant InkActivation &p, device const ushort *input,
                   device uchar *codes, device uchar *scales, device atomic_uint *status,
                   device uint *outer, device uint *trace, device uint *values,
-                  threadgroup ushort *row, threadgroup uint *peaks, uint r, uint tid) {
+                  threadgroup ushort *row, threadgroup uint *peaks, uint r, uint tid, uint threads) {
     if (r >= p.rows || p.width > 2304 || p.width % 16 != 0) return;
     const uint base = r * p.width;
     const bool active = ia_active(p, r);
     uint peak = 0;
-    for (uint i = tid; i < p.width; i += 256) {
+    for (uint i = tid; i < p.width; i += threads) {
         const ushort x = active ? input[base + i] : ushort(0);
         row[i] = x;
         peak = max(peak, uint(x) & 0x7fffu);
@@ -153,21 +153,22 @@ inline void ia_nv(constant InkActivation &p, device const ushort *input,
     peak = simd_max(peak);
     if ((tid & 31) == 0) peaks[tid / 32] = peak;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint a = simd_max(peaks[tid & 7]) << 16;
+    // Every SIMD reads every written peak; duplicate the last for spare lanes.
+    const uint a = simd_max(peaks[min(tid & 31u, threads / 32 - 1)]) << 16;
     if (!active || a >= 0x7f800000u) {
         if (tid == 0) {
             if (active) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
             outer[r] = 0;
         }
         if (tid < p.width / 16) scales[base / 16 + tid] = 0;
-        for (uint i = tid; i < p.width / 2; i += 256) codes[base / 2 + i] = 0;
+        for (uint i = tid; i < p.width / 2; i += threads) codes[base / 2 + i] = 0;
         return;
     }
     const uint encoder = ia_div(a, true);
     const uint decoder = ia_div(encoder);
     const uint factor = ia_mul(a, 0x3a2aaaabu); // RN(1/1536)
     if (tid == 0) outer[r] = factor;
-    for (uint i = tid * 2; i < p.width; i += 512) {
+    for (uint i = tid * 2; i < p.width; i += 2 * threads) {
         const uint2 raw = uint2(row[i], row[i + 1]) << 16;
         uint m = max(raw.x & 0x7fffffffu, raw.y & 0x7fffffffu);
         for (ushort step = 1; step < 8; step *= 2) m = max(m, simd_shuffle_xor(m, step));
@@ -214,10 +215,11 @@ kernel void inkling_activation_nvfp4(
         constant InkActivation &p [[buffer(0)]], device const ushort *input [[buffer(1)]],
         device uchar *codes [[buffer(2)]], device uchar *scales [[buffer(3)]],
         device atomic_uint *status [[buffer(4)]], device uint *outer [[buffer(5)]],
-        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
     threadgroup ushort row[2304];
-    threadgroup uint peaks[8];
-    ia_nv<false>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid);
+    threadgroup uint peaks[32];
+    ia_nv<false>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid, size);
 }
 
 // Diagnostic specialization exposes the decision inputs without burdening
@@ -230,7 +232,7 @@ kernel void inkling_activation_nvfp4_control(
         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup ushort row[2304];
     threadgroup uint peaks[8];
-    ia_nv<true>(p, input, codes, scales, status, outer, trace, values, row, peaks, r, tid);
+    ia_nv<true>(p, input, codes, scales, status, outer, trace, values, row, peaks, r, tid, 256);
 }
 
 template<bool CONTROL>

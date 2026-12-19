@@ -6,9 +6,11 @@ pub(super) const KERNEL: &str = "inkling_state_packed_head";
 pub(super) const INPUT: &str = "inkling_state_packed_input";
 pub(super) const INPUT_BF: &str = "inkling_state_packed_input_bf";
 pub(super) const TILE: &str = "inkling_state_packed_tile";
+pub(super) const OUTPUT: &str = "inkling_state_packed_output";
+pub(super) const OUTPUT_SHORT: &str = "inkling_state_packed_output_short";
+pub(super) const OUTPUT_TILE: &str = "inkling_state_packed_output_tile";
 const N: usize = 3072;
 const STRIP: usize = 128;
-const PACKED: usize = W * 3 / 4;
 const BASE: u16 = 108 << 7;
 
 /// Shared, read-only BF16 vocabulary rows and their original output indices.
@@ -51,24 +53,24 @@ impl PackedHead {
         columns: usize,
         read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
     ) -> Result<Self> {
-        Self::load_rows(d, columns, 1, read)
+        Self::load_rows::<W>(d, columns, 1, read)
     }
 
-    fn load_rows(
+    fn load_rows<const WIDTH: usize>(
         d: &MlxDevice,
         columns: usize,
         tile: usize,
         mut read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
     ) -> Result<Self> {
-        if !(1..=u32::MAX as usize / W).contains(&columns) {
-            return Err(error("invalid packed vocabulary extent"));
+        if !(1..=u32::MAX as usize / WIDTH).contains(&columns) {
+            return Err(error("invalid packed matrix extent"));
         }
-        let mut strip = vec![0u16; STRIP * W];
+        let mut strip = vec![0u16; STRIP * WIDTH];
         let mut scan = |visit: &mut dyn FnMut(usize, &[u16]) -> Result<()>| -> Result<()> {
             for first in (0..columns).step_by(STRIP) {
-                let chunk = &mut strip[..(columns - first).min(STRIP) * W];
+                let chunk = &mut strip[..(columns - first).min(STRIP) * WIDTH];
                 read(first, chunk).map_err(|e| error(&format!("reading BF16 row {first}: {e}")))?;
-                for (i, row) in chunk.chunks_exact(W).enumerate() {
+                for (i, row) in chunk.chunks_exact(WIDTH).enumerate() {
                     visit(first + i, row)?;
                 }
             }
@@ -83,13 +85,14 @@ impl PackedHead {
         // additional rows literal without relaxing the two-pass count check.
         let expected = packed;
         let packed = packed / tile * tile;
-        let words = packed * PACKED + (columns - packed) * W;
+        let stride = WIDTH * 3 / 4;
+        let words = packed * stride + (columns - packed) * WIDTH;
         let mut bank = d.alloc_buffer(words * 2, DType::U32, vec![words / 2])?;
         let mut ids = d.alloc_buffer(columns * 4, DType::U32, vec![columns])?;
         let data = bytemuck::cast_slice_mut::<u32, u16>(bank.as_mut_slice()?);
-        let (small, full) = data.split_at_mut(packed * PACKED);
-        let mut small = small.chunks_exact_mut(PACKED);
-        let mut full = full.chunks_exact_mut(W);
+        let (small, full) = data.split_at_mut(packed * stride);
+        let mut small = small.chunks_exact_mut(stride);
+        let mut full = full.chunks_exact_mut(WIDTH);
         let indices = ids.as_mut_slice::<u32>()?;
         let (mut a, mut b) = (0, packed);
         let changed = || error("BF16 matrix changed during packing");
@@ -156,6 +159,61 @@ impl PackedHead {
     }
 }
 
+/// Read-only attention output projection with one lossless BF16 bank.
+pub struct PackedOutput(PackedHead);
+
+impl PackedOutput {
+    /// Largest temporary read strip during construction.
+    pub const STAGING_BYTES: usize = STRIP * N * 2;
+
+    /// Read stable BF16 [2304,3072] rows as in [PackedHead::load].
+    pub fn load(
+        d: &MlxDevice,
+        read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        PackedHead::load_rows::<N>(d, W, 4, read).map(Self)
+    }
+
+    /// Ordered F32 [rows,3072] to F32 [rows,2304].
+    pub fn dispatch(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+    ) -> Result<()> {
+        let &[rows, N] = x.shape() else {
+            return Err(error("invalid attention output input"));
+        };
+        if !(1..=16384).contains(&rows) {
+            return Err(error("invalid attention row count"));
+        }
+        let args = [
+            f(x, &[rows, N])?.aligned(16)?,
+            arg(&self.0.bank, DType::U32, self.0.bank.shape(), false)?,
+            out(y, &[rows, W])?,
+            arg(&self.0.ids, DType::U32, &[W], false)?,
+        ];
+        check(e, d, &args)?;
+        // A single four-row tile needs more independent column groups.
+        let (name, columns) = match rows {
+            1 => (OUTPUT, 1),
+            2..=4 => (OUTPUT_SHORT, 1),
+            _ => (OUTPUT_TILE, 4),
+        };
+        encode(
+            e,
+            pipeline(r, d, name, 128, 0)?,
+            &args,
+            &[rows as u32, W as u32, self.0.packed as u32],
+            MTLSize::new((W / (4 * columns)) as u64, rows.div_ceil(4) as u64, 1),
+            128,
+        );
+        Ok(())
+    }
+}
+
 /// Read-only Q or gate projection. The four-column tile uses one format per SIMD.
 pub struct PackedInput(PackedHead);
 
@@ -165,7 +223,7 @@ impl PackedInput {
         d: &MlxDevice,
         read: impl FnMut(usize, &mut [u16]) -> std::io::Result<()>,
     ) -> Result<Self> {
-        PackedHead::load_rows(d, N, 4, read).map(Self)
+        PackedHead::load_rows::<W>(d, N, 4, read).map(Self)
     }
 
     fn args<'a>(&'a self, x: &'a MlxBuffer, y: &'a MlxBuffer) -> Result<[Arg<'a>; 4]> {

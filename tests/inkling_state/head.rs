@@ -154,6 +154,86 @@ fn attention_tiles_restore_literal_remainders_and_replay_tiny_operands() {
 }
 
 #[test]
+fn packed_output_restores_mixed_rows_and_replays_across_stripes() {
+    let d = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    const N: usize = H * D;
+    let w = bf(&d, &[W, N], |i| {
+        let (col, k) = (i / N, i % N);
+        match (col, k) {
+            (0, 1) => bf16::from_bits(0x3680).to_f32(),
+            (0, 193) => 0.0625,
+            (9, 255) => bf16::from_bits(0x007f).to_f32(),
+            (101, 256) => 65536.,
+            (147, 3071) => -0.,
+            _ => {
+                let v = (i as u32).wrapping_mul(0x9e3779b1);
+                bf16::from_bits((0x3600 + ((v >> 16) as u16 & 0x7ff)) | (v as u16 & 0x8000))
+                    .to_f32()
+            }
+        }
+    });
+    let bank = PackedOutput::load(&d, |row, dst| {
+        dst.copy_from_slice(&w.as_slice::<u16>().unwrap()[row * N..row * N + dst.len()]);
+        Ok(())
+    })
+    .unwrap();
+    for rows in [1, 2, 3, 4, 5, 8, 15, 16, 127, 128] {
+        let x = f(&d, &[rows, N], |i| match (i / N % 5, i % N) {
+            (0, 255) => 65536.,
+            (1, 256) => f32::from_bits(0x00400001),
+            (0 | 1, _) => 0.,
+            (2, 0..=63) => f32::from_bits(0x80400001),
+            _ => ((i * 157 % 263) as f32 - 130.) / 71.,
+        });
+        let reference = buf(&d, DType::F32, &[rows, W]);
+        let actual = buf(&d, DType::F32, &[rows, W]);
+        let mut e = d.command_encoder().unwrap();
+        dispatch_ordered_projection(&mut e, &mut registry, &d, &x, &w, &reference).unwrap();
+        bank.dispatch(&mut e, &mut registry, &d, &x, &actual)
+            .unwrap();
+        e.commit_and_wait().unwrap();
+        assert!(fs(&actual)[9].is_normal());
+        if rows > 1 {
+            assert!(fs(&actual)[W + 101].is_normal());
+        }
+        for (i, (a, b)) in fs(&actual).iter().zip(fs(&reference)).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{rows} rows, word {i}");
+        }
+    }
+    for name in [
+        "inkling_state_packed_output",
+        "inkling_state_packed_output_short",
+        "inkling_state_packed_output_tile",
+    ] {
+        origin(&registry, name);
+    }
+    // A normal accumulator makes the subnormal FMA visible. These two
+    // terms share lane zero's y chain; the latter uses the fourth stripe.
+    // A NaN in another row must not suppress replay in the finite rows.
+    for (rows, poison) in [(1, None), (4, Some(0)), (4, Some(3)), (5, None)] {
+        let x = f(&d, &[rows, N], |i| match i % N {
+            1 => f32::from_bits(0x0a00_0000), // 2^-107
+            193 if Some(i / N) == poison => f32::NAN,
+            193 => f32::from_bits(0x0040_0000), // 2^-127
+            _ => 0.,
+        });
+        let y = buf(&d, DType::F32, &[rows, W]);
+        let mut e = d.command_encoder().unwrap();
+        bank.dispatch(&mut e, &mut registry, &d, &x, &y).unwrap();
+        e.commit_and_wait().unwrap();
+        for (row, values) in fs(&y).chunks_exact(W).enumerate() {
+            if Some(row) == poison {
+                assert!(values[0].is_nan());
+            } else {
+                // 2^-125 + 2^-131, not 2^-125 from a flushed input.
+                assert_eq!(values[0].to_bits(), 0x0102_0000);
+            }
+        }
+    }
+}
+
+#[test]
 fn changing_one_row_inside_a_packed_tile_remainder_is_rejected() {
     let d = MlxDevice::new().unwrap();
     let mut pass = 0;
