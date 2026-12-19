@@ -90,17 +90,17 @@ kernel void inkling_state_kv(
     for (uint i = 0; i < 4; ++i) dst[g.y * 1024 + base + 32 * i] = bfloat(x[i] * gain);
 }
 
-// Eight 32-wide SIMD groups. Broadcast the ordered second reduction to
-// every thread; the exit barrier also protects reuse of the scratch array.
-template<bool maximum>
+// Broadcast the ordered second reduction to every thread. With private
+// scratch per reduction there is no reuse to guard with an exit barrier.
+template<bool maximum, uint Groups = 8, bool Reuse = true>
 inline float ink_reduce(float x, threadgroup float *temp, uint tid) {
     const uint lane = tid % 32;
     x = maximum ? simd_max(x) : simd_sum(x);
     if (lane == 0) temp[tid / 32] = x;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float v = lane < 8 ? temp[lane] : (maximum ? -INFINITY : 0.0f);
+    const float v = lane < Groups ? temp[lane] : (maximum ? -INFINITY : 0.0f);
     const float result = maximum ? simd_max(v) : simd_sum(v);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (Reuse) threadgroup_barrier(mem_flags::mem_threadgroup);
     return result;
 }
 inline device const bfloat *ink_kv(constant InkBatch &p, uint l, uint pos, uint h,
@@ -114,6 +114,75 @@ inline float ink_gate(float pv, float gate) {
     const float sigmoid = 1.0f / (1.0f + precise::exp(-ink_b(gate)));
     return ink_b(ink_b(pv) * sigmoid);
 }
+
+// Both shapes have at most one score per thread. Use separate reduction
+// scratch so the eight ordered PV stripes never overwrite a live score.
+// A fresh prompt has no history and enough head-rows to halve the group.
+template<bool Fresh>
+kernel void ink_attention_short(
+        constant InkBatch &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
+        device const bfloat *rel [[buffer(2)]], device const bfloat *table [[buffer(3)]],
+        device const float *sink [[buffer(4)]], device const float *gate [[buffer(5)]],
+        device const bfloat *prior_k [[buffer(6)]], device const bfloat *prior_v [[buffer(7)]],
+        device const bfloat *k [[buffer(8)]], device const bfloat *v [[buffer(9)]],
+        device float *scratch [[buffer(10)]], device float *out [[buffer(11)]],
+        uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint groups = Fresh ? 4 : 8;
+    const uint n = (Fresh ? g.y : p.start[0]) + 1;
+    const uint h = g.y * 24 + g.x, at = h * 128 + tid, sg = tid >> 5, lane = tid & 31;
+    threadgroup float peaks[8];
+    threadgroup float sums[8];
+    threadgroup float partial[1024];
+    threadgroup float tile[groups * 32];
+    float query[4];
+    for (uint c = 0; c < 4; ++c) query[c] = float(q[h * 128 + lane + c * 32]);
+    const float relative = lane < 16 ? float(rel[h * 16 + lane]) : 0;
+#pragma clang loop unroll_count(4)
+    for (uint i = sg; i < n; i += groups) {
+        const uint age = n - 1 - i;
+        device const bfloat *key = Fresh ? k + i * 1024 : (age ? prior_k + i * 1024 : k);
+        key += (g.x / 3) * 128;
+        float dot_qk = 0;
+        for (uint c = 0; c < 4; ++c) dot_qk += query[c] * float(key[lane + c * 32]);
+        const float scaled = ink_b(ink_b(simd_sum(dot_qk)) * 0.08838834764831845f);
+        const float term = lane < 16 ? relative * float(table[lane * 1024 + age]) : 0;
+        const float bias = ink_b(simd_sum(term));
+        if (!lane) tile[i] = ink_b(scaled + bias);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s = !tid ? ink_b(sink[h]) : -INFINITY;
+    const float score = tid < n ? tile[tid] : -INFINITY;
+    float m = max(-INFINITY, s);
+    if (tid < n) m = max(m, score);
+    m = ink_reduce<true, groups, false>(m, peaks, tid);
+    float z = !tid ? precise::exp(s - m) : 0;
+    const float term = tid < n ? precise::exp(score - m) : 0;
+    if (tid < n) z += term;
+    const float denom = 0.f * precise::exp(-INFINITY - m) + ink_reduce<false, groups, false>(z, sums, tid);
+    if (tid < n) tile[tid] = ink_b(term / denom);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stripe = sg; stripe < 8; stripe += groups) {
+        float acc[4] = {};
+#pragma clang loop unroll_count(4)
+        for (uint i = stripe; i < n; i += 8) {
+            device const bfloat *value = Fresh ? v + i * 1024 : (i + 1 == n ? v : prior_v + i * 1024);
+            value += (g.x / 3) * 128;
+            const float weight = tile[i];
+            for (uint c = 0; c < 4; ++c) acc[c] += weight * float(value[lane + c * 32]);
+        }
+        for (uint c = 0; c < 4; ++c) partial[stripe * 128 + lane + c * 32] = acc[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) {
+        float pv = 0;
+        for (uint i = 0; i < 8; ++i) pv += partial[i * 128 + tid];
+        out[at] = ink_gate(pv, gate[at]);
+    }
+}
+
+typedef decltype(ink_attention_short<false>) InkShortAttention;
+template [[host_name("inkling_state_attention_short")]] kernel InkShortAttention ink_attention_short<false>;
+template [[host_name("inkling_state_attention_fresh")]] kernel InkShortAttention ink_attention_short<true>;
 
 // Each split owns disjoint 1024-key tiles. One tile needs no device scratch.
 // Multi-tile evaluation produces max/sum, replays dots for normalized-BF16
@@ -1171,6 +1240,25 @@ kernel void inkling_state_gate_check(
     if (i < rows * 64) peak = max(peak, mid[i] & 0x7fffffffu);
     if (peak >= 0x7f800000u || (result[i] & 0x7fffu) >= 0x7f80u)
         atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}
+
+// One thread per token/channel. Only active query planes participate;
+// inactive planes may contain stale NaNs from a different prompt visit.
+kernel void inkling_state_prompt_check(
+        constant uint2 &shape [[buffer(0)]], device const uint *residual [[buffer(1)]],
+        device const uint *ffn [[buffer(2)]], device const uint *depth [[buffer(3)]],
+        device const uint *messages [[buffer(4)]], device atomic_uint *status [[buffer(5)]],
+        uint i [[thread_position_in_grid]]) {
+    const uint n = shape.x;
+    if (i >= n) return;
+    uint peak = max(residual[i] & 0x7fffffffu, ffn[i] & 0x7fffffffu);
+    for (uint j = 0; j < (shape.y & 3u); ++j)
+        peak = max(peak, depth[i + n * j] & 0x7fffffffu);
+    if (shape.y & 4u) {
+        for (uint j = 0; j < 4; ++j)
+            peak = max(peak, messages[i + n * j] & 0x7fffffffu);
+    }
+    if (peak >= 0x7f800000u) atomic_fetch_or_explicit(status, 2u, memory_order_relaxed);
 }
 
 // Raw projections must be finite after BF16 rounding. The attention

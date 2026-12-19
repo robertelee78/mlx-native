@@ -683,12 +683,11 @@ fn tiny_first_factor(plane: &mut Plane) {
     }
 }
 
-// The first tensor stripe loses 2^-8 beside 2688^2. Cancellation
-// leaves 1 + 2^-20, but the ordered lanes keep the lost term: just
-// above the BF16 midpoint. A bound based only on the final sum fails.
-fn cancellation_above_midpoint(c: &mut Case) {
+// The estimate loses small terms beside 2688^2. Exercise cancellation
+// both inside a chunk (just above a BF16 midpoint) and across the split.
+fn cancellation(c: &mut Case, across_split: bool) {
     let k = c.k;
-    // At row 126 the largest expert ID (127) sorts last in the top eight.
+    // The last row selects expert 127, the largest ID in the top eight.
     let i = c.inputs.len() - 1;
     let x = &mut c.inputs[i];
     let w = &mut c.first.source[0];
@@ -696,18 +695,33 @@ fn cancellation_above_midpoint(c: &mut Case) {
         v.codes.fill(0);
         v.scales.fill(56); // E4M3 one
         v.scales[0] = 126;
-        v.scales[4] = 126;
-        v.scales[k / 16 - 1] = 1;
         v.codes[0] = 7;
-        v.codes[8] = 2;
-        v.codes[32] = 7;
-        v.codes[64] = 2;
-        v.codes[k / 2 - 1] = 1 << 4;
         v.factor = 1.;
+        if across_split {
+            // Two quarter units disappear individually in the estimate
+            // but add to a half in ordered lane 16 before cancellation.
+            v.codes[8] = 1;
+            v.codes[40] = 1;
+            v.scales[128] = 126;
+            v.codes[1024] = 7;
+            v.codes[1040] = 2;
+        } else {
+            v.scales[4] = 126;
+            v.scales[k / 16 - 1] = 1;
+            v.codes[8] = 2;
+            v.codes[32] = 7;
+            v.codes[64] = 2;
+            v.codes[k / 2 - 1] = 1 << 4;
+        }
     }
-    w.codes[32] |= 8;
-    w.scales[1] = 2;
-    assert_eq!(w.ordered_dot(true, k, x).to_bits(), 0x3f81);
+    if across_split {
+        w.codes[1024] |= 8;
+        assert_eq!(w.ordered_dot(true, k, x).to_f32(), 1.5);
+    } else {
+        w.codes[32] |= 8;
+        w.scales[1] = 2;
+        assert_eq!(w.ordered_dot(true, k, x).to_bits(), 0x3f81);
+    }
     c.codes.as_mut_slice::<u8>().unwrap()[i * k / 2..].copy_from_slice(&x.codes);
     c.scales.as_mut_slice::<u8>().unwrap()[i * k / 16..].copy_from_slice(&x.scales);
     c.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap()[i] = 1.;
@@ -739,8 +753,8 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
         let pairs = alloc(&d, DType::F32, &[rows * 8, N / 2]);
         for k in [N, N / 2] {
             let mut c = Case::new(&d, true, k, k == N, rows as u32, &[rows as u32], 8);
-            if rows == 127 {
-                cancellation_above_midpoint(&mut c);
+            if rows == 127 || (rows == 128 && k == N) {
+                cancellation(&mut c, rows == 128);
             }
             c.panelize(&d);
             // Force the up column alone through gradual underflow. The gate
