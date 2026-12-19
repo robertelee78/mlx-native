@@ -7,6 +7,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
+template<bool HalfRows>
 inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
         device const float *outer, device const uchar *weights, device const float *factors,
         device const uchar *up, device const float *up_factors, device ushort *out,
@@ -64,7 +65,9 @@ inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
         for (uint h = 0; h < 4; ++h) {
             const float scale = float(reference + 1) * 0x1p-24f;
             for (uint j = 0; j < 2; ++j) {
-                const half4 v = prepared[base[j] + pos * 16 + h * 4];
+                // MPP requires M >= 16 with two cooperative inputs. The
+                // second octet has no consumers on a half-live tile.
+                const half4 v = HalfRows && j ? half4(0) : prepared[base[j] + pos * 16 + h * 4];
                 for (uint i = 0; i < 4; ++i) a[j * 4 + i] = v[i];
             }
             device const uchar4 *ptr = bank + pos * 36;
@@ -84,6 +87,7 @@ inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
             for (uint j = 0; j < 16; ++j) acc[j] = 0.f;
             op.run(a, b, acc);
             for (uint j = 0; j < 16; ++j) {
+                if (HalfRows && acc.get_multidimensional_index(j)[1] >= 8) continue;
                 result[j] += acc[j];
                 radius[j] = fma(abs(result[j]), 0x1p-24f, radius[j]);
             }
@@ -93,7 +97,10 @@ inline void ie_certify(constant InkExpert &p, device atomic_uint *status,
                 acc[j] = 0.f;
             }
             op.run(a, b, acc);
-            for (uint j = 0; j < 16; ++j) radius[j] = fma(float(acc[j]), scale, radius[j]);
+            for (uint j = 0; j < 16; ++j) {
+                if (HalfRows && acc.get_multidimensional_index(j)[1] >= 8) continue;
+                radius[j] = fma(float(acc[j]), scale, radius[j]);
+            }
         }
     }
     if (simd_any(bad) && !lane) ie_error(status);
@@ -199,6 +206,51 @@ inline void ie_repair_hit(constant InkExpert &p, device atomic_uint *status,
 }
 
 
+// A one- or two-hit tile would issue both 16-row tensor contractions
+// before checking for repairs. Use the ordered fold directly instead.
+// Each SIMD owns eight columns, split into two aligned panel reads.
+template<uint Hits>
+inline void ie_short_tile(constant InkExpert &p, device atomic_uint *status,
+        device const float *outer, device const uchar *weights, device const uchar *up,
+        device ushort *out, device const InkPanelHits &tile, device const half2 *prepared,
+        float gate, float upper, uint col, uint lane, uint group, uint groups) {
+    uint row[Hits];
+    for (uint h = 0; h < Hits; ++h)
+        row[h] = p.slotted ? tile.dst[h] : tile.dst[h] / 8;
+    bool bad = false;
+    for (uint start = group * 8; start < 32; start += groups * 8) {
+        device const uchar4 *bank[2];
+        for (uint j = 0; j < 2; ++j)
+            bank[j] = (device const uchar4 *)ie_column<true>(
+                p, weights, up, tile.bank, col + start + 4 * j, p.k / 64 * 36);
+        float result[Hits * 8] = {};
+        for (uint base = 0; base < p.k / 64; base += 32) {
+            float2 dot[Hits * 8] = {};
+            const uint end = min(base + 32, p.k / 64);
+            for (uint b = base; b < end; ++b) {
+                float2 x[Hits];
+                for (uint h = 0; h < Hits; ++h)
+                    x[h] = float2(prepared[row[h] * (p.k / 2) + b * 32 + lane]) * outer[row[h]];
+                for (uint j = 0; j < 2; ++j) {
+                    device const uchar4 *block = bank[j] + b * 36;
+                    const uchar4 bytes = block[4 + lane], scales = block[lane / 8];
+                    for (uint c = 0; c < 4; ++c) {
+                        const float2 w = ie_panel_pair(bytes[c], scales[c], (c & 1u) ? upper : gate, bad);
+                        for (uint h = 0; h < Hits; ++h) {
+                            const uint i = h * 8 + j * 4 + c;
+                            dot[i] = fma(x[h], w, dot[i]);
+                        }
+                    }
+                }
+            }
+            for (uint i = 0; i < Hits * 8; ++i) result[i] += ie_pair_sum(dot[i]);
+        }
+        if (!lane) for (uint h = 0; h < Hits; ++h) for (uint j = 0; j < 8; ++j)
+            out[tile.dst[h] * p.n + col + start + j] = ie_round(result[h * 8 + j], status);
+    }
+    if (simd_any(bad) && !lane) ie_error(status);
+}
+
 kernel void inkling_expert_tensor_dot(
         constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
         device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
@@ -210,13 +262,34 @@ kernel void inkling_expert_tensor_dot(
     if (g.y >= map.size) return;
     device const InkPanelHits &tile = map.tiles[g.y];
     const uint col = g.x * 32;
+    if (tile.count <= 2) {
+        const float gate = factors[tile.bank];
+        const float upper = p.split ? up_factors[tile.bank] : gate;
+        bool bounded = ie_bounded(gate) && ie_bounded(upper);
+        for (uint i = 0; i < tile.count; ++i)
+            bounded &= ie_bounded(outer[p.slotted ? tile.dst[i] : tile.dst[i] / 8]);
+        if (bounded) {
+            device const half2 *input = (device const half2 *)prepared;
+            if (tile.count == 1)
+                ie_short_tile<1>(p, status, outer, weights, up, out, tile, input,
+                                 gate, upper, col, lane, group, groups);
+            else
+                ie_short_tile<2>(p, status, outer, weights, up, out, tile, input,
+                                 gate, upper, col, lane, group, groups);
+            return;
+        }
+    }
     // One group owns this entire 16-hit by 32-column tile. The first SIMD
     // writes either a certified value or a retry sentinel for every live cell,
     // even when the cooperative layout is incompatible. Publish those stores
     // before dividing the disjoint rows among the resident SIMD groups.
     if (group == 0) {
-        ie_certify(p, status, outer, weights, factors, up, up_factors, out,
-                   tile, prepared, col, lane);
+        if (tile.count <= 8)
+            ie_certify<true>(p, status, outer, weights, factors, up, up_factors, out,
+                             tile, prepared, col, lane);
+        else
+            ie_certify<false>(p, status, outer, weights, factors, up, up_factors, out,
+                              tile, prepared, col, lane);
     }
     threadgroup_barrier(mem_flags::mem_device);
     for (uint hit = group; hit < tile.count; hit += groups) {

@@ -13,17 +13,22 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use metal::MTLSize;
 
 const NV: &str = "inkling_activation_nvfp4";
+const SWIGLU_NV: &str = "inkling_activation_swiglu_nvfp4";
 const MX: &str = "inkling_activation_mxfp8";
 pub(crate) const KERNELS: &[&str] = &[
     NV,
     MX,
+    SWIGLU_NV,
     "inkling_activation_nvfp4_control",
     "inkling_activation_mxfp8_control",
 ];
-pub(crate) const SOURCE: &str = include_str!("../shaders/inkling_activation.metal");
+pub(crate) const SOURCE: &str = concat!(
+    include_str!("../shaders/inkling_expert.h"),
+    include_str!("../shaders/inkling_activation.metal"),
+);
 
 /// Caller-owned, contiguous output planes. `outer` determines the contract;
-/// all shapes below refer to the physical `[R,K]` BF16 input.
+/// all shapes below refer to the logical `[R,K]` BF16 activation.
 #[derive(Clone, Copy)]
 pub struct Planes<'a> {
     /// U8 `[R,K/2]` for NVFP4 (even low, odd high), `[R,K]` for MXFP8.
@@ -134,7 +139,26 @@ impl Batch {
         out: Planes<'_>,
         status: &MlxBuffer,
     ) -> Result<()> {
-        let op = self.prepare(encoder, device, input, out, status, &[])?;
+        let op = self.prepare(encoder, device, input, out, status, &[], false)?;
+        let pipe = op.pipeline(registry, device)?;
+        op.encode(encoder, pipe);
+        Ok(())
+    }
+
+    /// Pack slotted interleaved BF16 gate/up pairs `[tokens*8,2304]` into
+    /// NVFP4 planes for `[tokens*8,1152]`. Cap and round the SwiGLU result
+    /// to BF16 before either scale trial, without writing it to device memory.
+    /// Padding, status and ordering follow [Self::dispatch].
+    pub fn dispatch_swiglu_nvfp4(
+        &self,
+        encoder: &mut CommandEncoder,
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        w13: &MlxBuffer,
+        out: Planes<'_>,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let op = self.prepare(encoder, device, w13, out, status, &[], true)?;
         let pipe = op.pipeline(registry, device)?;
         op.encode(encoder, pipe);
         Ok(())
@@ -149,11 +173,14 @@ impl Batch {
         out: Planes<'a>,
         status: &'a MlxBuffer,
         siblings: &[MemRange],
+        swiglu: bool,
     ) -> Result<Prepared<'a>> {
         if encoder.device_registry_id() != device.registry_id() {
             return Err(invalid("encoder device mismatch"));
         }
         let (slots, width) = match input.shape() {
+            [_, 2304] if swiglu && out.outer.is_some() => (8, 1152),
+            _ if swiglu => return Err(invalid("expected [tokens*8,2304] W13 and NVFP4 planes")),
             [_, 2304] => (1, 2304),
             [_, 1152] => (8, 1152),
             _ => return Err(invalid("expected [tokens,2304] or [tokens*8,1152]")),
@@ -166,7 +193,8 @@ impl Batch {
         };
         let rows = p.rows as usize;
         let (name, code_width, group, threads, grid) = if out.outer.is_some() {
-            (NV, width / 2, 16, 256, MTLSize::new(rows as u64, 1, 1))
+            let name = if swiglu { SWIGLU_NV } else { NV };
+            (name, width / 2, 16, 256, MTLSize::new(rows as u64, 1, 1))
         } else {
             (
                 MX,
@@ -177,7 +205,8 @@ impl Batch {
             )
         };
         let mut ranges = [(0, 0); 5];
-        ranges[0] = range(input, DType::BF16, &[rows, width], false, device)?;
+        let input_width = if swiglu { 2304 } else { width };
+        ranges[0] = range(input, DType::BF16, &[rows, input_width], false, device)?;
         ranges[1] = range(out.codes, DType::U8, &[rows, code_width], true, device)?;
         ranges[2] = range(out.scales, DType::U8, &[rows, width / group], true, device)?;
         ranges[3] = range(status, DType::U32, &[1], true, device)?;

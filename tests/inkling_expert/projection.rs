@@ -269,7 +269,11 @@ impl Case {
     // Transpose wire rows by logical output column, leaving the independent
     // Source oracle and the distinct gate/up factors in their original order.
     fn panelize(&mut self, d: &MlxDevice) {
-        let bytes = self.k / 64 * 36;
+        let bytes = if self.nv {
+            self.k / 64 * 36
+        } else {
+            self.k / 32 * 33
+        };
         let width = if self.up.is_some() { N / 2 } else { N };
         let pack = |start: usize| {
             let mut data = alloc(d, DType::U8, &[BANK.len(), width / 4, bytes, 4]);
@@ -293,6 +297,11 @@ impl Case {
                         let at = (p * width + row) * bytes;
                         for (quad, &byte) in panel.chunks_exact_mut(4).zip(&src[at..at + bytes]) {
                             quad[c] = byte;
+                        }
+                    }
+                    if !self.nv {
+                        for block in panel.chunks_exact_mut(132) {
+                            block.rotate_left(4);
                         }
                     }
                 }
@@ -481,7 +490,7 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
     const ROWS: usize = 10;
     let map = alloc(&d, DType::U32, &[GroupedScratch::MAP_WORDS]);
     let pairs = alloc(&d, DType::F32, &[ROWS * 8, N / 2]);
-    for (nv, stage, k, split) in [(true, true), (false, false), (false, true)]
+    for (nv, stage, k, split, panel) in [(true, true), (false, false), (false, true)]
         .into_iter()
         .flat_map(|(nv, stage)| {
             [
@@ -490,6 +499,13 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
                 (nv, stage, N / 2, false),
             ]
         })
+        .map(|(nv, stage, k, split)| (nv, stage, k, split, false))
+        .chain([false, true].into_iter().flat_map(|stage| {
+            [
+                (false, stage, N, true, true),
+                (false, stage, N / 2, false, true),
+            ]
+        }))
     {
         let mut case = Case::new(&d, nv, k, split, 5, &[5, 5], 8);
         // Omit one of nine experts per row. Hit counts 9, 8, 7, 6 and 10
@@ -543,6 +559,9 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
                 case.scales.as_mut_slice::<u8>().unwrap()[i * n..(i + 1) * n].fill(1);
             }
         }
+        if panel {
+            case.panelize(&d);
+        }
         let project = |c: &Case, batch: Batch, r: &mut KernelRegistry, e: &mut CommandEncoder| {
             let bank = c.first.packed();
             let projection = match &c.up {
@@ -586,10 +605,24 @@ fn grouped_hits_scatter_in_logical_order_and_preserve_exceptional_rows() {
             origin(&r, "inkling_expert_nvfp4_grouped");
         } else if stage {
             origin(&r, "inkling_expert_mxfp8_stage");
-            origin(&r, "inkling_expert_mxfp8_prepared");
+            origin(
+                &r,
+                if panel {
+                    "inkling_expert_mxfp8_panel_prepared"
+                } else {
+                    "inkling_expert_mxfp8_prepared"
+                },
+            );
         } else {
             origin(&r, "inkling_expert_mxfp8_gather");
-            origin(&r, "inkling_expert_mxfp8_grouped");
+            origin(
+                &r,
+                if panel {
+                    "inkling_expert_mxfp8_panel_grouped"
+                } else {
+                    "inkling_expert_mxfp8_grouped"
+                },
+            );
         }
         case.check_values("grouped projection", true);
         if !nv {
@@ -784,6 +817,34 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
                 origin(&r, "inkling_expert_panel_packed");
             }
             c.check_values("grouped panel filter", true);
+            if rows != 127 {
+                // Cross the direct/half/full tile boundaries. Keep the two-hit
+                // case last at 128 for the exceptional-factor check below.
+                let counts: &[usize] = if rows == 96 { &[1, 3, 8, 9] } else { &[2] };
+                for &rare in counts {
+                    fill(&mut c.ids, |i| {
+                        if i % 8 == 7 && i / 8 >= rows - rare {
+                            BANK[8]
+                        } else {
+                            BANK[i % 8]
+                        }
+                    });
+                    fill(&mut c.out, |_| bf16::NAN);
+                    run(&c, &mut r);
+                    c.check_values("ordered sparse and padded tiles", true);
+                }
+            }
+            if rows == 128 {
+                // One exceptional hit must not change its bounded neighbor.
+                // Expert 35 sorts fifth in the modified row.
+                let slot = if k == N { rows - 1 } else { (rows - 1) * 8 + 4 };
+                let factor = 2f32.powi(-25);
+                c.outer.as_mut().unwrap().as_mut_slice::<f32>().unwrap()[slot] = factor;
+                c.inputs[slot].factor = factor;
+                fill(&mut c.out, |_| bf16::NAN);
+                run(&c, &mut r);
+                c.check_values("mixed sparse factors", true);
+            }
             if rows == 96 {
                 let mut portable = KernelRegistry::new();
                 portable.simulate_missing_tensor_header().unwrap();
@@ -807,6 +868,31 @@ fn grouped_panel_filter_matches_ordered_boundaries() {
             *last = 127;
             run(&c, &mut r);
             assert_ne!(u(&c.status)[0], 0, "accepted invalid tail activation");
+        }
+    }
+}
+
+#[test]
+fn ordered_mx_panels_mask_padding_and_validate_last_scale_lane() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    for k in [N, N / 2] {
+        for valid in [&[1][..], &[1, 1, 1, 1], &[1, 0, 1]] {
+            let mut case = Case::new(&d, false, k, k == N, 1, valid, 8);
+            case.panelize(&d);
+            let mut e = d.command_encoder().unwrap();
+            case.encode(&d, &mut e, &mut r, true);
+            e.commit_and_wait().unwrap();
+            origin(&r, "inkling_expert_mxfp8_panel_rows");
+            case.check_values("MXFP8 panels", true);
+
+            let bank = &mut case.up.as_mut().unwrap_or(&mut case.first).data;
+            let stride = bank.data_byte_len() / BANK.len();
+            bank.as_mut_slice::<u8>().unwrap()[6 * stride - 1] = 255;
+            let mut e = d.command_encoder().unwrap();
+            case.encode(&d, &mut e, &mut r, true);
+            e.commit_and_wait().unwrap();
+            assert_ne!(u(&case.status)[0], 0, "accepted invalid MX panel exponent");
         }
     }
 }

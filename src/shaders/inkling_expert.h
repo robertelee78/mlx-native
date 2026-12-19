@@ -112,6 +112,30 @@ inline float ie_mul(float x, float y) {
     return as_type<float>(sign | ((exponent << 23) + m));
 }
 
+inline float ie_sigmoid(float x) {
+    return precise::divide(1.0f, 1.0f + precise::exp(-x));
+}
+
+inline float ie_cap(float x, uint cap) {
+    const uint a = ie_mag(x), e = a >> 23;
+    // In this range tanh is the identity at F32 precision. Preserve the
+    // rounded subnormal quotient before multiplying the cap back in.
+    if (e <= (cap == 4 ? 2u : 5u)) {
+        const uint m = e ? ((a & 0x7fffffu) | 0x800000u) << (e - 1) : a;
+        const uint q = m / cap, rem = (m % cap) * 2;
+        const uint rounded = q + uint(rem > cap || (rem == cap && (q & 1u)));
+        return ie_mul(as_type<float>((as_type<uint>(x) & 0x80000000u) | rounded), float(cap));
+    }
+    return precise::tanh(precise::divide(x, float(cap))) * float(cap);
+}
+
+inline ushort ie_mid(device const ushort *w13, uint i, device atomic_uint *status) {
+    const float gate = ie_bf(w13[i * 2]), up = ie_bf(w13[i * 2 + 1]);
+    if (!ie_finite(gate) || !ie_finite(up)) { ie_error(status); return 0; }
+    const float gated = ie_mul(ie_cap(gate, 4), ie_sigmoid(gate));
+    return ie_round(ie_mul(gated, ie_cap(up, 25)), status);
+}
+
 // When cancellation could produce a subnormal (or a subnormal addend
 // could affect rounding), sum in units 2^32 larger. A subnormal result is
 // already an integral number of binary32 minimum steps.

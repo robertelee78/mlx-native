@@ -1,7 +1,6 @@
-#include <metal_stdlib>
-using namespace metal;
-#pragma clang fp contract(off)
-#pragma clang fp reassociate(off)
+#ifndef MLX_INKLING_EXPERT_H
+#include "inkling_expert.h"
+#endif
 
 struct InkActivation {
     uint stride, width, rows, valid[4];
@@ -136,17 +135,18 @@ inline InkTrial ia_trial(uint2 raw, uint peak, uint encoder, uint decoder, uint 
     return t;
 }
 
-template<bool CONTROL>
+template<bool CONTROL, bool SWIGLU = false>
 inline void ia_nv(constant InkActivation &p, device const ushort *input,
                   device uchar *codes, device uchar *scales, device atomic_uint *status,
                   device uint *outer, device uint *trace, device uint *values,
                   threadgroup ushort *row, threadgroup uint *peaks, uint r, uint tid, uint threads) {
-    if (r >= p.rows || p.width > 2304 || p.width % 16 != 0) return;
+    if (r >= p.rows || (SWIGLU ? p.width != 1152 : p.width > 2304) || p.width % 16 != 0) return;
     const uint base = r * p.width;
     const bool active = ia_active(p, r);
     uint peak = 0;
     for (uint i = tid; i < p.width; i += threads) {
-        const ushort x = active ? input[base + i] : ushort(0);
+        const ushort x = active ? (SWIGLU ? ie_mid(input, base + i, status) : input[base + i])
+                                : ushort(0);
         row[i] = x;
         peak = max(peak, uint(x) & 0x7fffu);
     }
@@ -220,6 +220,17 @@ kernel void inkling_activation_nvfp4(
     threadgroup ushort row[2304];
     threadgroup uint peaks[32];
     ia_nv<false>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid, size);
+}
+
+kernel void inkling_activation_swiglu_nvfp4(
+        constant InkActivation &p [[buffer(0)]], device const ushort *input [[buffer(1)]],
+        device uchar *codes [[buffer(2)]], device uchar *scales [[buffer(3)]],
+        device atomic_uint *status [[buffer(4)]], device uint *outer [[buffer(5)]],
+        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
+    threadgroup ushort row[1152];
+    threadgroup uint peaks[32];
+    ia_nv<false, true>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid, size);
 }
 
 // Diagnostic specialization exposes the decision inputs without burdening

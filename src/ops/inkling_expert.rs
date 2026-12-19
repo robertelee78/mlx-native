@@ -35,6 +35,9 @@ const TILE_MAP: &str = "inkling_expert_tensor_gather";
 pub(crate) const TILE_DOT: &str = "inkling_expert_tensor_dot";
 const NV_ORDERED_MM: &str = "inkling_expert_nvfp4_ordered_mm";
 const MX_ROWS4: &str = "inkling_expert_mxfp8_rows4";
+const MX_PANEL_ROWS: &str = "inkling_expert_mxfp8_panel_rows";
+const MX_PANEL_GROUPED: &str = "inkling_expert_mxfp8_panel_grouped";
+const MX_PANEL_PREPARED: &str = "inkling_expert_mxfp8_panel_prepared";
 const MX_ORDERED_MV: &str = "inkling_expert_mxfp8_ordered_mv";
 const MX_ORDERED_MM: &str = "inkling_expert_mxfp8_ordered_mm";
 const NV_GATHER: &str = "inkling_expert_nvfp4_gather";
@@ -61,6 +64,9 @@ pub(crate) const KERNELS: &[&str] = &[
     TILE_MAP,
     NV_ORDERED_MM,
     MX_ROWS4,
+    MX_PANEL_ROWS,
+    MX_PANEL_GROUPED,
+    MX_PANEL_PREPARED,
     MX_ORDERED_MV,
     MX_ORDERED_MM,
     NV_GATHER,
@@ -109,16 +115,16 @@ impl GroupedScratch<'_> {
 /// Physical bank `U8[P,N,row_bytes]`, including the expert axis when P=1.
 ///
 /// Ordered top-eight projections (including grouped dispatch) also accept
-/// four-column NVFP4 panels. Use contiguous, four-byte-aligned U8
-/// `[P,W/4,B,4]` with byte strides `[W*B,4*B,4,1]`. At each wire byte
-/// offset (including scales), the last axis holds four consecutive output
-/// columns. This is a byte transpose, not a change to K packing.
+/// four-column NVFP4 or MXFP8 panels. Use contiguous, four-byte-aligned U8
+/// `[P,W/4,B,4]` with byte strides `[W*B,4*B,4,1]`. The last axis holds
+/// four consecutive output columns. NV uses wire byte order. Each MX block
+/// stores its 32 codes first and its original exponent last.
 ///
-/// * [`Projection::W2`]: W=2304, B=648. Panel j holds columns 4j..4j+4.
-/// * [`Projection::W13Split`]: both weights must be panels, W=1152, B=1296.
+/// * [`Projection::W2`]: W=2304, B=648 (NV) or 1188 (MX). Panel j holds columns 4j..4j+4.
+/// * [`Projection::W13Split`]: both halves must be panels, W=1152, B=1296 (NV) or 2376 (MX).
 ///   For each physical expert concatenate the panels in `gate` then `up`
 ///   order. Global panel j holds `[gate(2j), up(2j), gate(2j+1), up(2j+1)]`.
-///   Thus **both** buffers contain both projections. Factors still belong
+///   Thus **both** buffers contain both projections. NV factors still belong
 ///   to the logical projections: use `gate.factors[p]` on even columns and
 ///   `up.factors[p]` on odd columns in either buffer. They may be shared.
 ///
@@ -329,12 +335,13 @@ fn encode_part(
     let mut grid = grid;
     let groups = if matches!(name, NV_GATHER | MX_GATHER | MX_STAGE | TILE_MAP) {
         4
-    } else if name == MX_ROWS4 {
+    } else if matches!(name, MX_ROWS4 | MX_PANEL_ROWS) {
         grid.width /= 4;
         1
     } else if name == TILE_DOT {
-        // One threadgroup per tile, with up to four SIMDs sharing repair.
-        4.min(pipeline.max_total_threads_per_threadgroup() / 32)
+        // W2 has half the input width and uses two SIMDs for repairs.
+        let groups = if p.slotted != 0 { 2 } else { 4 };
+        groups.min(pipeline.max_total_threads_per_threadgroup() / 32)
     } else if name == PANEL_GROUPED {
         // Width counts four-column panels.
         let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
@@ -374,7 +381,7 @@ impl<'a> Packed<'a> {
         };
         let weights = arg(data, DType::U8, shape, false)?;
         if shape.len() == 4 && (weights.range.0 % 4 != 0 || data.byte_offset() % 4 != 0) {
-            return Err(invalid("NVFP4 panel requires four-byte alignment"));
+            return Err(invalid("expert panel requires four-byte alignment"));
         }
         Ok((weights, factor))
     }
@@ -500,7 +507,15 @@ impl Batch {
         }
         let lanes = (self.rows / self.stride) as usize;
         let q = aq::Batch::new(self.stride, &self.valid[..lanes])?;
-        let pack = q.prepare(e, d, input, planes, status, &args.map(|a| a.unwrap().range))?;
+        let pack = q.prepare(
+            e,
+            d,
+            input,
+            planes,
+            status,
+            &args.map(|a| a.unwrap().range),
+            false,
+        )?;
         let pipeline = pack.pipeline(r, d)?.clone();
         encode_part(
             e,
@@ -690,12 +705,14 @@ impl Batch {
         };
         let a = if slotted { rows * slots } else { rows };
         let bytes = if nv { k / 64 * 36 } else { k / 32 * 33 };
-        let panel = matches!(bank, Packed::Nvfp4 { weights, .. } if weights.shape().len() == 4);
+        let panel = match bank {
+            Packed::Nvfp4 { weights, .. } | Packed::Mxfp8(weights) => weights.shape().len() == 4,
+        };
         let bank_width = if up.is_some() { n / 2 } else { n };
         let shape: &[usize] = if panel {
             if !ordered || slots != 8 || !(slotted || up.is_some()) {
                 return Err(invalid(
-                    "NVFP4 panels require ordered top-eight W13Split or W2",
+                    "expert panels require ordered top-eight W13Split or W2",
                 ));
             }
             &[expert_ids.len(), bank_width / 4, bytes, 4]
@@ -710,6 +727,7 @@ impl Batch {
             (None, None)
         };
         let name = match (ordered, nv, rows == 1) {
+            (true, false, _) if panel => MX_PANEL_ROWS,
             (true, true, true) if panel => PANEL_ROW8,
             // Packed joint decode and short prompt tails have no padded hits.
             // Never route masked rows through the unmasked row kernel.
@@ -791,7 +809,8 @@ impl Batch {
             };
             // A 16-hit tile pays for itself on long, fully live NV panels.
             // A half4 activation load needs more alignment than F32 scratch.
-            if panel
+            if nv
+                && panel
                 && rows >= 96
                 && pairs.is_some_and(|a| a.range.0 % 8 == 0)
                 && d.metal_device().name().starts_with("Apple M5")
@@ -823,14 +842,13 @@ impl Batch {
             }
             // Resolve the consumer before encoding any scratch writes. The
             // gather validates the same bindings with stricter write access.
-            let consumer = if panel {
-                PANEL_GROUPED
-            } else if nv {
-                NV_GROUPED
-            } else if pairs.is_some() {
-                MX_PREPARED
-            } else {
-                MX_GROUPED
+            let consumer = match (nv, panel, pairs.is_some()) {
+                (true, true, _) => PANEL_GROUPED,
+                (true, false, _) => NV_GROUPED,
+                (false, true, true) => MX_PANEL_PREPARED,
+                (false, true, false) => MX_PANEL_GROUPED,
+                (false, false, true) => MX_PREPARED,
+                (false, false, false) => MX_GROUPED,
             };
             checked_pipeline(r, d, consumer)?;
             encode(e, r, d, gather, &p, status, &args, grid)?;
