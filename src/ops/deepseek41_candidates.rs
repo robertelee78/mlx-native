@@ -240,13 +240,13 @@ pub(super) fn select_causal(
     let (kernel, threads) = match (p.queries, p.width) {
         (1..=6, ..=40960) => (REGISTER_5, 1024),
         (1..=6, _) => (REGISTER_16, 1024),
-        // Only the measured dense tile. A padded width alone says nothing
-        // about the number of causal keys available to each query.
+        // Only the four measured tiles of a 2048-query group. A padded
+        // width alone says nothing about each row's causal extent.
         (512, 131_072..=524_288)
             if bank_free_prefill
                 && index.batch == 1
                 && p.ratio == 2
-                && p.start + p.queries == 2 * p.width =>
+                && matches!(2 * p.width - p.start, 512 | 1024 | 1536 | 2048) =>
         {
             (STRIPES, THREADS)
         }

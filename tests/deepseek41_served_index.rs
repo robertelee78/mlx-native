@@ -444,22 +444,28 @@ fn dense_radix_boundaries_keep_sparse_winners_and_first_cutoff_ties() {
         return;
     }
     let rows = 512;
-    for (keys, stripes) in [
-        (131_071, false),
-        (131_072, true),
-        (524_288, true),
-        (524_289, false),
+    for (keys, back, stripes) in [
+        (131_071, 512, false),
+        (131_072, 512, true),
+        (131_072, 1023, false),
+        (131_072, 1024, true),
+        (131_072, 1536, true),
+        (131_072, 2048, true),
+        (131_072, 2049, false),
+        (524_288, 512, true),
+        (524_289, 512, false),
     ] {
         let mut registry = KernelRegistry::new();
-        let mut c = Case::new(1, rows, keys, 2 * keys - rows, 2);
+        let mut c = Case::new(1, rows, keys, 2 * keys - back, 2);
         for row in 0..rows {
             c.q[row * HEADS * DIM] = bf16::ONE;
             c.weights[row * HEADS] = 1.;
         }
         // Underfill at the lower boundary; ties spanning all eight stripes
         // at the upper one. Final winners become visible row by row.
+        let last = (c.start + rows) / 2;
         let score = |key: usize| {
-            if key + 3 >= keys {
+            if key + 3 >= last {
                 3.
             } else if key % 1536 == 0 {
                 2.
