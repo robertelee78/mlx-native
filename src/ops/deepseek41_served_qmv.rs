@@ -3,6 +3,7 @@
 use metal::MTLSize;
 
 use super::deepseek41::validate;
+use super::deepseek41_served_linear::DeepSeek41DraftWeights;
 use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -11,6 +12,7 @@ const SINGLE_BF16: &str = "deepseek41_served_qmv_single_bf16";
 const SINGLE_F32: &str = "deepseek41_served_qmv_single_f32";
 const WIDE_BF16: &str = "deepseek41_served_qmv_wide_bf16";
 const WIDE_F32: &str = "deepseek41_served_qmv_wide_f32";
+const DRAFT_FIVE: &str = "deepseek41_served_qmv_draft_five";
 const KV_BF16: [&str; 5] = [
     "deepseek41_served_qmv_kv_two",
     "deepseek41_served_qmv_kv_three",
@@ -25,7 +27,11 @@ pub static DEEPSEEK41_SERVED_QMV_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_qmv.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
-    for name in DEEPSEEK41_SERVED_QMV_KERNELS.into_iter().chain(KV_BF16) {
+    for name in DEEPSEEK41_SERVED_QMV_KERNELS
+        .into_iter()
+        .chain(KV_BF16)
+        .chain([DRAFT_FIVE])
+    {
         registry.register_source(name, DEEPSEEK41_SERVED_QMV_SHADER_SOURCE);
     }
 }
@@ -54,16 +60,54 @@ pub fn dispatch_deepseek41_served_qmv(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
+    dispatch(encoder, registry, device, input, weight, output, false)
+}
+
+impl DeepSeek41DraftWeights {
+    /// Five-row DSpark Q-B, grouped O-A or O-B with the decoded wide QMV
+    /// fold. F32 in, BF16-rounded F32 out. Includes the output barrier.
+    pub fn dispatch(
+        &self,
+        encoder: &mut CommandEncoder,
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        input: &MlxBuffer,
+        output: &MlxBuffer,
+    ) -> Result<()> {
+        dispatch(
+            encoder,
+            registry,
+            device,
+            input,
+            self.packed(),
+            output,
+            true,
+        )
+    }
+}
+
+fn dispatch(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    draft: bool,
+) -> Result<()> {
     let error =
         |message: &str| MlxError::InvalidArgument(format!("deepseek41_served_qmv: {message}"));
     let &[m, width] = input.shape() else {
         return Err(error("expected input matrix"));
     };
-    let (k, n) = match (m, width, weight.shape()) {
-        (1..=17, 32768, [8192, 4096] | [8, 1024, 4096]) if weight.dtype() == DType::BF16 => {
+    let (k, n) = match (draft, m, width, weight.shape()) {
+        (true, 5, 1280, [32768, bytes]) if *bytes == 1280 / 32 * 33 => (1280, 32768),
+        (true, 5, 32768, [8192, bytes]) if *bytes == 4096 / 32 * 33 => (4096, 8192),
+        (true, 5, 8192, [5120, bytes]) if *bytes == 8192 / 32 * 33 => (8192, 5120),
+        (false, 1..=17, 32768, [8192, 4096] | [8, 1024, 4096]) if weight.dtype() == DType::BF16 => {
             (4096, 8192)
         }
-        (_, _, [n, k]) if *k == width && width != 4096 => (width, *n),
+        (false, _, _, [n, k]) if *k == width && width != 4096 => (width, *n),
         _ => return Err(error("invalid weight geometry")),
     };
     if !matches!(
@@ -88,6 +132,7 @@ pub fn dispatch_deepseek41_served_qmv(
     let single =
         m == 1 || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
     let name = match (single, weight.dtype()) {
+        (false, DType::U8) if draft => DRAFT_FIVE,
         // Draft FC and the three KV windows share the same per-row fold.
         // Use the fixed row count without packing another weight bank.
         (true, DType::BF16)

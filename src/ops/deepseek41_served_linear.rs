@@ -126,6 +126,38 @@ pub struct DeepSeek41DecodeWeights {
     data: MlxBuffer,
 }
 
+/// Five-row DSpark banks use the same lossless codes as target weights,
+/// but the two projections have different reductions. Keep them distinct.
+pub struct DeepSeek41DraftWeights(DeepSeek41DecodeWeights);
+
+impl DeepSeek41DraftWeights {
+    /// Losslessly pack ready BF16 draft Q-B, grouped O-A or O-B. No dense
+    /// copy is made. `None` rejects the entire bank on any inexact value.
+    pub fn try_pack(
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        source: &MlxBuffer,
+    ) -> Result<Option<Self>> {
+        let (n, k) = match source.shape() {
+            [32768, 1280] => (32768, 1280),
+            [8192, 4096] | [8, 1024, 4096] => (8192, 4096),
+            [5120, 8192] => (5120, 8192),
+            _ => return Err(error("expected draft Q-B, grouped O-A or O-B")),
+        };
+        validate(source, DType::BF16, source.shape(), false)?;
+        Ok(DeepSeek41DecodeWeights::pack(registry, device, source, n, k, None)?.map(Self))
+    }
+
+    /// Additional resident bytes, excluding the original BF16 matrix.
+    pub fn byte_len(&self) -> usize {
+        self.0.byte_len()
+    }
+
+    pub(super) fn packed(&self) -> &MlxBuffer {
+        self.0.packed()
+    }
+}
+
 impl DeepSeek41DecodeWeights {
     /// Pack main attention, Engram KV or shared expert weights, emitting BF16
     /// storage. The F32 source must be ready for reading. `None` means
