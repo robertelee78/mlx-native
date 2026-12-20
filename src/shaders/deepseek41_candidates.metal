@@ -367,7 +367,7 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
     const uint2 total = scan[lane];
     prior += simd_shuffle(simd_prefix_exclusive_sum(total), ushort(sg));
     const uint end = simd_sum(total.x) + quota;
-    if (mask == nullptr) {
+    if (capacity == 2048 || mask == nullptr) {
         for (uint j = end + tid; j < capacity; j += 1024) {
             if (blocks) selected[j] = -1;
             else out[j] = -1;
@@ -380,7 +380,7 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
             const uint rank = prior.x + min(quota, prior.y);
             const uint pos = S * tid + i;
             if constexpr (capacity == 2048) {
-                out[rank] = int(pos);
+                out[rank] = mask == nullptr ? int(pos) + offset : mask[pos];
             } else if (blocks) {
                 selected[rank] = int(pos);
             } else if (mask != nullptr) {
@@ -396,11 +396,12 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template<uint S, bool publish>
+template<uint S, bool publish, bool save_ranks = false>
 inline void register_row(int offset, device const uint *scores,
                          device int *out, device int *candidates,
                          threadgroup atomic_uint *bins, threadgroup uint2 *scan,
-                         threadgroup int *selected, uint valid, uint tid, uint sg, uint lane) {
+                         threadgroup int *selected, uint valid, uint tid, uint sg, uint lane,
+                         uint reachable = 0) {
     // The direct top 512 can only come from the 512 best octets. Publication
     // has a different rank: +inf is valid and the newest octet is pinned.
     uint peaks[S], blocks[S];
@@ -413,10 +414,16 @@ inline void register_row(int offset, device const uint *scores,
             if (first + j < valid) {
                 const uint bits = scores[first + j];
                 best = max(best, served_rank(bits));
-                if constexpr (publish) block = max(block, candidate_key(bits));
+                if constexpr (publish || save_ranks) block = max(block, candidate_key(bits));
             }
         }
         peaks[i] = best;
+        if constexpr (save_ranks) {
+            if (first < valid) {
+                const bool newest = uint(offset) + first + 8 >= reachable;
+                candidates[first / 8] = as_type<int>(newest ? candidate_key(0x7f800000u) : block);
+            }
+        }
         if constexpr (publish) {
             const bool newest = first < valid && first + 8 >= valid;
             blocks[i] = newest ? candidate_key(0x7f800000u) : block;
@@ -496,6 +503,91 @@ kernel void deepseek41_served_chunk_32k(
     register_row<4, false>(int(base), scores, ids, nullptr, bins, scan, selected,
                            valid, tid, sg, lane);
 }
+
+// After the direct lists, each row has one rank per octet followed by
+// one ordered top-2048 per 16K octets. Even a partial slab has a full
+// list, padded with -1. Only the last visible octet of the ROW is pinned.
+inline uint slab_count(constant CandidateParams &p) { return (p.blocks + 3) / 4; }
+inline uint octet_count(constant CandidateParams &p) { return (p.width + 7) / 8; }
+inline uint peak_base(constant CandidateParams &p, uint row) {
+    return p.queries * p.blocks * 512 + row * (octet_count(p) + slab_count(p) * 2048);
+}
+
+kernel void deepseek41_publish_chunk_32k(
+        constant CandidateParams &p [[buffer(0)]],
+        device const uint *scores [[buffer(1)]],
+        device int *workspace [[buffer(2)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    threadgroup int selected[512];
+    const uint base = group.x * p.block_size;
+    const uint limit = candidate_reachable(p, group.y);
+    const uint valid = min(p.block_size, limit - min(limit, base));
+    device int *ranks = workspace + peak_base(p, group.y) + base / 8;
+    device int *ids = workspace + (group.y * p.blocks + group.x) * 512;
+    scores += ulong(group.y) * p.width + base;
+    register_row<4, false, true>(int(base), scores, ids, ranks, bins, scan, selected,
+                                 valid, tid, sg, lane, limit);
+}
+
+// A global winner must win its own slab. Preserve position order on both
+// passes so equal scores across slab boundaries keep the earliest IDs.
+kernel void deepseek41_peak_slab(
+        constant CandidateParams &p [[buffer(0)]],
+        device int *workspace [[buffer(1)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    const uint limit = (candidate_reachable(p, group.y) + 7) / 8;
+    device int *ranks = workspace + peak_base(p, group.y);
+    device int *ids = ranks + octet_count(p) + group.x * 2048;
+    const uint base = group.x * 16384;
+    uint keys[16];
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        const uint pos = base + tid * 16 + i;
+        keys[i] = pos < limit ? as_type<uint>(ranks[pos]) : 0;
+    }
+    register_select<16, false, 2048>(keys, bins, scan, nullptr, ids, int(base), tid, sg, lane);
+}
+
+template<uint S>
+kernel void merge_peak_slabs(
+        constant CandidateParams &p [[buffer(0)]],
+        device const int *workspace [[buffer(1)]],
+        device int *out [[buffer(2)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    device const int *ranks = workspace + peak_base(p, row);
+    device const int *ids = ranks + octet_count(p);
+    uint keys[S];
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint pos = tid * S + i;
+        const int id = pos < slab_count(p) * 2048 ? ids[pos] : -1;
+        keys[i] = id < 0 ? 0 : as_type<uint>(ranks[id]);
+    }
+    register_select<S, false, 2048>(keys, bins, scan, nullptr, out + row * 2048, 0,
+                                     tid, sg, lane, ids);
+}
+
+template [[host_name("deepseek41_peak_merge_4")]]
+kernel decltype(merge_peak_slabs<4>) merge_peak_slabs<4>;
+template [[host_name("deepseek41_peak_merge_8")]]
+kernel decltype(merge_peak_slabs<8>) merge_peak_slabs<8>;
+template [[host_name("deepseek41_peak_merge_16")]]
+kernel decltype(merge_peak_slabs<16>) merge_peak_slabs<16>;
 
 template<uint S>
 kernel void served_merge_chunks(
