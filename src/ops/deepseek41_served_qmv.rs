@@ -20,6 +20,20 @@ const KV_BF16: [&str; 5] = [
     "deepseek41_served_qmv_kv_five",
     "deepseek41_served_qmv_kv_six",
 ];
+const KV_NARROW: [&str; 5] = [
+    "deepseek41_served_qmv_window_two",
+    "deepseek41_served_qmv_window_three",
+    "deepseek41_served_qmv_window_four",
+    "deepseek41_served_qmv_window_five",
+    "deepseek41_served_qmv_window_six",
+];
+const FC_MX: [&str; 5] = [
+    "deepseek41_served_qmv_fc_mx_two",
+    "deepseek41_served_qmv_fc_mx_three",
+    "deepseek41_served_qmv_fc_mx_four",
+    "deepseek41_served_qmv_fc_mx_five",
+    "deepseek41_served_qmv_fc_mx_six",
+];
 const THREADS: u64 = 64;
 
 pub const DEEPSEEK41_SERVED_QMV_KERNELS: [&str; 4] = [SINGLE_BF16, SINGLE_F32, WIDE_BF16, WIDE_F32];
@@ -30,6 +44,8 @@ pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_QMV_KERNELS
         .into_iter()
         .chain(KV_BF16)
+        .chain(KV_NARROW)
+        .chain(FC_MX)
         .chain([DRAFT_FIVE])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_QMV_SHADER_SOURCE);
@@ -64,8 +80,9 @@ pub fn dispatch_deepseek41_served_qmv(
 }
 
 impl DeepSeek41DraftWeights {
-    /// Five-row DSpark Q-A/B, grouped O-A, O-B or shared FFN with the decoded wide QMV
-    /// fold. F32 in, BF16-rounded F32 out. Includes the output barrier.
+    /// Five-row Q-A/B, grouped O-A, O-B and shared FFN keep the wide fold.
+    /// The tap FC uses the single fold at 2–6 rows. F32 in, BF16-rounded
+    /// F32 out. Includes the output barrier.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
@@ -101,6 +118,7 @@ fn dispatch(
         return Err(error("expected input matrix"));
     };
     let (k, n) = match (draft, m, width, weight.shape()) {
+        (true, 2..=6, 15360, [5120, bytes]) if *bytes == 15360 / 32 * 33 => (15360, 5120),
         (true, 5, k, [n, bytes])
             if DeepSeek41DraftWeights::ungrouped_wide(*n, k) && *bytes == k / 32 * 33 =>
         {
@@ -134,21 +152,26 @@ fn dispatch(
     }
     let single =
         m == 1 || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
-    let name = match (single, weight.dtype()) {
-        (false, DType::U8) if draft => DRAFT_FIVE,
-        // Draft FC and the three KV windows share the same per-row fold.
-        // Use the fixed row count without packing another weight bank.
+    // Two SIMDs per group. Narrow KV needs more groups to fill the Ultra;
+    // the packed FC uses two columns per SIMD to limit register pressure.
+    let (name, columns) = match (single, weight.dtype()) {
+        (true, DType::U8) if draft && k == 15360 => (FC_MX[m - 2], 4),
+        (false, DType::U8) if draft => (DRAFT_FIVE, 4),
         (true, DType::BF16)
             if matches!((k, n), (5120, 512) | (15360, 5120))
                 && (2..=6).contains(&m)
                 && device.name() == "Apple M5 Ultra" =>
         {
-            KV_BF16[m - 2]
+            if n == 512 {
+                (KV_NARROW[m - 2], 2)
+            } else {
+                (KV_BF16[m - 2], 8)
+            }
         }
-        (true, DType::BF16) => SINGLE_BF16,
-        (true, DType::F32) => SINGLE_F32,
-        (_, DType::BF16) => WIDE_BF16,
-        (_, DType::F32) => WIDE_F32,
+        (true, DType::BF16) => (SINGLE_BF16, 8),
+        (true, DType::F32) => (SINGLE_F32, 8),
+        (_, DType::BF16) => (WIDE_BF16, 4),
+        (_, DType::F32) => (WIDE_F32, 4),
         _ => return Err(error("expected decoded BF16 or F32 weight")),
     };
     let x = validate(input, DType::F32, &[m, width], false)?;
@@ -165,7 +188,6 @@ fn dispatch(
     {
         return Err(error("unsupported SIMD or threadgroup size"));
     }
-    let columns = if single { 8 } else { 4 };
     let tiles = if single { 1 } else { m.div_ceil(5) };
     let dims = [
         m.div_ceil(tiles) as u32,
