@@ -564,26 +564,31 @@ fn decode(
     if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 32 {
         return Err(error("unsupported SIMD geometry"));
     }
-    // Five and six rows pair routed columns with two shared SIMD groups.
-    // Six rows exceed the thread limit, so issue two stripes of three.
-    let mut schedule = (down_kernel, 1, 4, 224);
+    // Even widths interleave two stripes on the same columns. Keep the
+    // single-row fallback on a 2-D grid: its shader reads tile.y directly.
+    let mut schedule = None;
     if compact_ultra && m > 1 {
-        let rows = if m == 6 { 3 } else { m };
+        let stripes = if m % 2 == 0 { 2 } else { 1 };
+        let rows = m / stripes;
         let name = COMPACT_DOWN_STRIPES[m - 2];
-        let cols = if m >= 5 { 8 } else { 4 };
+        let cols = if m >= 4 { 8 } else { 4 };
         let threads = (6 * rows + cols / 4) as u64 * 32;
         let p = registry.get_pipeline(name, metal)?;
         if p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= threads {
-            schedule = (name, rows, cols, threads);
+            let grid = MTLSize::new((h / cols * stripes) as u64, 1, 1);
+            schedule = Some((name, grid, threads));
         }
     }
-    let (down_kernel, stripe, cols, threads) = schedule;
-    if stripe == 1 {
+    let (down_kernel, grid, threads) = if let Some(schedule) = schedule {
+        schedule
+    } else {
+        let threads = 224;
         let p = registry.get_pipeline(down_kernel, metal)?;
         if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < threads {
             return Err(error("unsupported SIMD geometry"));
         }
-    }
+        (down_kernel, MTLSize::new((h / 4) as u64, m as u64, 1), threads)
+    };
     let dims = [h as u32, d as u32, e as u32, m as u32];
     if split {
         let pass = registry.get_pipeline(DECODE_SHARED_ONE, metal)?;
@@ -652,12 +657,6 @@ fn decode(
         (5, KernelArg::Buffer(invalid)),
         (6, KernelArg::Bytes(as_bytes(&dims))),
     ];
-    // Adjacent groups visit the same eight columns for both three-row stripes.
-    let grid = if stripe == 3 && m == 6 {
-        MTLSize::new((h / cols * 2) as u64, 1, 1)
-    } else {
-        MTLSize::new((h / cols) as u64, (m / stripe) as u64, 1)
-    };
     let group = MTLSize::new(threads, 1, 1);
     if let Some(hc) = expansion {
         let [a, b, c, d, e, f, g] = args;
