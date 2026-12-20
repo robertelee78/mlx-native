@@ -912,6 +912,28 @@ fn ordered_mx_panels_mask_padding_and_validate_last_scale_lane() {
 }
 
 #[test]
+fn reconstructed_w13_keeps_order_with_subnormal_up_factor() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut c = Case::new(&d, true, N, true, 1, &[1], 8);
+    c.panelize(&d);
+    tiny_first_factor(c.up.as_mut().unwrap());
+    c.codes = alloc(&d, DType::F32, &[1, N]);
+    fill(&mut c.codes, |i| c.inputs[0].value(true, i));
+    let mut e = d.command_encoder().unwrap();
+    c.encode(&d, &mut e, &mut r, true);
+    e.commit_and_wait().unwrap();
+    origin(&r, "inkling_expert_reconstructed");
+    c.check_values("direct W13", true);
+    let stride = c.first.data.data_byte_len() / BANK.len();
+    c.first.data.as_mut_slice::<u8>().unwrap()[5 * stride + 3] = 127;
+    let mut e = d.command_encoder().unwrap();
+    c.encode(&d, &mut e, &mut r, true);
+    e.commit_and_wait().unwrap();
+    assert_ne!(u(&c.status)[0], 0, "accepted invalid panel scale");
+}
+
+#[test]
 fn ordered_panels_preserve_split_factors_and_masked_slots() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
@@ -1046,6 +1068,61 @@ fn single_row_w2_keeps_exceptional_factors_in_sorted_slots() {
     case.encode(&d, &mut e, &mut r, true);
     e.commit_and_wait().unwrap();
     case.check(&r, true);
+    let direct = alloc(&d, DType::F32, &[8, N / 2]);
+    let packed = std::mem::replace(&mut case.codes, direct);
+    fill(&mut case.codes, |i| {
+        case.inputs[i / (N / 2)].value(true, i % (N / 2))
+    });
+    let mut e = d.command_encoder().unwrap();
+    assert!(
+        case.batch
+            .dispatch_ordered_project(
+                &mut e,
+                &mut r,
+                &d,
+                Projection::W2(case.first.packed()),
+                &BANK,
+                Routing::Top8(&case.ids),
+                Activation {
+                    codes: &case.codes,
+                    scales: &case.scales,
+                    outer: case.outer.as_ref()
+                },
+                &case.out,
+                &case.status,
+            )
+            .is_err(),
+        "accepted reconstruction on a flat bank"
+    );
+    let flat = case.first.data.clone();
+    case.panelize(&d);
+    assert!(
+        case.batch
+            .dispatch_project(
+                &mut e,
+                &mut r,
+                &d,
+                Projection::W2(case.first.packed()),
+                &BANK,
+                Routing::Top8(&case.ids),
+                Activation {
+                    codes: &case.codes,
+                    scales: &case.scales,
+                    outer: case.outer.as_ref()
+                },
+                &case.out,
+                &case.status,
+            )
+            .is_err(),
+        "accepted unordered reconstruction"
+    );
+    fill(&mut case.out, |_| bf16::NAN);
+    case.encode(&d, &mut e, &mut r, true);
+    e.commit_and_wait().unwrap();
+    origin(&r, "inkling_expert_reconstructed");
+    case.check_values("direct W2", true);
+    case.first.data = flat;
+    case.codes = packed;
     for id in [u(&case.ids)[1], 128, 82] {
         case.status.as_mut_slice::<u32>().unwrap()[0] = 0;
         case.ids.as_mut_slice::<u32>().unwrap()[0] = id;

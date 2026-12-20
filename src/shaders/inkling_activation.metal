@@ -135,7 +135,7 @@ inline InkTrial ia_trial(uint2 raw, uint peak, uint encoder, uint decoder, uint 
     return t;
 }
 
-template<bool CONTROL, bool SWIGLU = false>
+template<bool CONTROL, bool SWIGLU = false, bool Direct = false>
 inline void ia_nv(constant InkActivation &p, device const ushort *input,
                   device uchar *codes, device uchar *scales, device atomic_uint *status,
                   device uint *outer, device uint *trace, device uint *values,
@@ -161,7 +161,11 @@ inline void ia_nv(constant InkActivation &p, device const ushort *input,
             outer[r] = 0;
         }
         if (tid < p.width / 16) scales[base / 16 + tid] = 0;
-        for (uint i = tid; i < p.width / 2; i += threads) codes[base / 2 + i] = 0;
+        if constexpr (Direct) {
+            for (uint i = tid; i < p.width; i += threads) ((device uint *)codes)[base + i] = 0;
+        } else {
+            for (uint i = tid; i < p.width / 2; i += threads) codes[base / 2 + i] = 0;
+        }
         return;
     }
     const uint encoder = ia_div(a, true);
@@ -194,7 +198,13 @@ inline void ia_nv(constant InkActivation &p, device const ushort *input,
         if (any((best.reconstructed & 0x7fffffffu) >= 0x7f800000u))
             atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
         if (lane == 0) scales[j / 16] = uchar(best.scale);
-        codes[j / 2] = uchar(best.packed);
+        if constexpr (Direct) {
+            // The reconstruction used for MAE already includes the outer factor and sign.
+            ((device uint *)codes)[j] = best.reconstructed.x;
+            ((device uint *)codes)[j + 1] = best.reconstructed.y;
+        } else {
+            codes[j / 2] = uchar(best.packed);
+        }
         if (CONTROL) {
             device uint *t = trace + (j / 16) * 26;
             if (lane == 0) {
@@ -220,6 +230,28 @@ kernel void inkling_activation_nvfp4(
     threadgroup ushort row[2304];
     threadgroup uint peaks[32];
     ia_nv<false>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid, size);
+}
+
+kernel void inkling_activation_reconstruct(
+        constant InkActivation &p [[buffer(0)]], device const ushort *input [[buffer(1)]],
+        device uchar *codes [[buffer(2)]], device uchar *scales [[buffer(3)]],
+        device atomic_uint *status [[buffer(4)]], device uint *outer [[buffer(5)]],
+        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
+    threadgroup ushort row[2304];
+    threadgroup uint peaks[32];
+    ia_nv<false, false, true>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid, size);
+}
+
+kernel void inkling_activation_direct_swiglu(
+        constant InkActivation &p [[buffer(0)]], device const ushort *input [[buffer(1)]],
+        device uchar *codes [[buffer(2)]], device uchar *scales [[buffer(3)]],
+        device atomic_uint *status [[buffer(4)]], device uint *outer [[buffer(5)]],
+        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint size [[threads_per_threadgroup]]) {
+    threadgroup ushort row[1152];
+    threadgroup uint peaks[32];
+    ia_nv<false, true, true>(p, input, codes, scales, status, outer, nullptr, nullptr, row, peaks, r, tid, size);
 }
 
 kernel void inkling_activation_swiglu_nvfp4(

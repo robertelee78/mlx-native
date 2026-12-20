@@ -212,7 +212,7 @@ inline float ie_pair_sum(float2 v) {
 
 // Outside the normal lattice, evaluate each dot in original K order,
 // including gradual underflow and cancellation at every fold.
-template<bool Panel, bool Factored = false, typename Pairs>
+template<bool Panel, bool Factored = false, bool Direct = false, typename Pairs>
 inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
         Pairs x, uint lane, thread bool &bad, float outer = 1.f) {
     constexpr uint stride = Panel ? 4 : 1;
@@ -225,7 +225,9 @@ inline float ie_unbounded_dot(uint k, device const uchar *w, float factor,
             const uint sub = ((i / 16) & 3u) * 8 + (i & 7u);
             const uint code = block[(4 + sub) * stride] >> ((i & 8u) / 2);
             const float weight = ie_nv(code, block[(sub / 8) * stride], factor, bad);
-            float value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
+            float value;
+            if constexpr (Direct) value = x[i];
+            else value = x[(i / 64) * 32 + sub][(i >> 3) & 1u];
             if constexpr (Factored) {
                 value = ie_mul(value, outer);
                 bad |= !ie_finite(value);

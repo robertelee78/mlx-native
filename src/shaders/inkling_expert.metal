@@ -491,7 +491,7 @@ kernel void inkling_expert_tensor_gather(
 // Fully ordered top-eight NV matvec. Stage adjacent pairs in the same
 // layout as the packed weight bytes. Each SIMD reuses one such pair
 // across eight columns; even the final SIMD must help stage the row.
-template<bool Panel>
+template<bool Panel, bool Direct = false>
 inline void ie_row8(constant InkExpert &p, device atomic_uint *status,
         device const uchar *codes, device const uchar *scales, device const float *outer,
         device const uchar *weights, device const float *factors, device const uchar *up,
@@ -510,17 +510,23 @@ inline void ie_row8(constant InkExpert &p, device atomic_uint *status,
     const float factor = outer[row];
     const bool bounded = factor >= 0x1p-24f && factor <= 0x1p24f;
     bool bad = !ie_factor(factor);
-    for (uint j = tid; j < p.k / 2; j += size.x) {
-        const uint at = row * p.k + (j / 8) * 16 + (j & 7u);
-        const uint scale = scales[at / 16];
-        const uint shift = (at & 1u) * 4;
-        const uint a = codes[at / 2] >> shift, b = codes[at / 2 + 4] >> shift;
-        const float x = bounded ? ie_nv_normal(a, scale, factor, bad) : ie_nv(a, scale, factor, bad);
-        const float y = bounded ? ie_nv_normal(b, scale, factor, bad) : ie_nv(b, scale, factor, bad);
-        staged[j] = float2(x, y);
+    // Singleton producers can leave the selected reconstruction in natural K order.
+    device const float *values = nullptr;
+    if constexpr (Direct) {
+        values = (device const float *)codes + row * p.k;
+    } else {
+        for (uint j = tid; j < p.k / 2; j += size.x) {
+            const uint at = row * p.k + (j / 8) * 16 + (j & 7u);
+            const uint scale = scales[at / 16];
+            const uint shift = (at & 1u) * 4;
+            const uint a = codes[at / 2] >> shift, b = codes[at / 2 + 4] >> shift;
+            const float x = bounded ? ie_nv_normal(a, scale, factor, bad) : ie_nv(a, scale, factor, bad);
+            const float y = bounded ? ie_nv_normal(b, scale, factor, bad) : ie_nv(b, scale, factor, bad);
+            staged[j] = float2(x, y);
+        }
+        if (simd_any(bad) && !lane) ie_error(status);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (simd_any(bad) && !lane) ie_error(status);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (base_col >= p.n) return;
     out += g.z * p.n + base_col;
     const uint phys = p.bank[id];
@@ -537,7 +543,11 @@ inline void ie_row8(constant InkExpert &p, device atomic_uint *status,
     }
     if (!normal) {
         for (uint c = 0; c < C; ++c) {
-            const float y = ie_unbounded_dot<Panel>(p.k, bank[c], sf[c], staged, lane, bad);
+            float y;
+            if constexpr (Direct)
+                y = ie_unbounded_dot<Panel, false, true>(p.k, bank[c], sf[c], values, lane, bad);
+            else
+                y = ie_unbounded_dot<Panel>(p.k, bank[c], sf[c], staged, lane, bad);
             if (!lane) out[c] = ie_round(y, status);
         }
     } else {
@@ -546,7 +556,13 @@ inline void ie_row8(constant InkExpert &p, device atomic_uint *status,
             float2 acc[C] = {};
             const uint end = min(base + 32, p.k / 64);
             for (uint b = base; b < end; ++b) {
-                const float2 x = staged[b * 32 + lane];
+                float2 x;
+                if constexpr (Direct) {
+                    const uint j = b * 64 + (lane >> 3) * 16 + (lane & 7u);
+                    x = float2(values[j], values[j + 8]);
+                } else {
+                    x = staged[b * 32 + lane];
+                }
                 for (uint q = 0; q < C; q += 4) {
                     float2 w[4];
                     ie_four_weights<Panel>(bank + q, b, lane, sf + q, w, bad);
@@ -586,6 +602,18 @@ IE_ROW8(inkling_expert_nvfp4_row8, false, false)
 IE_ROW8(inkling_expert_panel_row8, true, false)
 IE_ROW8(inkling_expert_panel_rows8, true, true)
 #undef IE_ROW8
+
+kernel void inkling_expert_reconstructed(constant InkExpert &p [[buffer(0)]], device atomic_uint *status [[buffer(1)]],
+        device const uchar *codes [[buffer(2)]], device const uchar *scales [[buffer(3)]],
+        device const float *outer [[buffer(4)]], device const uchar *weights [[buffer(5)]],
+        device const float *factors [[buffer(6)]], device const uchar *up [[buffer(7)]],
+        device const float *up_factors [[buffer(8)]], device const uint *ids [[buffer(9)]],
+        device ushort *out [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
+        uint3 size [[threads_per_threadgroup]]) {
+    ie_row8<true, true>(p, status, codes, scales, outer, weights, factors, up, up_factors,
+                        ids, out, g, lane, tid, size, nullptr);
+}
 
 // Keep one SIMD per four columns. Partial tiles perform only live dots.
 template<uint H, bool Panel>
