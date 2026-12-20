@@ -91,7 +91,7 @@ pub(super) fn project(
         validate(weight, DType::BF16, weight.shape(), false)?
     };
     let verify = packed && rows >= 2 && device.name() == "Apple M5 Ultra";
-    let narrow = verify && rows >= 4 && output.dtype() == DType::BF16;
+    let narrow = verify && matches!(rows, 2 | 4..=6) && output.dtype() == DType::BF16;
     let dtype = if narrow { DType::BF16 } else { DType::F32 };
     let out = validate(output, dtype, &[rows, width], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, out), (w, out)] {
