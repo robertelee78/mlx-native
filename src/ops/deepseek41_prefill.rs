@@ -230,7 +230,7 @@ pub fn dispatch_deepseek41_prefill_with_bank(
         FlashGrouped
             if logical_k == TOP_K
                 && rows > 256
-                && rows.is_multiple_of(256)
+                && rows % 256 == 0
                 && replay_floor == 0
                 && p.start_pos + 256 >= p.ratio * TOP_K
                 && device.name() == "Apple M5 Ultra" =>
