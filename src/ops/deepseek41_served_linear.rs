@@ -126,8 +126,8 @@ pub struct DeepSeek41DecodeWeights {
     data: MlxBuffer,
 }
 
-/// Five-row DSpark banks use the same lossless codes as target weights,
-/// but the two projections have different reductions. Keep them distinct.
+/// DSpark banks use the same lossless codes as target weights,
+/// but use distinct projection shapes and reduction trees.
 pub struct DeepSeek41DraftWeights(DeepSeek41DecodeWeights);
 
 impl DeepSeek41DraftWeights {
@@ -140,8 +140,8 @@ impl DeepSeek41DraftWeights {
         )
     }
 
-    /// Losslessly pack ready BF16 draft Q-A/B, grouped O-A, O-B or shared
-    /// gate/up/down. No dense copy. `None` rejects the entire inexact bank.
+    /// Losslessly pack ready BF16 draft Q-A/B, grouped O-A, O-B, shared FFN
+    /// or tap FC. No dense copy. `None` rejects the entire inexact bank.
     pub fn try_pack(
         registry: &mut KernelRegistry,
         device: &MlxDevice,
@@ -149,8 +149,9 @@ impl DeepSeek41DraftWeights {
     ) -> Result<Option<Self>> {
         let (n, k) = match source.shape() {
             &[n, k] if Self::ungrouped_wide(n, k) => (n, k),
+            [5120, 15360] => (5120, 15360),
             [8192, 4096] | [8, 1024, 4096] => (8192, 4096),
-            _ => return Err(error("expected a wide draft projection")),
+            _ => return Err(error("expected a draft projection")),
         };
         validate(source, DType::BF16, source.shape(), false)?;
         Ok(DeepSeek41DecodeWeights::pack(registry, device, source, n, k, None)?.map(Self))

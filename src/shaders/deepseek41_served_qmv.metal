@@ -5,11 +5,17 @@ struct DS41ServedQmvDims {
     uint tile_rows, columns, packs, stride, rows; // Four K elements per packed load.
 };
 
-// Each weight already includes its 32-element group's power-of-two
-// scale. Both reduction shapes keep their inner sums within one scale.
+inline float4 ds41_qmv_decode(uint word, uint scale) {
+    const ushort4 raw = ushort4(as_type<uchar4>(word));
+    const half4 small = as_type<half4>(((raw & ushort4(127)) << 7) | ((raw & ushort4(128)) << 8));
+    return float4(small) * as_type<float>((scale + 8u) << 23);
+}
+
+// Restore packed weights before the first multiply. Both reduction
+// shapes keep their inner sums within one 32-element scale group.
 // Full SIMD per column: start a new eight-term dot on each 256-element
 // step, then add it to the lane independently of verification width.
-template<typename W, uint Rows = 0>
+template<typename W, uint Rows = 0, uint Columns = 4>
 kernel void ds41_qmv_single(
         constant DS41ServedQmvDims &p [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],
@@ -18,18 +24,28 @@ kernel void ds41_qmv_single(
         uint group [[threadgroup_position_in_grid]],
         uint simd [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    const uint first = group * 8 + simd * 4;
+    const uint first = (group * 2 + simd) * Columns;
     if (first >= p.columns) return;
     if (p.stride != p.packs) x += (first / 1024) * p.packs;
-    // Stream four columns once for all verification or capture rows.
+    // Stream each column once for all verification or capture rows.
     const uint rows = Rows ? Rows : p.rows;
-    float sums[6][4] = {};
+    float sums[6][Columns] = {};
     for (uint i = 2 * lane; i < p.packs; i += 64) {
         #pragma unroll
-        for (uint c = 0; c < 4; ++c) {
+        for (uint c = 0; c < Columns; ++c) {
             const uint pos = (first + c) * p.packs + i;
-            const float4 a = float4(w[pos]);
-            const float4 b = float4(w[pos + 1]);
+            float4 a, b;
+            if constexpr (sizeof(W) == 1) {
+                // Each lane's eight codes share a scale. Restore both halves
+                // before FMA so the dot never crosses a rounding boundary.
+                const uint2 pair = *reinterpret_cast<device const uint2 *>(w + 4 * pos);
+                const uint scale = w[p.columns * p.packs * 4 + pos / 8];
+                a = ds41_qmv_decode(pair.x, scale);
+                b = ds41_qmv_decode(pair.y, scale);
+            } else {
+                a = float4(w[pos]);
+                b = float4(w[pos + 1]);
+            }
             #pragma unroll
             for (uint r = 0; r < 6; ++r) if (r < rows) {
                 const uint start = r * p.stride + i;
@@ -47,7 +63,7 @@ kernel void ds41_qmv_single(
     #pragma unroll
     for (uint r = 0; r < 6; ++r) if (r < rows) {
         #pragma unroll
-        for (uint c = 0; c < 4; ++c) {
+        for (uint c = 0; c < Columns; ++c) {
             const float result = simd_sum(sums[r][c]);
             if (lane == 0) out[r * p.columns + first + c] = float(bfloat(result));
         }
@@ -85,10 +101,7 @@ kernel void ds41_qmv_wide(
             const uint scale = w[p.columns * p.packs * 4 + base / 8];
             #pragma unroll
             for (uint j = 0; j < 8; ++j) {
-                const ushort4 raw = ushort4(as_type<uchar4>(words[j / 4][j % 4]));
-                const half4 small = as_type<half4>(((raw & ushort4(127)) << 7) |
-                                                   ((raw & ushort4(128)) << 8));
-                weights[j] = float4(small) * as_type<float>((scale + 8u) << 23);
+                weights[j] = ds41_qmv_decode(words[j / 4][j % 4], scale);
             }
         } else {
             #pragma unroll
@@ -138,3 +151,23 @@ template [[host_name("deepseek41_served_qmv_wide_bf16")]]
 kernel decltype(ds41_qmv_wide<packed_bfloat4>) ds41_qmv_wide<packed_bfloat4>;
 template [[host_name("deepseek41_served_qmv_wide_f32")]]
 kernel decltype(ds41_qmv_wide<packed_float4>) ds41_qmv_wide<packed_float4>;
+template [[host_name("deepseek41_served_qmv_window_two")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4, 2, 1>) ds41_qmv_single<packed_bfloat4, 2, 1>;
+template [[host_name("deepseek41_served_qmv_window_three")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4, 3, 1>) ds41_qmv_single<packed_bfloat4, 3, 1>;
+template [[host_name("deepseek41_served_qmv_window_four")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4, 4, 1>) ds41_qmv_single<packed_bfloat4, 4, 1>;
+template [[host_name("deepseek41_served_qmv_window_five")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4, 5, 1>) ds41_qmv_single<packed_bfloat4, 5, 1>;
+template [[host_name("deepseek41_served_qmv_window_six")]]
+kernel decltype(ds41_qmv_single<packed_bfloat4, 6, 1>) ds41_qmv_single<packed_bfloat4, 6, 1>;
+template [[host_name("deepseek41_served_qmv_fc_mx_two")]]
+kernel decltype(ds41_qmv_single<uchar, 2, 2>) ds41_qmv_single<uchar, 2, 2>;
+template [[host_name("deepseek41_served_qmv_fc_mx_three")]]
+kernel decltype(ds41_qmv_single<uchar, 3, 2>) ds41_qmv_single<uchar, 3, 2>;
+template [[host_name("deepseek41_served_qmv_fc_mx_four")]]
+kernel decltype(ds41_qmv_single<uchar, 4, 2>) ds41_qmv_single<uchar, 4, 2>;
+template [[host_name("deepseek41_served_qmv_fc_mx_five")]]
+kernel decltype(ds41_qmv_single<uchar, 5, 2>) ds41_qmv_single<uchar, 5, 2>;
+template [[host_name("deepseek41_served_qmv_fc_mx_six")]]
+kernel decltype(ds41_qmv_single<uchar, 6, 2>) ds41_qmv_single<uchar, 6, 2>;

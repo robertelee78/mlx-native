@@ -164,10 +164,11 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
 }
 
 #[test]
-fn packed_draft_five_matches_decoded_wide_bits_and_rejects_inexact_banks() {
+fn packed_draft_matches_decoded_bits_and_rejects_inexact_banks() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     for (n, k, width) in [
+        (5120, 15360, 15360),
         (1280, 5120, 5120),
         (32768, 1280, 1280),
         (8192, 4096, 32768),
@@ -196,80 +197,87 @@ fn packed_draft_five_matches_decoded_wide_bits_and_rejects_inexact_banks() {
             .unwrap()
             .unwrap();
         assert_eq!(packed.byte_len(), n * k / 32 * 33);
-        let mut x = matrix(&device, DType::F32, 5, width);
-        for (i, head) in x
-            .as_mut_slice::<f32>()
-            .unwrap()
-            .chunks_exact_mut(k)
-            .enumerate()
-        {
-            for (j, value) in head.iter_mut().enumerate() {
-                *value = (i + 1) as f32 * ((j % 47) as f32 - 21.);
+        let tap = k == 15360;
+        for rows in if tap { 2..=6 } else { 5..=5 } {
+            let mut x = matrix(&device, DType::F32, rows, width);
+            for (i, head) in x
+                .as_mut_slice::<f32>()
+                .unwrap()
+                .chunks_exact_mut(k)
+                .enumerate()
+            {
+                for (j, value) in head.iter_mut().enumerate() {
+                    *value = (i + 1) as f32 * ((j % 47) as f32 - 21.);
+                }
+                head[..128].fill((i + 1) as f32);
+                for j in [0, 4, 8, 256, 1024] {
+                    head[j] = 67_108_864.;
+                }
             }
-            head[..128].fill((i + 1) as f32);
-            for j in [0, 4, 8, 256, 1024] {
-                head[j] = 67_108_864.;
+            let expected = matrix(&device, DType::F32, rows, n);
+            let mut actual = matrix(&device, DType::F32, rows, n);
+            actual.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            let mut enc = device.command_encoder().unwrap();
+            dispatch_deepseek41_served_qmv(&mut enc, &mut registry, &device, &x, &w, &expected)
+                .unwrap();
+            packed
+                .dispatch(&mut enc, &mut registry, &device, &x, &actual)
+                .unwrap();
+            enc.commit_and_wait().unwrap();
+            for (i, (a, b)) in expected
+                .as_slice::<u32>()
+                .unwrap()
+                .iter()
+                .zip(actual.as_slice::<u32>().unwrap())
+                .enumerate()
+            {
+                assert_eq!(a, b, "N={n} row {} col {}", i / n, i % n);
             }
+            if rows != 5 {
+                continue;
+            }
+            let mut enc = device.command_encoder().unwrap();
+            let narrow = matrix(&device, DType::BF16, 5, width);
+            assert!(packed
+                .dispatch(&mut enc, &mut registry, &device, &narrow, &actual)
+                .is_err());
+            if width != k {
+                let wrong_group = matrix(&device, DType::F32, 5, k);
+                assert!(packed
+                    .dispatch(&mut enc, &mut registry, &device, &wrong_group, &actual)
+                    .is_err());
+            }
+            let wrong = matrix(&device, DType::BF16, 5, n);
+            assert!(packed
+                .dispatch(&mut enc, &mut registry, &device, &x, &wrong)
+                .is_err());
+            let overlap = matrix(&device, DType::F32, 5, width.max(n));
+            let view = |cols| {
+                overlap
+                    .slice_view(0, 5 * cols)
+                    .with_shape(vec![5, cols])
+                    .unwrap()
+            };
+            assert!(packed
+                .dispatch(&mut enc, &mut registry, &device, &view(width), &view(n))
+                .is_err());
         }
-        let expected = matrix(&device, DType::F32, 5, n);
-        let mut actual = matrix(&device, DType::F32, 5, n);
-        actual.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
         let mut enc = device.command_encoder().unwrap();
-        dispatch_deepseek41_served_qmv(&mut enc, &mut registry, &device, &x, &w, &expected)
-            .unwrap();
-        packed
-            .dispatch(&mut enc, &mut registry, &device, &x, &actual)
-            .unwrap();
-        enc.commit_and_wait().unwrap();
-        for (i, (a, b)) in expected
-            .as_slice::<u32>()
-            .unwrap()
-            .iter()
-            .zip(actual.as_slice::<u32>().unwrap())
-            .enumerate()
-        {
-            assert_eq!(a, b, "N={n} row {} col {}", i / n, i % n);
-        }
-        let mut enc = device.command_encoder().unwrap();
-        for rows in [1, 4, 6] {
+        for &rows in if tap { &[1, 7][..] } else { &[1, 4, 6][..] } {
             let bad = matrix(&device, DType::F32, rows, width);
             let out = matrix(&device, DType::F32, rows, n);
             assert!(packed
                 .dispatch(&mut enc, &mut registry, &device, &bad, &out)
                 .is_err());
         }
-        let narrow = matrix(&device, DType::BF16, 5, width);
-        assert!(packed
-            .dispatch(&mut enc, &mut registry, &device, &narrow, &actual)
-            .is_err());
-        if width != k {
-            let wrong_group = matrix(&device, DType::F32, 5, k);
-            assert!(packed
-                .dispatch(&mut enc, &mut registry, &device, &wrong_group, &actual)
-                .is_err());
-        }
-        let wrong = matrix(&device, DType::BF16, 5, n);
-        assert!(packed
-            .dispatch(&mut enc, &mut registry, &device, &x, &wrong)
-            .is_err());
-        let overlap = matrix(&device, DType::F32, 5, width.max(n));
-        let view = |cols| {
-            overlap
-                .slice_view(0, 5 * cols)
-                .with_shape(vec![5, cols])
-                .unwrap()
-        };
-        assert!(packed
-            .dispatch(&mut enc, &mut registry, &device, &view(width), &view(n))
-            .is_err());
         drop(enc);
         w.as_mut_slice::<bf16>().unwrap()[n * k - 1] = bf16::from_bits(0x3f81);
         assert!(DeepSeek41DraftWeights::try_pack(&mut registry, &device, &w)
             .unwrap()
             .is_none());
     }
-    // KV and FC are single-fold projections. Q-A cannot be transposed.
-    for (n, k) in [(512, 5120), (5120, 15360), (5120, 1280)] {
+    // KV remains dense. FC and Q-A cannot be transposed.
+    for (n, k) in [(512, 5120), (15360, 5120), (5120, 1280)] {
         let unsupported = matrix(&device, DType::BF16, n, k);
         assert!(DeepSeek41DraftWeights::try_pack(&mut registry, &device, &unsupported).is_err());
     }
@@ -277,12 +285,16 @@ fn packed_draft_five_matches_decoded_wide_bits_and_rejects_inexact_banks() {
         .alloc_buffer(4, DType::BF16, vec![5120, 8192])
         .unwrap();
     assert!(DeepSeek41DraftWeights::try_pack(&mut registry, &device, &short).is_err());
-    assert!(
-        registry
-            .pipeline_identity("deepseek41_served_qmv_draft_five")
-            .unwrap()
-            .precise_fp32_math
-    );
+    for name in [
+        "deepseek41_served_qmv_draft_five",
+        "deepseek41_served_qmv_fc_mx_two",
+        "deepseek41_served_qmv_fc_mx_three",
+        "deepseek41_served_qmv_fc_mx_four",
+        "deepseek41_served_qmv_fc_mx_five",
+        "deepseek41_served_qmv_fc_mx_six",
+    ] {
+        assert!(registry.pipeline_identity(name).unwrap().precise_fp32_math);
+    }
 }
 
 #[test]

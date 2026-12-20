@@ -169,9 +169,53 @@ kernel void deepseek41_served_hc_decode_dot(
     served_decode_dot(p, x, w, mix, tile, tid, sg, lane, sums);
 }
 
+// Specialize the stream stride without changing the two SIMD folds. For
+// paired controls both columns consume the same stream and RMS energy.
+template<uint Width, uint Columns>
+inline void served_decode_fixed(constant ServedHcTile &p, device const float *x,
+                                device const float *w, device float *mix,
+                                uint2 tile, uint tid, uint sg, uint lane,
+                                threadgroup float *sums) {
+    constexpr uint groups = 5120 / (32 * Width);
+    const uint col = tile.x * Columns;
+    for (uint t = tid; t < groups * 32; t += 640) {
+        float dot[Columns] = {};
+        float energy = 0;
+        #pragma clang loop unroll(full)
+        for (uint stream = 0; stream < 4; ++stream) {
+            const uint first = stream * 5120 + t * Width;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < Width; ++j) {
+                const float u = x[tile.y * 20480 + first + j];
+                energy = fma(u, u, energy);
+                for (uint c = 0; c < Columns; ++c)
+                    dot[c] = fma(u, w[(col + c) * 20480 + first + j], dot[c]);
+            }
+        }
+        const float sq = simd_sum(energy);
+        if (lane == 0) sums[Columns * groups + t / 32] = sq;
+        for (uint c = 0; c < Columns; ++c) {
+            const float partial = simd_sum(dot[c]);
+            if (lane == 0) sums[c * groups + t / 32] = partial;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < Columns) {
+        float dot = lane < groups ? sums[sg * groups + lane] : 0.f;
+        float sq = lane < groups ? sums[Columns * groups + lane] : 0.f;
+        if (lane + 32 < groups) {
+            dot += sums[sg * groups + lane + 32];
+            sq += sums[Columns * groups + lane + 32];
+        }
+        dot = simd_sum(dot);
+        const float inv = precise::rsqrt(simd_sum(sq) / 20480.f + p.epsilon);
+        if (lane == 0) mix[tile.y * 24 + col + sg] = dot * inv;
+    }
+}
+
 // The last group needs only the previous pre-mix, not any projection
 // from this launch. Preserve both BF16 boundaries and the RMS fold.
-template<bool FeedRouter>
+template<bool FeedRouter, uint Columns = 0>
 kernel void served_hc_decode_input(
         constant ServedHcTile &p [[buffer(0)]],
         device const float *x [[buffer(1)]],
@@ -187,8 +231,17 @@ kernel void served_hc_decode_input(
         uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float2 sums[40];
-    if (tile.x < 24) {
-        served_decode_dot(p, x, w, mix, tile, tid, sg, lane, sums);
+    threadgroup float partials[40 * (Columns + 1)];
+    if constexpr (Columns == 0) {
+        if (tile.x < 24) {
+            served_decode_dot(p, x, w, mix, tile, tid, sg, lane, sums);
+            return;
+        }
+    } else if (tile.x < 24 / Columns) {
+        if (p.width == 8)
+            served_decode_fixed<8, Columns>(p, x, w, mix, tile, tid, sg, lane, partials);
+        else
+            served_decode_fixed<4, Columns>(p, x, w, mix, tile, tid, sg, lane, partials);
         return;
     }
     // The singleton's sole collapse group resets the counter. The router
@@ -234,6 +287,10 @@ kernel void served_hc_decode_input(
 }
 template [[host_name("deepseek41_served_hc_decode_input")]]
 kernel decltype(served_hc_decode_input<false>) served_hc_decode_input<false>;
+template [[host_name("deepseek41_served_hc_decode_fixed")]]
+kernel decltype(served_hc_decode_input<false, 1>) served_hc_decode_input<false, 1>;
+template [[host_name("deepseek41_served_hc_decode_pair")]]
+kernel decltype(served_hc_decode_input<false, 2>) served_hc_decode_input<false, 2>;
 template [[host_name("deepseek41_served_hc_decode_router")]]
 kernel decltype(served_hc_decode_input<true>) served_hc_decode_input<true>;
 

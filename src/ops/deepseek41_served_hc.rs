@@ -14,6 +14,8 @@ pub const DEEPSEEK41_SERVED_HC_KERNELS: [&str; 4] = [
     "deepseek41_served_hc_expand",
 ];
 const DECODE_DOT: &str = "deepseek41_served_hc_decode_dot";
+const DECODE_FIXED: &str = "deepseek41_served_hc_decode_fixed";
+const DECODE_PAIR: &str = "deepseek41_served_hc_decode_pair";
 const DECODE_INPUT: &str = "deepseek41_served_hc_decode_input";
 pub(super) const DECODE_ROUTER: &str = "deepseek41_served_hc_decode_router";
 const DECODE_SPLIT: &str = "deepseek41_served_hc_decode_split";
@@ -26,6 +28,7 @@ pub fn register(registry: &mut KernelRegistry) {
         DEEPSEEK41_SERVED_HC_KERNELS
             .into_iter()
             .chain([DECODE_DOT, DECODE_INPUT, DECODE_ROUTER, DECODE_SPLIT])
+            .chain([DECODE_FIXED, DECODE_PAIR])
             .chain([BF16_DOT, BF16_PRE, BF16_POST])
     {
         registry.register_source(
@@ -159,11 +162,18 @@ pub fn dispatch_served_hc_decode_input(
     ffn: bool,
 ) -> Result<()> {
     let (rows, width) = decode_geometry(x, epsilon)?;
+    // Two columns share stream reads at 2 and 4 rows. Keep one group
+    // per column for the other widths, plus one independent collapse.
+    let (name, groups) = match rows {
+        2 | 4 if device.name() == "Apple M5 Ultra" => (DECODE_PAIR, 13),
+        3 | 5 | 6 if device.name() == "Apple M5 Ultra" => (DECODE_FIXED, 25),
+        _ => (DECODE_INPUT, 25),
+    };
     let kernel = prepare(
         encoder,
         registry,
         device,
-        DECODE_INPUT,
+        name,
         640,
         4,
         [
@@ -187,7 +197,7 @@ pub fn dispatch_served_hc_decode_input(
             (5, KernelArg::Buffer(norm)),
             (6, KernelArg::Buffer(output)),
         ],
-        MTLSize::new(25, rows as u64, 1),
+        MTLSize::new(groups, rows as u64, 1),
         MTLSize::new(640, 1, 1),
     );
     encoder.memory_barrier();
