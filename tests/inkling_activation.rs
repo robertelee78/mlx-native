@@ -206,6 +206,42 @@ fn edge_rows(nv: bool) -> Vec<f32> {
 }
 
 #[test]
+fn direct_w13_keeps_the_selected_signed_reconstruction() {
+    let d = MlxDevice::new().unwrap();
+    let mut r = KernelRegistry::new();
+    let mut run = |row: &[f32]| {
+        let mut c = Case::new(&d, row, 2304, true, false);
+        c.status.as_mut_slice::<u32>().unwrap()[0] = 0x40;
+        c.codes = buf(&d, DType::F32, &[1, 2304]);
+        let mut e = d.command_encoder().unwrap();
+        c.dispatch(&mut e, &mut r, &d, Batch::new(1, &[1]).unwrap());
+        e.commit_and_wait().unwrap();
+        origin(&r, "inkling_activation_reconstruct");
+        if row.iter().any(|x| !x.is_finite()) {
+            exact("status", c.status.as_slice::<u32>().unwrap(), &[0x41]);
+            exact("cleared", c.codes.as_slice::<u32>().unwrap(), &[0; 2304]);
+            exact("scales", c.scales.as_slice::<u8>().unwrap(), &[0; 144]);
+            exact("outer", c.outer.unwrap().as_slice::<u32>().unwrap(), &[0]);
+            return;
+        }
+        let want = reference(row, 2304, true);
+        exact("status", c.status.as_slice::<u32>().unwrap(), &[0x40]);
+        exact("selected", c.codes.as_slice().unwrap(), &want.values);
+        exact("scales", c.scales.as_slice().unwrap(), &want.scales);
+        exact("outer", c.outer.unwrap().as_slice().unwrap(), &want.outer);
+    };
+    let mut row = vec![0.; 2304];
+    for block in edge_rows(true).chunks_exact(16) {
+        row[2288..].copy_from_slice(block);
+        run(&row);
+    }
+    let mut mixed = samples(2304, 1, &[1]);
+    run(&mixed);
+    mixed[1201] = f32::NAN;
+    run(&mixed);
+}
+
+#[test]
 fn isolated_rounding_decisions_and_full_width_planes() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
@@ -323,6 +359,35 @@ fn slotted_swiglu_matches_materialized_bf16_before_packing() {
             .unwrap();
         e.commit_and_wait().unwrap();
         origin(&r, "inkling_activation_swiglu_nvfp4");
+        if stride == 1 {
+            let materialized: Vec<_> = split
+                .input
+                .as_slice::<bf16>()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_f32())
+                .collect();
+            let want = reference(&materialized, 1152, true);
+            let mut direct = Case::new(&d, &x, 1152, true, false);
+            direct.codes = buf(&d, DType::F32, &[8, 1152]);
+            let mut e = d.command_encoder().unwrap();
+            b.dispatch_swiglu_nvfp4(&mut e, &mut r, &d, &w13, direct.planes(), &direct.status)
+                .unwrap();
+            e.commit_and_wait().unwrap();
+            origin(&r, "inkling_activation_direct_swiglu");
+            exact("status", direct.status.as_slice::<u32>().unwrap(), &[0]);
+            exact(
+                "slotted reconstruction",
+                direct.codes.as_slice().unwrap(),
+                &want.values,
+            );
+            exact("scales", direct.scales.as_slice().unwrap(), &want.scales);
+            exact(
+                "outer",
+                direct.outer.unwrap().as_slice().unwrap(),
+                &want.outer,
+            );
+        }
         for c in [&split, &fused] {
             exact(
                 "status",

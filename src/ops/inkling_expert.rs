@@ -28,6 +28,7 @@ const MX_MM: &str = "inkling_expert_mxfp8_mm";
 const NV_ORDERED_MV: &str = "inkling_expert_nvfp4_ordered_mv";
 const NV_ROW8: &str = "inkling_expert_nvfp4_row8";
 const PANEL_ROW8: &str = "inkling_expert_panel_row8";
+const RECONSTRUCTED: &str = "inkling_expert_reconstructed";
 const PANEL_ROWS8: &str = "inkling_expert_panel_rows8";
 const PANEL_MIXED: &str = "inkling_expert_panel_mixed";
 const PANEL_GROUPED: &str = "inkling_expert_panel_packed";
@@ -58,6 +59,7 @@ pub(crate) const KERNELS: &[&str] = &[
     NV_ORDERED_MV,
     NV_ROW8,
     PANEL_ROW8,
+    RECONSTRUCTED,
     PANEL_ROWS8,
     PANEL_MIXED,
     PANEL_GROUPED,
@@ -92,6 +94,8 @@ pub(crate) const TENSOR_SOURCE: &str = concat!(
 /// U8 `[A,K]`, U8 `[A,K/32]`, no outer. A=R for broadcast, R*S for W2.
 #[derive(Clone, Copy)]
 pub struct Activation<'a> {
+    /// Packed codes, or F32 `[A,K]` values from the matching NVFP4 producer
+    /// for one ordered top-eight W13Split or W2 panel projection.
     pub codes: &'a MlxBuffer,
     pub scales: &'a MlxBuffer,
     pub outer: Option<&'a MlxBuffer>,
@@ -347,8 +351,9 @@ fn encode_part(
         let groups = 8.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(groups);
         groups
-    } else if matches!(name, NV_ROW8 | PANEL_ROW8 | PANEL_ROWS8) {
-        let groups = 4.min(pipeline.max_total_threads_per_threadgroup() / 32);
+    } else if matches!(name, NV_ROW8 | PANEL_ROW8 | PANEL_ROWS8 | RECONSTRUCTED) {
+        let preferred = if name == RECONSTRUCTED { 2 } else { 4 };
+        let groups = preferred.min(pipeline.max_total_threads_per_threadgroup() / 32);
         grid.width = grid.width.div_ceil(8 * groups);
         groups
     } else if matches!(name, NV_ORDERED_MV | NV_ORDERED_MM | PANEL_MIXED) {
@@ -661,7 +666,8 @@ impl Batch {
         };
         let nv = matches!(bank, Packed::Nvfp4 { .. });
         let (_, width) = matrix(activation.codes)?;
-        let k = if nv { width * 2 } else { width };
+        let direct = activation.codes.dtype() == DType::F32;
+        let k = if nv && !direct { width * 2 } else { width };
         let (_, n) = matrix(out)?;
         let slotted = matches!(projection, Projection::W2(_));
         let expected = match projection {
@@ -726,7 +732,13 @@ impl Batch {
         } else {
             (None, None)
         };
+        if direct && !(nv && panel && rows == 1 && grouped.is_none()) {
+            return Err(invalid(
+                "reconstructed input requires one live ordered NVFP4 panel projection",
+            ));
+        }
         let name = match (ordered, nv, rows == 1) {
+            (true, true, true) if direct => RECONSTRUCTED,
             (true, false, _) if panel => MX_PANEL_ROWS,
             (true, true, true) if panel => PANEL_ROW8,
             // Packed joint decode and short prompt tails have no padded hits.
@@ -755,8 +767,9 @@ impl Batch {
             (true, false, true) => MX_ORDERED_MV,
             (true, false, false) => MX_ORDERED_MM,
         };
+        let ty = if direct { DType::F32 } else { DType::U8 };
         let mut args = [
-            Some(arg(activation.codes, DType::U8, &[a, width], false)?),
+            Some(arg(activation.codes, ty, &[a, width], false)?),
             Some(arg(
                 activation.scales,
                 DType::U8,

@@ -13,10 +13,14 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use metal::MTLSize;
 
 const NV: &str = "inkling_activation_nvfp4";
+const RECONSTRUCT: &str = "inkling_activation_reconstruct";
+const DIRECT_SWIGLU: &str = "inkling_activation_direct_swiglu";
 const SWIGLU_NV: &str = "inkling_activation_swiglu_nvfp4";
 const MX: &str = "inkling_activation_mxfp8";
 pub(crate) const KERNELS: &[&str] = &[
     NV,
+    RECONSTRUCT,
+    DIRECT_SWIGLU,
     MX,
     SWIGLU_NV,
     "inkling_activation_nvfp4_control",
@@ -32,6 +36,8 @@ pub(crate) const SOURCE: &str = concat!(
 #[derive(Clone, Copy)]
 pub struct Planes<'a> {
     /// U8 `[R,K/2]` for NVFP4 (even low, odd high), `[R,K]` for MXFP8.
+    /// For a single NVFP4 token, F32 `[1,2304]` (W13) or `[8,1152]`
+    /// (fused SwiGLU) instead stores the selected signed values in K order.
     pub codes: &'a MlxBuffer,
     /// U8 `[R,K/16]` E4M3 for NVFP4 or `[R,K/32]` UE8M0 for MXFP8.
     pub scales: &'a MlxBuffer,
@@ -192,7 +198,14 @@ impl Batch {
             valid: self.valid.map(|n| n * slots),
         };
         let rows = p.rows as usize;
-        let (name, code_width, group, threads, grid) = if out.outer.is_some() {
+        let direct = out.codes.dtype() == DType::F32;
+        let (name, code_width, group, threads, grid) = if direct {
+            if out.outer.is_none() || self.tokens != 1 || (!swiglu && width != 2304) {
+                return Err(invalid("reconstruction requires a live NVFP4 singleton"));
+            }
+            let name = if swiglu { DIRECT_SWIGLU } else { RECONSTRUCT };
+            (name, width, 16, 256, MTLSize::new(rows as u64, 1, 1))
+        } else if out.outer.is_some() {
             let name = if swiglu { SWIGLU_NV } else { NV };
             (name, width / 2, 16, 256, MTLSize::new(rows as u64, 1, 1))
         } else {
@@ -207,7 +220,8 @@ impl Batch {
         let mut ranges = [(0, 0); 5];
         let input_width = if swiglu { 2304 } else { width };
         ranges[0] = range(input, DType::BF16, &[rows, input_width], false, device)?;
-        ranges[1] = range(out.codes, DType::U8, &[rows, code_width], true, device)?;
+        let ty = if direct { DType::F32 } else { DType::U8 };
+        ranges[1] = range(out.codes, ty, &[rows, code_width], true, device)?;
         ranges[2] = range(out.scales, DType::U8, &[rows, width / group], true, device)?;
         ranges[3] = range(status, DType::U32, &[1], true, device)?;
         let count = if let Some(outer) = out.outer {
