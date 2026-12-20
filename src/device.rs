@@ -403,6 +403,15 @@ impl MlxDevice {
         self.residency_set.is_some()
     }
 
+    /// Commit staged residency changes and ask Metal to prepare them now.
+    ///
+    /// Returns true if a request was issued, not a guarantee of residency.
+    /// A clean or disabled set is a no-op. Command submission still flushes
+    /// any changes made after this call, including by another device clone.
+    pub fn prepare_pending_residency(&self) -> bool {
+        self.residency_set().is_some_and(ResidencySet::prepare_pending)
+    }
+
     /// Human-readable name of the GPU (e.g. "Apple M2 Max").
     pub fn name(&self) -> String {
         self.device.name().to_string()

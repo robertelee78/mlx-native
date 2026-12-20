@@ -238,6 +238,8 @@ fn no_residency_env_skips_registration() {
         })
         .collect();
 
+    assert!(!device.prepare_pending_residency());
+    assert_eq!(residency_commit_call_count_for_test(), 0);
     assert_eq!(
         residency_allocation_count_for_test(),
         0,
@@ -246,6 +248,31 @@ fn no_residency_env_skips_registration() {
 
     std::env::remove_var("HF2Q_NO_RESIDENCY");
     reset_residency_env_cache_for_test();
+}
+
+#[test]
+fn early_preparation_shares_dirty_state_but_does_not_consume_later_changes() {
+    let _guard = TEST_LOCK.lock().expect("test lock");
+    let Some(device) = active_residency_device() else {
+        return;
+    };
+    let other = device.clone();
+    assert!(!device.prepare_pending_residency());
+    let a = device.alloc_buffer(512, DType::F32, vec![128]).unwrap();
+    let b = other.alloc_buffer(512, DType::F32, vec![128]).unwrap();
+    assert!(other.prepare_pending_residency());
+    assert!(!device.prepare_pending_residency());
+    device.command_encoder().unwrap().commit_and_wait().unwrap();
+    assert_eq!(residency_commit_call_count_for_test(), 1);
+
+    drop(a);
+    other.command_encoder().unwrap().commit_and_wait().unwrap();
+    assert_eq!(residency_commit_call_count_for_test(), 2);
+    assert!(!device.prepare_pending_residency());
+    drop(b);
+    assert!(device.prepare_pending_residency());
+    assert_eq!(residency_commit_call_count_for_test(), 3);
+    assert_eq!(residency_allocation_count_for_test(), 0);
 }
 
 #[test]

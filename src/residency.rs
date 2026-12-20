@@ -288,6 +288,14 @@ impl ResidencySet {
     ///
     /// Returns whether a commit was actually issued (useful for tests).
     pub(crate) fn flush_pending(&self) -> bool {
+        self.flush_changes(false)
+    }
+
+    pub(crate) fn prepare_pending(&self) -> bool {
+        self.flush_changes(true)
+    }
+
+    fn flush_changes(&self, prepare: bool) -> bool {
         let mut committed = false;
         self.with_active_set(|set, pending| {
             // swap-to-false: only the first concurrent flusher actually
@@ -298,6 +306,9 @@ impl ResidencySet {
             if pending.swap(false, Ordering::AcqRel) {
                 unsafe {
                     let _: () = msg_send![set, commit];
+                    if prepare {
+                        let _: () = msg_send![set, requestResidency];
+                    }
                 }
                 TEST_COMMIT_CALL_COUNT.fetch_add(1, Ordering::AcqRel);
                 committed = true;
