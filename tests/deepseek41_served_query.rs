@@ -104,25 +104,36 @@ fn check_rows(
         )
         .is_err());
     }
-    if rows > 1 {
-        assert!(query::dispatch_ordered(
+    let other = if rows == 1 { 2 } else { 1 };
+    let wrong_phases = alloc(DType::F32, &[other, 64]);
+    let wrong_query = alloc(DType::BF16, &[1, rows, 32, 1024]);
+    q.as_mut_slice::<u16>().unwrap().fill(0x7fc1);
+    for (phase, dst) in [(&wrong_phases, &q), (&phases, &wrong_query)] {
+        assert!(query::project_after_index(
             &mut encoder,
             registry,
             device,
-            &x,
-            query::QueryWeights { ..weights },
-            &phases,
-            eps,
-            &raw,
             &qr,
-            &q,
-            &win,
-            &fault,
-            true,
+            phase,
+            weights.qb,
+            dst,
+        )
+        .is_err());
+    }
+    if rows == 6 {
+        assert!(query::project_after_index(
+            &mut encoder,
+            registry,
+            device,
+            &alloc(DType::F32, &[7, 1280]),
+            &alloc(DType::F32, &[7, 64]),
+            weights.qb,
+            &alloc(DType::BF16, &[1, 7, 64, 512]),
         )
         .is_err());
     }
     encoder.commit_and_wait().unwrap();
+    assert!(q.as_slice::<u16>().unwrap().iter().all(|&v| v == 0x7fc1));
     let layout = DeepSeek41ActivationQuantLayout::new(
         DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32,
         rows,
@@ -192,9 +203,6 @@ fn check_rows(
         .unwrap();
         enc.commit_and_wait().unwrap();
         for split in [false, true] {
-            if split && rows != 1 {
-                continue;
-            }
             let mut enc = device.command_encoder().unwrap();
             fault.as_mut_slice::<u32>().unwrap()[0] = 2;
             win.as_mut_slice::<u16>().unwrap().fill(0xa3a3);
@@ -220,9 +228,12 @@ fn check_rows(
             )
             .unwrap();
             if split {
-                enc.commit_and_wait().unwrap();
-                assert!(q.as_slice::<u16>().unwrap().iter().all(|&v| v == 0x7fc1));
-                enc = device.command_encoder().unwrap();
+                // Also exercise the clean retry in a single command buffer.
+                if case != 17 {
+                    enc.commit_and_wait().unwrap();
+                    assert!(q.as_slice::<u16>().unwrap().iter().all(|&v| v == 0x7fc1));
+                    enc = device.command_encoder().unwrap();
+                }
                 query::project_after_index(
                     &mut enc, registry, device, &qr, &phases, weights.qb, &q,
                 )
