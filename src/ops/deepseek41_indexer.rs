@@ -426,6 +426,60 @@ enum Selection<'a> {
     Banks(&'a MlxBuffer),
     Radix,
     Publish(&'a MlxBuffer),
+    LongPublish(&'a MlxBuffer, &'a MlxBuffer),
+}
+
+/// Long served decode, one batch with one to six rows. Only ratio-one
+/// producers publishing 2,048 eight-key blocks use this selection schedule.
+pub fn supports_deepseek41_long_publish(device: &MlxDevice, p: &DeepSeek41IndexerParams) -> bool {
+    p.batch == 1
+        && (1..=6).contains(&p.query_len)
+        && p.ratio == 1
+        && (131_073..=1_048_576).contains(&p.kv_len)
+        && device.name() == "Apple M5 Ultra"
+}
+
+/// Score once and publish both ordered lists on the long served path.
+/// `output` is I32 [1, rows, 512] with the direct offset. `blocks` is I32
+/// [1, rows, 2048] with unshifted octet IDs. Reuses the ordinary served
+/// top-k workspace; all buffers must be disjoint. Scores remain live.
+/// Order inputs and destinations before calling. Includes a final barrier.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_long_publish(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    topk_scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    blocks: &MlxBuffer,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    if !supports_deepseek41_long_publish(device, params) {
+        return Err(MlxError::InvalidArgument(
+            "unsupported long index publication geometry".into(),
+        ));
+    }
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        Selection::LongPublish(topk_scratch, blocks),
+        output,
+        DEEPSEEK41_INDEXER_TOP_K,
+        0,
+        params,
+        DEEPSEEK41_SERVED_INDEX_DECODE,
+    )?;
+    encoder.memory_barrier();
+    Ok(())
 }
 
 /// One octet per register, nine registers per lane. Shorter prefixes
@@ -571,7 +625,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             MlxError::InvalidArgument("deepseek41_indexer: top-k row stride overflows".into())
         })?;
     let topk_scratch = match selection {
-        Selection::Banks(buffer) => Some(buffer),
+        Selection::Banks(buffer) | Selection::LongPublish(buffer, _) => Some(buffer),
         _ => None,
     };
     if let Some(banks) = topk_scratch {
@@ -599,17 +653,20 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         query_tiles::physical_range(scratch)?,
         query_tiles::physical_range(output)?,
         (0, 0),
+        (0, 0),
     ];
-    if let Selection::Banks(buffer) | Selection::Publish(buffer) = selection {
-        if matches!(selection, Selection::Publish(_)) {
-            validate_buffer(buffer, "blocks", DType::I32, &[1, 1, 2048])?;
-            query_tiles::validate_writable(buffer.is_file_backed(), buffer.is_cpu_writable())?;
-        }
-        ranges[5] = query_tiles::physical_range(buffer)?;
-        query_tiles::no_alias(&ranges)?;
-    } else {
-        query_tiles::no_alias(&ranges[..5])?;
+    let mut used = 5;
+    if let Some(banks) = topk_scratch {
+        ranges[used] = query_tiles::physical_range(banks)?;
+        used += 1;
     }
+    if let Selection::Publish(blocks) | Selection::LongPublish(_, blocks) = selection {
+        validate_buffer(blocks, "blocks", DType::I32, &[1, queries, 2048])?;
+        query_tiles::validate_writable(blocks.is_file_backed(), blocks.is_cpu_writable())?;
+        ranges[used] = query_tiles::physical_range(blocks)?;
+        used += 1;
+    }
+    query_tiles::no_alias(&ranges[..used])?;
 
     let metal = device.metal_device();
     let served = matches!(
@@ -769,6 +826,10 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             scratch,
             topk_scratch,
             output,
+            match selection {
+                Selection::LongPublish(_, blocks) => Some(blocks),
+                _ => None,
+            },
             [output_layout.row_stride, output_layout.column_offset],
             params,
         );

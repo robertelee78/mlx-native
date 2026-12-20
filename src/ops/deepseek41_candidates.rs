@@ -29,6 +29,11 @@ const CHUNK_32K: &str = "deepseek41_served_chunk_32k";
 const MERGE_4: &str = "deepseek41_served_merge_4";
 const MERGE_8: &str = "deepseek41_served_merge_8";
 const MERGE_16: &str = "deepseek41_served_merge_16";
+const PUBLISH_CHUNK: &str = "deepseek41_publish_chunk_32k";
+const PEAK_SLAB: &str = "deepseek41_peak_slab";
+const PEAK_MERGE_4: &str = "deepseek41_peak_merge_4";
+const PEAK_MERGE_8: &str = "deepseek41_peak_merge_8";
+const PEAK_MERGE_16: &str = "deepseek41_peak_merge_16";
 const THREADS: u64 = 256;
 pub const DEEPSEEK41_CANDIDATE_KERNELS: [&str; 3] = [MAXIMA, SELECT, MASKED];
 
@@ -38,7 +43,17 @@ pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(REGISTER_5, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(REGISTER_16, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(PUBLISH_9, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
-    for name in [CHUNK_32K, MERGE_4, MERGE_8, MERGE_16] {
+    for name in [
+        CHUNK_32K,
+        MERGE_4,
+        MERGE_8,
+        MERGE_16,
+        PUBLISH_CHUNK,
+        PEAK_SLAB,
+        PEAK_MERGE_4,
+        PEAK_MERGE_8,
+        PEAK_MERGE_16,
+    ] {
         registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     }
     registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
@@ -281,6 +296,7 @@ pub(super) fn select_long(
     scores: &MlxBuffer,
     workspace: &MlxBuffer,
     output: &MlxBuffer,
+    candidates: Option<&MlxBuffer>,
     layout: [u32; 2],
     index: &DeepSeek41IndexerParams,
 ) -> Result<()> {
@@ -295,23 +311,44 @@ pub(super) fn select_long(
         capacity: index.top_k,
         offset: index.offset,
     };
-    let merge = match p.blocks {
-        5..=8 => MERGE_4,
-        9..=16 => MERGE_8,
-        17..=32 => MERGE_16,
+    let (merge, peaks) = match p.blocks {
+        5..=8 => (MERGE_4, PEAK_MERGE_4),
+        9..=16 => (MERGE_8, PEAK_MERGE_8),
+        17..=32 => (MERGE_16, PEAK_MERGE_16),
         _ => return Err(invalid("unsupported chunk count")),
     };
-    let chunks = pipeline(registry, device, CHUNK_32K)?.clone();
+    let mut lookup = |name| {
+        let ps = pipeline(registry, device, name)?;
+        if ps.max_total_threads_per_threadgroup() < 1024 {
+            return Err(invalid("unsupported register selection geometry"));
+        }
+        Ok(ps.clone())
+    };
+    let peak_pass = if let Some(blocks) = candidates {
+        // Bound all three disjoint regions before launching: direct lists,
+        // one rank per octet and one list per slab (including the ragged end).
+        let words = p.blocks * 512 + p.width.div_ceil(8) + p.blocks.div_ceil(4) * 2048;
+        if words as usize * p.queries as usize > workspace.element_count() {
+            return Err(invalid("short long-index publication workspace"));
+        }
+        Some((blocks, lookup(PEAK_SLAB)?, lookup(peaks)?))
+    } else {
+        None
+    };
+    let chunks = lookup(if candidates.is_some() {
+        PUBLISH_CHUNK
+    } else {
+        CHUNK_32K
+    })?;
     let finish = pipeline(registry, device, merge)?;
-    if chunks.max_total_threads_per_threadgroup() < 1024
-        || finish.max_total_threads_per_threadgroup() < 1024
-    {
-        return Err(invalid("unsupported register selection geometry"));
+    if finish.max_total_threads_per_threadgroup() < 1024 {
+        return Err(invalid("unsupported register merge geometry"));
     }
     let rows = u64::from(index.batch) * u64::from(p.queries);
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(vec![buffer_range(scores)], vec![buffer_range(workspace)]);
+        encoder
+            .set_pending_buffer_ranges(vec![buffer_range(scores)], vec![buffer_range(workspace)]);
     }
     encoder.encode_threadgroups_with_args(
         &chunks,
@@ -342,6 +379,41 @@ pub(super) fn select_long(
         MTLSize::new(rows, 1, 1),
         MTLSize::new(1024, 1, 1),
     );
+    if let Some((blocks, partial, publish)) = peak_pass {
+        encoder.memory_barrier();
+        if encoder.is_capturing() {
+            encoder.set_pending_buffer_ranges(
+                vec![buffer_range(workspace)],
+                vec![buffer_range(workspace)],
+            );
+        }
+        encoder.encode_threadgroups_with_args(
+            &partial,
+            &[
+                (0, KernelArg::Bytes(as_bytes(&p))),
+                (1, KernelArg::Buffer(workspace)),
+            ],
+            MTLSize::new(u64::from(p.blocks.div_ceil(4)), rows, 1),
+            MTLSize::new(1024, 1, 1),
+        );
+        encoder.memory_barrier();
+        if encoder.is_capturing() {
+            encoder.set_pending_buffer_ranges(
+                vec![buffer_range(workspace)],
+                vec![buffer_range(blocks)],
+            );
+        }
+        encoder.encode_threadgroups_with_args(
+            &publish,
+            &[
+                (0, KernelArg::Bytes(as_bytes(&p))),
+                (1, KernelArg::Buffer(workspace)),
+                (2, KernelArg::Buffer(blocks)),
+            ],
+            MTLSize::new(rows, 1, 1),
+            MTLSize::new(1024, 1, 1),
+        );
+    }
     Ok(())
 }
 

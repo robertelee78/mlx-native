@@ -242,6 +242,178 @@ fn million_positions_tied_cutoffs_and_pinned_negative_infinity() {
 }
 
 #[test]
+fn long_decode_matches_separate_direct_and_candidate_selection() {
+    use half::bf16;
+    use mlx_native::ops::deepseek41_indexer::{
+        deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_served,
+        dispatch_deepseek41_long_publish, supports_deepseek41_long_publish,
+    };
+    let device = MlxDevice::new().unwrap();
+    let mut reg = KernelRegistry::new();
+    for p in [
+        params(1, 3, 131072, 131069, 1),
+        params(1, 4, 1048577, 1048573, 1),
+        params(1, 7, 524288, 524281, 1),
+        params(1, 2, 524288, 524286, 2),
+        params(2, 1, 524288, 524287, 1),
+    ] {
+        assert!(!supports_deepseek41_long_publish(&device, &p));
+    }
+    if device.name() != "Apple M5 Ultra" {
+        return;
+    }
+    for (rows, width, end) in [
+        (1, 131073, 510),
+        (2, 131073, 131073),
+        (3, 262145, 262145),
+        (4, 524289, 524288),
+        (5, 1047809, 1047806),
+        (6, 1048576, 1048576),
+    ] {
+        let p = params(1, rows as u32, width as u32, (end - rows) as u32, 1);
+        assert!(supports_deepseek41_long_publish(&device, &p));
+        let bf = |shape: Vec<usize>| {
+            let mut b = device
+                .alloc_buffer(shape.iter().product::<usize>() * 2, DType::BF16, shape)
+                .unwrap();
+            b.as_mut_slice::<bf16>().unwrap().fill(bf16::ZERO);
+            b
+        };
+        let mut q = bf(vec![1, rows, 32, 128]);
+        let mut kv = bf(vec![1, width, 128]);
+        for row in q.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(32 * 128) {
+            row[0] = bf16::from_f32(1.0);
+        }
+        // Ties across slabs. Partial and complete terminal octets have no
+        // finite score; earlier slab ends must not get a spurious pin.
+        for (i, key) in kv
+            .as_mut_slice::<bf16>()
+            .unwrap()
+            .chunks_exact_mut(128)
+            .enumerate()
+        {
+            key[0] = if i + 16 >= end || i % 29 == 0 {
+                bf16::INFINITY
+            } else {
+                bf16::from_f32((i % 23) as f32)
+            };
+        }
+        let mut w = vec![1.0; rows * 32];
+        if rows > 1 {
+            w[0] = f32::NAN;
+        }
+        let weights = Guarded::scores(&device, [1, rows, 32], &w);
+        let make = |kind, n| Guarded::new(&device, kind, [1, rows, n]);
+        let scores = make(DType::F32, width);
+        let expected = make(DType::I32, K);
+        let reference = make(DType::I32, 2048);
+        let maxima = make(DType::F32, width.div_ceil(8));
+        let produced = make(DType::F32, width);
+        let direct = make(DType::I32, K);
+        let blocks = make(DType::I32, 2048);
+        let bank_words = deepseek41_indexer_topk_scratch_elements(1, 1, width).unwrap();
+        let workspace = make(DType::I32, bank_words);
+        let mut enc = device.command_encoder().unwrap();
+        let alias = workspace
+            .view
+            .slice_view(0, rows * 2048)
+            .with_shape(vec![1, rows, 2048])
+            .unwrap();
+        let short = make(DType::I32, bank_words - 1);
+        for (banks, mask) in [
+            (&workspace.view, &alias),
+            (&short.view, &blocks.view),
+            (&workspace.view, &direct.view),
+        ] {
+            assert!(dispatch_deepseek41_long_publish(
+                &mut enc,
+                &mut reg,
+                &device,
+                &q,
+                &kv,
+                &weights.view,
+                &scores.view,
+                banks,
+                &direct.view,
+                mask,
+                &p
+            )
+            .is_err());
+        }
+        dispatch_deepseek41_indexer_into_served(
+            &mut enc,
+            &mut reg,
+            &device,
+            &q,
+            &kv,
+            &weights.view,
+            &scores.view,
+            &workspace.view,
+            &expected.view,
+            K,
+            0,
+            &p,
+        )
+        .unwrap();
+        enc.memory_barrier();
+        let layout = DeepSeek41CandidateLayout::new(&p, 8, 2048).unwrap();
+        dispatch_deepseek41_candidates(
+            &mut enc,
+            &mut reg,
+            &device,
+            &scores.view,
+            &maxima.view,
+            &reference.view,
+            layout,
+        )
+        .unwrap();
+        enc.start_capture();
+        dispatch_deepseek41_long_publish(
+            &mut enc,
+            &mut reg,
+            &device,
+            &q,
+            &kv,
+            &weights.view,
+            &produced.view,
+            &workspace.view,
+            &direct.view,
+            &blocks.view,
+            &p,
+        )
+        .unwrap();
+        let mut nodes = enc.take_capture().unwrap();
+        nodes.retain(|n| !matches!(n, mlx_native::CapturedNode::Barrier));
+        mlx_native::ComputeGraph::from_nodes(nodes).encode_with_barriers(&mut enc);
+        enc.commit_and_wait().unwrap();
+        assert_eq!(produced.data(), scores.data(), "scores {width}");
+        assert_eq!(direct.data(), expected.data(), "direct {width}");
+        assert_eq!(blocks.data(), reference.data(), "octets {width}");
+        workspace.data();
+        let merge = match width {
+            ..=262144 => "deepseek41_peak_merge_4",
+            ..=524288 => "deepseek41_peak_merge_8",
+            _ => "deepseek41_peak_merge_16",
+        };
+        let origin = reg
+            .pipeline_identity("deepseek41_candidate_blocks_i32")
+            .unwrap()
+            .origin;
+        for kernel in [
+            "deepseek41_publish_chunk_32k",
+            "deepseek41_peak_slab",
+            merge,
+        ] {
+            assert_eq!(reg.pipeline_identity(kernel).unwrap().origin, origin);
+        }
+        if rows > 1 {
+            assert_eq!(blocks.data()[0], ((end - rows) / 8) as i32);
+            assert!(blocks.data()[1..2048].iter().all(|&x| x == -1));
+        }
+    }
+}
+
+#[test]
 fn invalid_geometry_extents_alias_and_output_offsets_rejected_before_encoding() {
     let p = params(1, 1, 1024, 1023, 1);
     for bad in [
