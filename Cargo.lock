@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "mlx-native"
-version = "0.29.39"
+version = "0.29.40"
 dependencies = [
  "block",
  "bytemuck",

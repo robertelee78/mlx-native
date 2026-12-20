@@ -2,6 +2,7 @@
 //! orders of the separate kernels; only their intermediate storage changes.
 
 use super::*;
+use crate::encoder::MemRange;
 
 /// Losslessly packed target projections and their F32 norm vectors.
 pub struct QueryWeights<'a> {
@@ -39,8 +40,8 @@ pub fn dispatch(
     )
 }
 
-/// Like [`dispatch`], but a singleton may leave `query` untouched. In that case
-/// call [`project_after_index`] with the same latent, phases, Q-B and output
+/// Like [`dispatch`], but `deferred` leaves `query` untouched for all 1..=6 rows.
+/// In that case call [`project_after_index`] with the same latent, phases, Q-B and output
 /// before using the query. The normalized latent and window are ready as usual.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_ordered(
@@ -64,9 +65,6 @@ pub fn dispatch_ordered(
     let &[rows @ 1..=6, 5120] = input.shape() else {
         return Err(error("expected one to six packed query rows"));
     };
-    if deferred && rows != 1 {
-        return Err(error("only a singleton may defer query projection"));
-    }
     let qa = weights.qa.packed();
     let kv = weights.kv.packed();
     let qb = weights.qb.packed();
@@ -99,10 +97,10 @@ pub fn dispatch_ordered(
     let pair = PAIR[rows - 1];
     let early = deferred || rows > 1;
     let heads = if early { EARLY_LATENT } else { HEADS_ONE };
-    let verify = (rows > 1).then(|| ROTATED_VERIFY[rows - 2]);
+    let verify = (rows > 1 && !deferred).then(|| Rotated::new(rows));
     for (name, threads) in [(pair, 640), (heads, 256)]
         .into_iter()
-        .chain(verify.map(|name| (name, 128)))
+        .chain(verify.as_ref().map(|p| (p.name, p.threads)))
     {
         let pass = registry.get_pipeline(name, metal)?;
         if pass.thread_execution_width() != 32 || pass.max_total_threads_per_threadgroup() < threads
@@ -166,29 +164,20 @@ pub fn dispatch_ordered(
         MTLSize::new(256, 1, 1),
     );
     encoder.memory_barrier();
-    if let Some(name) = verify {
-        encoder.set_op_kind(CapturedOpKind::Other);
-        if encoder.is_capturing() {
-            encoder.set_pending_buffer_ranges(vec![writes[1], reads[6], reads[3]], vec![writes[2]]);
-        }
-        let columns = if rows % 2 == 0 { 4 } else { 8 };
-        encoder.encode_threadgroups_with_args(
-            registry.get_pipeline(name, metal)?,
-            &[
-                (0, KernelArg::Buffer(latent)),
-                (1, KernelArg::Buffer(phases)),
-                (2, KernelArg::Buffer(qb)),
-                (3, KernelArg::Buffer(query)),
-            ],
-            MTLSize::new(32768 / columns, 1, 1),
-            MTLSize::new(128, 1, 1),
+    if let Some(p) = verify {
+        p.encode(
+            encoder,
+            registry.get_pipeline(p.name, metal)?,
+            [latent, phases, qb],
+            query,
+            [writes[1], reads[6], reads[3]],
+            writes[2],
         );
-        encoder.memory_barrier();
     }
     Ok(())
 }
 
-/// Complete an indexed singleton after selection. The caller orders
+/// Complete 1..=6 indexed rows after selection. The caller orders
 /// latent and phases before the index pass; the query is a separate output.
 pub fn project_after_index(
     encoder: &mut CommandEncoder,
@@ -199,35 +188,77 @@ pub fn project_after_index(
     weights: &DeepSeek41DecodeWeights,
     query: &MlxBuffer,
 ) -> Result<()> {
+    let &[rows @ 1..=6, 1280] = latent.shape() else {
+        return Err(error("expected one to six delayed query rows"));
+    };
     let bank = weights.packed();
     let reads = [
-        validate(latent, DType::F32, &[1, 1280], false)?,
-        validate(phases, DType::F32, &[1, 64], false)?,
+        validate(latent, DType::F32, &[rows, 1280], false)?,
+        validate(phases, DType::F32, &[rows, 64], false)?,
         validate(bank, DType::U8, &[32768, 1280 / 32 * 33], false)?,
     ];
-    let dst = validate(query, DType::BF16, &[1, 1, 64, 512], true)?;
+    let dst = validate(query, DType::BF16, &[1, rows, 64, 512], true)?;
     if reads.iter().any(|&(a, b)| a < dst.1 && dst.0 < b) {
         return Err(error("overlapping delayed query"));
     }
-    let pass = registry.get_pipeline(ROTATED_QUERY, device.metal_device())?;
-    if pass.thread_execution_width() != 32 || pass.max_total_threads_per_threadgroup() < 256 {
+    let p = Rotated::new(rows);
+    let pass = registry.get_pipeline(p.name, device.metal_device())?;
+    if pass.thread_execution_width() != 32 || pass.max_total_threads_per_threadgroup() < p.threads {
         return Err(error("unsupported query threadgroup geometry"));
     }
-    encoder.set_op_kind(CapturedOpKind::Other);
-    if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(reads.to_vec(), vec![dst]);
-    }
-    encoder.encode_threadgroups_with_args(
-        pass,
-        &[
-            (0, KernelArg::Buffer(latent)),
-            (1, KernelArg::Buffer(phases)),
-            (2, KernelArg::Buffer(bank)),
-            (3, KernelArg::Buffer(query)),
-        ],
-        MTLSize::new(2048, 1, 1),
-        MTLSize::new(256, 1, 1),
-    );
-    encoder.memory_barrier();
+    p.encode(encoder, pass, [latent, phases, bank], query, reads, dst);
     Ok(())
+}
+
+// The index pass changes when Q-B runs, never its row specialization or bindings.
+struct Rotated {
+    name: &'static str,
+    groups: u64,
+    threads: u64,
+}
+
+impl Rotated {
+    fn new(rows: usize) -> Self {
+        if rows == 1 {
+            Self {
+                name: ROTATED_QUERY,
+                groups: 2048,
+                threads: 256,
+            }
+        } else {
+            let columns = if rows % 2 == 0 { 4 } else { 8 };
+            Self {
+                name: ROTATED_VERIFY[rows - 2],
+                groups: 32768 / columns,
+                threads: 128,
+            }
+        }
+    }
+
+    fn encode(
+        &self,
+        encoder: &mut CommandEncoder,
+        pass: &metal::ComputePipelineState,
+        [latent, phases, bank]: [&MlxBuffer; 3],
+        query: &MlxBuffer,
+        reads: [MemRange; 3],
+        dst: MemRange,
+    ) {
+        encoder.set_op_kind(CapturedOpKind::Other);
+        if encoder.is_capturing() {
+            encoder.set_pending_buffer_ranges(reads.to_vec(), vec![dst]);
+        }
+        encoder.encode_threadgroups_with_args(
+            pass,
+            &[
+                (0, KernelArg::Buffer(latent)),
+                (1, KernelArg::Buffer(phases)),
+                (2, KernelArg::Buffer(bank)),
+                (3, KernelArg::Buffer(query)),
+            ],
+            MTLSize::new(self.groups, 1, 1),
+            MTLSize::new(self.threads, 1, 1),
+        );
+        encoder.memory_barrier();
+    }
 }
