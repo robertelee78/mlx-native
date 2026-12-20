@@ -167,7 +167,14 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
 fn packed_draft_five_matches_decoded_wide_bits_and_rejects_inexact_banks() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    for (n, k, width) in [(32768, 1280, 1280), (8192, 4096, 32768), (5120, 8192, 8192)] {
+    for (n, k, width) in [
+        (1280, 5120, 5120),
+        (32768, 1280, 1280),
+        (8192, 4096, 32768),
+        (5120, 8192, 8192),
+        (2304, 5120, 5120),
+        (5120, 2304, 2304),
+    ] {
         let mut w = matrix(&device, DType::BF16, n, k);
         let data = w.as_mut_slice::<bf16>().unwrap();
         fill_weights(data, k, bf16::from_f32);
@@ -261,8 +268,11 @@ fn packed_draft_five_matches_decoded_wide_bits_and_rejects_inexact_banks() {
             .unwrap()
             .is_none());
     }
-    let qa = matrix(&device, DType::BF16, 1280, 5120);
-    assert!(DeepSeek41DraftWeights::try_pack(&mut registry, &device, &qa).is_err());
+    // KV and FC are single-fold projections. Q-A cannot be transposed.
+    for (n, k) in [(512, 5120), (5120, 15360), (5120, 1280)] {
+        let unsupported = matrix(&device, DType::BF16, n, k);
+        assert!(DeepSeek41DraftWeights::try_pack(&mut registry, &device, &unsupported).is_err());
+    }
     let short = device
         .alloc_buffer(4, DType::BF16, vec![5120, 8192])
         .unwrap();

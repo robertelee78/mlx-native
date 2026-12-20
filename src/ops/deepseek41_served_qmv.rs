@@ -64,7 +64,7 @@ pub fn dispatch_deepseek41_served_qmv(
 }
 
 impl DeepSeek41DraftWeights {
-    /// Five-row DSpark Q-B, grouped O-A or O-B with the decoded wide QMV
+    /// Five-row DSpark Q-A/B, grouped O-A, O-B or shared FFN with the decoded wide QMV
     /// fold. F32 in, BF16-rounded F32 out. Includes the output barrier.
     pub fn dispatch(
         &self,
@@ -101,9 +101,12 @@ fn dispatch(
         return Err(error("expected input matrix"));
     };
     let (k, n) = match (draft, m, width, weight.shape()) {
-        (true, 5, 1280, [32768, bytes]) if *bytes == 1280 / 32 * 33 => (1280, 32768),
+        (true, 5, k, [n, bytes])
+            if DeepSeek41DraftWeights::ungrouped_wide(*n, k) && *bytes == k / 32 * 33 =>
+        {
+            (k, *n)
+        }
         (true, 5, 32768, [8192, bytes]) if *bytes == 4096 / 32 * 33 => (4096, 8192),
-        (true, 5, 8192, [5120, bytes]) if *bytes == 8192 / 32 * 33 => (8192, 5120),
         (false, 1..=17, 32768, [8192, 4096] | [8, 1024, 4096]) if weight.dtype() == DType::BF16 => {
             (4096, 8192)
         }

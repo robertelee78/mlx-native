@@ -131,18 +131,26 @@ pub struct DeepSeek41DecodeWeights {
 pub struct DeepSeek41DraftWeights(DeepSeek41DecodeWeights);
 
 impl DeepSeek41DraftWeights {
-    /// Losslessly pack ready BF16 draft Q-B, grouped O-A or O-B. No dense
-    /// copy is made. `None` rejects the entire bank on any inexact value.
+    // [N, K] banks with the five-row wide fold and one input per row.
+    // Grouped O-A has a different input stride; FC and KV use the single fold.
+    pub(super) fn ungrouped_wide(n: usize, k: usize) -> bool {
+        matches!(
+            (n, k),
+            (1280 | 2304, 5120) | (32768, 1280) | (5120, 2304 | 8192)
+        )
+    }
+
+    /// Losslessly pack ready BF16 draft Q-A/B, grouped O-A, O-B or shared
+    /// gate/up/down. No dense copy. `None` rejects the entire inexact bank.
     pub fn try_pack(
         registry: &mut KernelRegistry,
         device: &MlxDevice,
         source: &MlxBuffer,
     ) -> Result<Option<Self>> {
         let (n, k) = match source.shape() {
-            [32768, 1280] => (32768, 1280),
+            &[n, k] if Self::ungrouped_wide(n, k) => (n, k),
             [8192, 4096] | [8, 1024, 4096] => (8192, 4096),
-            [5120, 8192] => (5120, 8192),
-            _ => return Err(error("expected draft Q-B, grouped O-A or O-B")),
+            _ => return Err(error("expected a wide draft projection")),
         };
         validate(source, DType::BF16, source.shape(), false)?;
         Ok(DeepSeek41DecodeWeights::pack(registry, device, source, n, k, None)?.map(Self))
