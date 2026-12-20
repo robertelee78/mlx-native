@@ -67,16 +67,33 @@ kernel void ds41_qmv_wide(
     const uint column = tile.x * 4 + tid / 16;
     if (column >= p.columns) return;
     const uint stripe = tid % 16;
-    w += column * p.packs;
-    const uint count = min(p.tile_rows, p.rows - tile.y * p.tile_rows);
+    constexpr bool packed_mx = sizeof(W) == 1;
+    if constexpr (!packed_mx) w += column * p.packs;
+    const uint count = packed_mx ? 5u : min(p.tile_rows, p.rows - tile.y * p.tile_rows);
     x += tile.y * p.tile_rows * p.stride;
     if (p.stride != p.packs) x += (column / 1024) * p.packs;
     out += tile.y * p.tile_rows * p.columns + column;
     float sums[5] = {};
     for (uint i = 8 * stripe; i < p.packs; i += 128) {
         float4 weights[8];
-        #pragma unroll
-        for (uint j = 0; j < 8; ++j) weights[j] = float4(w[i + j]);
+        if constexpr (packed_mx) {
+            // One aligned group of 32 E4M3 codes, scales after all columns.
+            // Restore before dot4, never scale a partial sum.
+            const uint base = column * p.packs + i;
+            const device uint4 *src = reinterpret_cast<const device uint4 *>(w) + base / 4;
+            const uint4 words[2] = {src[0], src[1]};
+            const uint scale = w[p.columns * p.packs * 4 + base / 8];
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+                const ushort4 raw = ushort4(as_type<uchar4>(words[j / 4][j % 4]));
+                const half4 small = as_type<half4>(((raw & ushort4(127)) << 7) |
+                                                   ((raw & ushort4(128)) << 8));
+                weights[j] = float4(small) * as_type<float>((scale + 8u) << 23);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j) weights[j] = float4(w[i + j]);
+        }
         #pragma unroll
         for (uint r = 0; r < 5; ++r) {
             if (r < count) {
@@ -115,6 +132,8 @@ template [[host_name("deepseek41_served_qmv_kv_six")]]
 kernel decltype(ds41_qmv_single<packed_bfloat4, 6>) ds41_qmv_single<packed_bfloat4, 6>;
 template [[host_name("deepseek41_served_qmv_single_f32")]]
 kernel decltype(ds41_qmv_single<packed_float4>) ds41_qmv_single<packed_float4>;
+template [[host_name("deepseek41_served_qmv_draft_five")]]
+kernel decltype(ds41_qmv_wide<uchar>) ds41_qmv_wide<uchar>;
 template [[host_name("deepseek41_served_qmv_wide_bf16")]]
 kernel decltype(ds41_qmv_wide<packed_bfloat4>) ds41_qmv_wide<packed_bfloat4>;
 template [[host_name("deepseek41_served_qmv_wide_f32")]]

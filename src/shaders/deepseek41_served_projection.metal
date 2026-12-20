@@ -45,13 +45,13 @@ inline void vector_head(device const packed_float4 *x, device const W *w,
 
 // The exact packed bank has 8 groups of 1024 columns and 8 heads per
 // group. Each lane fetches 16 channels at a time from the aligned bank;
-// input views still need only scalar alignment. Cover four to six rows
-// in two stripes. Only width six benefits from prefetching all columns.
+// input views still need only scalar alignment. One stripe covers up to
+// three rows. With two rows there is room to read four columns ahead.
 template<uint R, typename Out>
 inline void verify(device const packed_float4 *input, device const uint4 *bank,
                    device Out *out, uint2 tile, uint lane, uint sg, threadgroup float *parts) {
     constexpr uint stripe = R == 4 ? 2 : 3;
-    constexpr uint step = R == 6 ? 8 : 2;
+    constexpr uint step = R == 6 ? 8 : (R == 2 ? 4 : 2);
     constexpr uint stride = 4096 / 16;
     constexpr uint count = R * 8;
     const uint first = tile.y * 1024 + tile.x * 8;
@@ -185,6 +185,8 @@ kernel void ds41_projection_verify(
     uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float parts[8 * 6 * 8];
     switch (p.rows) {
+        case 2: ds41_oa::verify<2>(x, w, out, tile, lane, sg, parts); break;
+        case 3: ds41_oa::verify<3>(x, w, out, tile, lane, sg, parts); break;
         case 4: ds41_oa::verify<4>(x, w, out, tile, lane, sg, parts); break;
         case 5: ds41_oa::verify<5>(x, w, out, tile, lane, sg, parts); break;
         case 6: ds41_oa::verify<6>(x, w, out, tile, lane, sg, parts); break;

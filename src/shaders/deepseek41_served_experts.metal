@@ -488,7 +488,7 @@ kernel void ds41_decode_gate_up(
     for (uint i = lane; i < h / 32; i += 32) {
         const auto g_block = load_routed_block(gate + (row + i) * 17);
         const auto u_block = load_routed_block(up + (row + i) * 17);
-        if constexpr (FixedRows >= 4) {
+        if constexpr (FixedRows >= 2) {
             packed_pair(g_block, u_block, x + 32 * i, g, u);
         } else {
             g = packed_dot(g_block, x + 32 * i, g);
