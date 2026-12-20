@@ -184,7 +184,7 @@ fn exact_grouped_pack_preserves_head_order_at_all_verify_widths() {
         dispatch_deepseek41_served_projection(&mut enc, &mut reg, &d, &x, &w, &a).unwrap();
         packed.dispatch(&mut enc, &mut reg, &d, &x, &b).unwrap();
         let mid = buffer(&d, DType::BF16, &[rows, 8192]);
-        let narrow = rows >= 4 && d.name() == "Apple M5 Ultra";
+        let narrow = matches!(rows, 2 | 4..=6) && d.name() == "Apple M5 Ultra";
         let result = packed.dispatch(&mut enc, &mut reg, &d, &x, &mid);
         if narrow {
             result.unwrap();

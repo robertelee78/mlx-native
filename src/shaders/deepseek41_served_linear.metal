@@ -356,6 +356,22 @@ kernel void ds41_linear_striped(
     }
 }
 
+// Packed O-A already rounded the handoff. For two rows on M5 Ultra,
+// schedule two columns per group while retaining one SIMD per column.
+kernel void deepseek41_served_linear_output_mid_two(
+        constant DS41ServedLinearDims &dims [[buffer(0)]],
+        device const packed_ushort4 *x [[buffer(1)]],
+        device const uint *w [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    // ds41_striped addresses columns in logical groups of four.
+    const uint column = group * 2 + simd;
+    ds41_striped<uint, 8192, 32, true, 2, false>(
+        dims, x, w, out, column / 4, column % 4, lane, {});
+}
+
 kernel void deepseek41_served_linear_output_mx_one_expand(
         constant DS41ServedLinearDims &dims [[buffer(0)]],
         device const packed_float4 *x [[buffer(1)]],

@@ -47,6 +47,7 @@ const OUTPUT_VERIFY: [&str; 5] = [
     "deepseek41_served_linear_output_mx_five",
     "deepseek41_served_linear_output_mx_six",
 ];
+const OUTPUT_MID_TWO: &str = "deepseek41_served_linear_output_mid_two";
 const OUTPUT_MID: [&str; 3] = [
     "deepseek41_served_linear_output_mid_four",
     "deepseek41_served_linear_output_mid_five",
@@ -111,6 +112,7 @@ pub fn register(registry: &mut KernelRegistry) {
         INPUT_ONE,
         QUERY_ONE,
         OUTPUT_ONE,
+        OUTPUT_MID_TWO,
         OUTPUT_EXPAND,
         HEADS_ONE,
         EARLY_LATENT,
@@ -263,7 +265,7 @@ impl DeepSeek41DecodeWeights {
     /// Same arithmetic and ordering as the corresponding BF16 linear or
     /// grouped projection. Grouped O-A consumes all 64 heads per row.
     /// Engram KV accepts one row, or up to six on M5 Ultra.
-    /// For 4–6 rows on M5 Ultra, packed grouped O-A may write its rounded
+    /// For 2 or 4–6 rows on M5 Ultra, packed grouped O-A may write its rounded
     /// output directly to BF16 and packed O-B may read that BF16 matrix.
     pub fn dispatch(
         &self,
@@ -405,9 +407,13 @@ fn project(
         };
         (fixed(one, general, verify), columns, 128)
     };
-    let mid = fixed_verify && rows >= 4 && (k, n) == (8192, 5120) && x.dtype() == DType::BF16;
+    let mid = fixed_verify
+        && matches!(rows, 2 | 4..=6)
+        && (k, n) == (8192, 5120)
+        && x.dtype() == DType::BF16;
     let (name, columns, threads) = match (mode, k, n) {
         (Decode, 1280, 32768) => stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY, 8),
+        (Decode, 8192, 5120) if mid && rows == 2 => (OUTPUT_MID_TWO, 2, 64),
         (Decode, 8192, 5120) if mid => (OUTPUT_MID[rows - 4], if rows == 6 { 2 } else { 4 }, 128),
         (Decode, 8192, 5120) => stripe(OUTPUT_ONE, OUTPUT_MX, &OUTPUT_VERIFY, 4),
         (Decode, 5120, 1280 | 512) => (fixed(INPUT_ONE, INPUT_MX, &INPUT_VERIFY), 1, 640),

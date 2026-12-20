@@ -131,7 +131,7 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
                 let mut enc = device.command_encoder().unwrap();
                 let codes = decode.as_ref().unwrap();
                 let result = codes.dispatch(&mut enc, registry, device, &mid, &z);
-                if rows >= 4 && device.name() == "Apple M5 Ultra" {
+                if matches!(rows, 2 | 4..=6) && device.name() == "Apple M5 Ultra" {
                     result.unwrap();
                     enc.commit_and_wait().unwrap();
                     assert_eq!(out.as_slice::<u32>().unwrap(), z.as_slice::<u32>().unwrap());
