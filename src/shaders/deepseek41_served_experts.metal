@@ -590,7 +590,7 @@ inline void ds41_down(device const X *x, device const uint *ids,
     }
 }
 
-template<typename W, typename X = float, uint Rows = 1, uint Cols = 4>
+template<typename W, typename X = float, uint Rows = 1, uint Cols = 4, bool Interleave = false>
 kernel void ds41_decode_down(
     device const X *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const uchar *down [[buffer(2)]], device const W *shared [[buffer(3)]],
@@ -598,7 +598,7 @@ kernel void ds41_decode_down(
     constant uint4 &dims [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[7 * Rows][Cols];
-    if constexpr (Rows == 3 && Cols == 8) tile = uint2(tile.x >> 1, tile.x & 1);
+    if constexpr (Interleave) tile = uint2(tile.x >> 1, tile.x & 1);
     ds41_down<W, X, false, Rows, Cols>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
 }
 
@@ -624,15 +624,15 @@ kernel decltype(ds41_decode_down<uchar>) ds41_decode_down<uchar>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact")]]
 kernel decltype(ds41_decode_down<uchar, bfloat>) ds41_decode_down<uchar, bfloat>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_two")]]
-kernel decltype(ds41_decode_down<uchar, bfloat, 2>) ds41_decode_down<uchar, bfloat, 2>;
+kernel decltype(ds41_decode_down<uchar, bfloat, 1, 4, true>) ds41_decode_down<uchar, bfloat, 1, 4, true>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_three")]]
 kernel decltype(ds41_decode_down<uchar, bfloat, 3>) ds41_decode_down<uchar, bfloat, 3>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_four")]]
-kernel decltype(ds41_decode_down<uchar, bfloat, 4>) ds41_decode_down<uchar, bfloat, 4>;
+kernel decltype(ds41_decode_down<uchar, bfloat, 2, 8, true>) ds41_decode_down<uchar, bfloat, 2, 8, true>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_five")]]
 kernel decltype(ds41_decode_down<uchar, bfloat, 5, 8>) ds41_decode_down<uchar, bfloat, 5, 8>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_six")]]
-kernel decltype(ds41_decode_down<uchar, bfloat, 3, 8>) ds41_decode_down<uchar, bfloat, 3, 8>;
+kernel decltype(ds41_decode_down<uchar, bfloat, 3, 8, true>) ds41_decode_down<uchar, bfloat, 3, 8, true>;
 
 // Unsorted Flash verification and DSpark gather. Each lane accumulates a
 // quartet at a time, applies the block exponent once per lane fragment,
