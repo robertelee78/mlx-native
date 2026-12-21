@@ -19,6 +19,7 @@ pub mod deepseek41_decode;
 pub mod deepseek41_head;
 pub mod deepseek41_prefill;
 pub mod deepseek41_served_hc;
+pub mod glp_projection;
 pub mod deepseek41_served_dense;
 pub mod deepseek41_served_linear;
 pub mod deepseek41_served_norm;
