@@ -45,6 +45,34 @@ inline float served_activation(float gate, float up, float score) {
                : NAN;
 }
 
+template<typename F, typename X>
+inline void served_expert_input(thread F &tile_values, device const X *input,
+                                device const uint *ids, uint base, uint rows,
+                                uint first, uint slots, uint stride, uint step) {
+    #pragma unroll
+    for (ushort i = 0; i < tile_values.get_capacity(); ++i) {
+        if (!tile_values.is_valid_element(i)) continue;
+        const auto pos = tile_values.get_multidimensional_index(i);
+        const uint row = ids[base + min(first + uint(pos[1]), rows - 1)] / slots;
+        const bfloat4 value = bfloat4(input[ulong(row) * stride + step + uint(pos[0]) / 4]);
+        tile_values[i] = value[uint(pos[0]) & 3];
+    }
+}
+
+template<typename F>
+inline void served_expert_weight(thread F &tile_values, device const uchar *bank,
+                                 uint expert, uint col, uint n, uint k, uint step) {
+    #pragma unroll
+    for (ushort i = 0; i < tile_values.get_capacity(); ++i) {
+        if (!tile_values.is_valid_element(i)) continue;
+        const auto pos = tile_values.get_multidimensional_index(i);
+        const ulong row = ulong(expert) * n + col + uint(pos[1]);
+        const auto block = bank + (row * (k / 32) + step / 8) * 17;
+        const bfloat4 value = unpack4(block, uint(pos[0]) / 4, step & 4);
+        tile_values[i] = value[uint(pos[0]) & 3];
+    }
+}
+
 template <bool Gate, typename X = packed_float4, typename Y = float>
 kernel void
 served_experts(constant ServedExpert &p [[buffer(0)]], device const X *input [[buffer(1)]],
@@ -69,40 +97,25 @@ served_experts(constant ServedExpert &p [[buffer(0)]], device const X *input [[b
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                      remove_addrspace_t<decltype(b)>, float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-    auto pair = acc;
-    // M5 lane layout: four row stripes eight apart; four adjacent K
-    // values from the low and then high half of each 32-value block.
-    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
-    const uint pack = (lane & 1) | ((lane >> 2) & 2);
+    for (uint i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    auto pair = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                     remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < pair.get_capacity(); ++i)
+        if (pair.is_valid_element(i)) pair[i] = 0.0f;
     const uint stride = p.k / 4;
-    uint in_base[4];
-    for (uint j = 0; j < 4; j++)
-        in_base[j] = (ids[base + min(r + j * 8, rows - 1)] / p.slots) * stride + pack;
-    const ulong offset = ulong(expert * p.n + col + r) * (p.k / 32 * 17);
-    const device uchar *w = weight + offset;
     for (uint pos = 0; pos < stride; pos += 4) {
-#pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            const bfloat4 x = bfloat4(input[in_base[j] + pos]);
-            const bfloat4 y = unpack4(w + (j * p.k / 4 + pos / 8) * 17, pack, pos & 4);
-            for (uint t = 0; t < 4; t++) {
-                a[j * 4 + t] = x[t];
-                b[j * 4 + t] = y[t];
-            }
-        }
+        served_expert_input(a, input, ids, base, rows, 0, p.slots, stride, pos);
+        served_expert_weight(b, weight, expert, col, p.n, p.k, pos);
         op.run(a, b, acc);
         if constexpr (Gate) {
-#pragma unroll
-            for (uint j = 0; j < 4; j++) {
-                const bfloat4 y = unpack4(up + offset + (j * p.k / 4 + pos / 8) * 17, pack, pos & 4);
-                for (uint t = 0; t < 4; t++) b[j * 4 + t] = y[t];
-            }
+            served_expert_weight(b, up, expert, col, p.n, p.k, pos);
             op.run(a, b, pair);
         }
     }
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); i++) {
+        if (!acc.is_valid_element(i)) continue;
         const auto pos = acc.get_multidimensional_index(i);
         if (pos[1] >= rows) continue;
         const uint id = ids[base + pos[1]];
@@ -164,14 +177,7 @@ kernel void served_tiled_experts(
     const uint expert = words[0], base = words[1], rows = words[2];
     const uint first = sg * 16;
     const bool live = first < rows;
-    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
-    const uint pack = (lane & 1) | ((lane >> 2) & 2);
     const uint stride = p.k / 4;
-    uint in_base[2];
-    if (live) {
-        for (uint j = 0; j < 2; ++j)
-            in_base[j] = (ids[base + min(first + r + j * 8, rows - 1)] / p.slots) * stride + pack;
-    }
 
     constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true,
                                               matmul2d_descriptor::mode::multiply_accumulate);
@@ -180,9 +186,14 @@ kernel void served_tiled_experts(
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                      remove_addrspace_t<decltype(b)>, float>();
-    // Keep both halves in scalar registers across K. Only the current
-    // 16x32 fragment (16 values per lane) lives in a cooperative tensor.
-    float sums[2][16] = {};
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    auto other = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                      remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < other.get_capacity(); ++i)
+        if (other.is_valid_element(i)) other[i] = 0.0f;
+    auto next_a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto next_b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     const device uchar *bank = Gate && tid >= 128 ? up : weight;
     const uint channel = col + (tid / 4) % cols;
     const ulong offset = ulong(expert * p.n + channel) * (p.k / 32 * 17) + (tid & 3) * 17;
@@ -197,36 +208,26 @@ kernel void served_tiled_experts(
         if (!live) continue;
 #pragma unroll
         for (uint step = 0; step < 32; step += 8) {
-            // Stage two K16 fragments, then consume each half in K order.
-            bfloat lhs[2][8], rhs[2][16];
-#pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-#pragma unroll
-                for (uint k = 0; k < 2; ++k) {
-                    const bfloat4 x = bfloat4(input[in_base[j] + pos + step + k * 4]);
-                    for (uint t = 0; t < 4; ++t) lhs[k][j * 4 + t] = x[t];
-                }
-            }
+            // Pair adjacent packs without assuming either operand's layout.
+            served_expert_input(a, input, ids, base, rows, first, p.slots, stride, pos + step);
+            served_expert_input(next_a, input, ids, base, rows, first, p.slots, stride, pos + step + 4);
 #pragma unroll
             for (uint h = 0; h < 2; ++h) {
 #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-                    const uint row = h * 32 + r + j * 8;
-#pragma unroll
-                    for (uint k = 0; k < 2; ++k) {
-                        const bfloat4 y = stage[row * served_pitch + step + pack + k * 4];
-                        for (uint t = 0; t < 4; ++t) rhs[k][j * 4 + t] = y[t];
-                    }
+                for (ushort i = 0; i < b.get_capacity(); ++i) {
+                    if (!b.is_valid_element(i)) continue;
+                    const auto ix = b.get_multidimensional_index(i);
+                    const uint at = (h * 32 + uint(ix[1])) * served_pitch + step + uint(ix[0]) / 4;
+                    const bfloat4 lo = stage[at], hi = stage[at + 4];
+                    b[i] = lo[uint(ix[0]) & 3];
+                    next_b[i] = hi[uint(ix[0]) & 3];
                 }
-#pragma unroll
-                for (uint k = 0; k < 2; ++k) {
-                    for (uint i = 0; i < 8; ++i) a[i] = lhs[k][i];
-                    for (uint i = 0; i < 16; ++i) {
-                        b[i] = rhs[k][i];
-                        acc[i] = sums[h][i];
-                    }
+                if (h == 0) {
                     op.run(a, b, acc);
-                    for (uint i = 0; i < 16; ++i) sums[h][i] = acc[i];
+                    op.run(next_a, next_b, acc);
+                } else {
+                    op.run(a, b, other);
+                    op.run(next_a, next_b, other);
                 }
             }
         }
@@ -234,15 +235,16 @@ kernel void served_tiled_experts(
     if (!live) return;
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
         const auto pos = acc.get_multidimensional_index(i);
         const uint row = first + pos[1];
         if (row >= rows) continue;
         const uint id = ids[base + row], dst = id * p.n + col + pos[0];
         if constexpr (Gate) {
-            output[dst] = Y(served_activation(sums[0][i], sums[1][i], scores[id]));
+            output[dst] = Y(served_activation(acc[i], other[i], scores[id]));
         } else {
-            output[dst] = Y(sums[0][i]);
-            output[dst + 32] = Y(sums[1][i]);
+            output[dst] = Y(acc[i]);
+            output[dst + 32] = Y(other[i]);
         }
     }
 }

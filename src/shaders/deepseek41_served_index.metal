@@ -22,8 +22,8 @@ inline uint visible(constant Params &p, uint row) {
     return (p.start + row + 1) / p.ratio;
 }
 
-// The four lanes of an M5 matrix row read adjacent pairs of BF16 packs in
-// each 32-channel stripe. Each pair contributes to two successive MMAs.
+// This is the numerical K schedule, not a cooperative-tensor lane layout:
+// four adjacent pairs of BF16 packs in each 32-channel stripe.
 inline uint decode_pack(uint step, uint pair) {
     return (step / 2) * 8 + pair * 2 + step % 2;
 }
@@ -36,7 +36,7 @@ inline void served_index_decode(
         constant served_index::Params &p,
         device const packed_bfloat4 *queries, device const packed_bfloat4 *keys,
         device const float *weights, device float *scores, device const int *mask,
-        uint2 group, uint2 grid, uint sg, uint lane) {
+        uint2 group, uint2 grid, uint sg, uint lane, threadgroup float *handoff) {
     const uint row = group.x;
     const uint limit = served_index::visible(p, row);
     const uint stride = grid.y * 64;
@@ -52,17 +52,32 @@ inline void served_index_decode(
         auto right = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
         auto dots = mm.get_destination_cooperative_tensor<remove_addrspace_t<decltype(left)>,
             remove_addrspace_t<decltype(right)>, float>();
+        // Only the reduction below uses this explicit software partition.
+        // Tensor coordinates are remapped to it before any lane shuffle.
         const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
         const uint pair = (lane & 1) | ((lane >> 2) & 2);
-        bfloat4 q[8][4];
+        auto q1 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q2 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q3 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q4 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q5 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q6 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q7 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        thread remove_addrspace_t<decltype(right)> *q[8] = {
+            &right, &q1, &q2, &q3, &q4, &q5, &q6, &q7};
         float w[8];
         #pragma unroll
-        for (uint i = 0; i < 8; ++i) {
-            w[i] = weights[row * 32 + pair * 4 + (i / 4) * 16 + i % 4];
-            const uint pack = served_index::decode_pack(i, pair);
-            for (uint j = 0; j < 4; ++j)
-                q[i][j] = queries[(row * 32 + r + 8 * j) * 32 + pack];
+        for (uint step = 0; step < 8; ++step) {
+            w[step] = weights[row * 32 + pair * 4 + (step / 4) * 16 + step % 4];
+            for (ushort i = 0; i < right.get_capacity(); ++i) {
+                if (!right.is_valid_element(i)) continue;
+                const auto ix = right.get_multidimensional_index(i);
+                const uint pack = served_index::decode_pack(step, uint(ix[0]) / 4);
+                const bfloat4 v = queries[(row * 32 + uint(ix[1])) * 32 + pack];
+                (*q[step])[i] = v[uint(ix[0]) & 3];
+            }
         }
+        handoff += sg * 512;
 
         for (; base < end; base += stride) {
             // Each half-tile follows one eight-key candidate. Check the ID
@@ -75,31 +90,39 @@ inline void served_index_decode(
                 }
             }
             #pragma unroll
-            for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
+            for (ushort i = 0; i < dots.get_capacity(); ++i)
+                if (dots.is_valid_element(i)) dots[i] = 0.0f;
             #pragma unroll
             for (uint step = 0; step < 8; ++step) {
-                const uint pack = served_index::decode_pack(step, pair);
-                for (uint j = 0; j < 2; ++j) {
-                    const uint pos = block[j] + r;
+                for (ushort i = 0; i < left.get_capacity(); ++i) {
+                    if (!left.is_valid_element(i)) continue;
+                    const auto ix = left.get_multidimensional_index(i);
+                    const uint pos = block[uint(ix[1]) / 8] + uint(ix[1]) % 8;
                     const uint key = gather ? (pos < limit ? pos : 0) : min(pos, limit - 1);
+                    const uint pack = served_index::decode_pack(step, uint(ix[0]) / 4);
                     const bfloat4 v = keys[ulong(key) * 32 + pack];
-                    for (uint i = 0; i < 4; ++i) left[j * 4 + i] = v[i];
+                    left[i] = v[uint(ix[0]) & 3];
                 }
-                for (uint j = 0; j < 4; ++j)
-                    for (uint i = 0; i < 4; ++i) right[j * 4 + i] = q[step][j][i];
-                mm.run(left, right, dots);
+                mm.run(left, *q[step], dots);
             }
+            for (ushort i = 0; i < dots.get_capacity(); ++i) {
+                if (!dots.is_valid_element(i)) continue;
+                const auto ix = dots.get_multidimensional_index(i);
+                handoff[uint(ix[1]) * 32 + uint(ix[0])] = dots[i];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             // Each lane owns two keys and two groups of four heads. Add the
             // eight terms locally before combining the four head partitions.
             float2 sum = 0.0f;
             #pragma unroll
             for (uint i = 0; i < 8; ++i) {
-                const uint j = (i / 4) * 8 + i % 4;
-                sum += w[i] * float2(served_index::positive(dots[j]),
-                                    served_index::positive(dots[j + 4]));
+                const uint h = pair * 4 + (i / 4) * 16 + i % 4;
+                sum += w[i] * float2(served_index::positive(handoff[r * 32 + h]),
+                                    served_index::positive(handoff[(r + 8) * 32 + h]));
             }
             sum += simd_shuffle_xor(sum, 1);
             sum += simd_shuffle_xor(sum, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             if (pair == 0) {
                 for (uint i = 0; i < 2; ++i) {
                     const uint key = base + r + i * 8;
@@ -124,7 +147,9 @@ kernel void deepseek41_served_index_decode(
         uint2 grid [[threadgroups_per_grid]],
         uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    served_index_decode<false>(p, queries, keys, weights, scores, nullptr, group, grid, sg, lane);
+    // Four independent 16x32 F32 handoffs: 8192 static threadgroup bytes.
+    threadgroup float handoff[4 * 512];
+    served_index_decode<false>(p, queries, keys, weights, scores, nullptr, group, grid, sg, lane, handoff);
 }
 
 kernel void deepseek41_served_index_gather(
@@ -138,7 +163,8 @@ kernel void deepseek41_served_index_gather(
         uint2 grid [[threadgroups_per_grid]],
         uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    served_index_decode<true>(p, queries, keys, weights, scores, mask, group, grid, sg, lane);
+    threadgroup float handoff[4 * 512];
+    served_index_decode<true>(p, queries, keys, weights, scores, mask, group, grid, sg, lane, handoff);
 }
 
 // Prefill: share 32 keys across one or two 16-query SIMD groups. Keep the
@@ -183,7 +209,11 @@ kernel void deepseek41_served_index_prefill(
         reinterpret_cast<threadgroup bfloat *>(cache), Shape(128, 32));
     auto k0 = tile.slice<64, 32>(0, 0);
     auto k1 = tile.slice<64, 32>(64, 0);
-    float sum[16] = {};
+    using QueryFragment = decltype(tensor<device bfloat, Shape, tensor_inline>(
+        queries, Shape(128, 16)).slice<64, 16>(0, 0));
+    auto sum = mm.get_destination_cooperative_tensor<QueryFragment, decltype(k0), float>();
+    for (ushort i = 0; i < sum.get_capacity(); ++i)
+        if (sum.is_valid_element(i)) sum[i] = 0.0f;
     for (uint h = 0; h < 32; ++h) {
         tensor<device bfloat, Shape, tensor_inline> head(
             queries + (ulong(row) * 32 + h) * 128, Shape(128, int(active)),
@@ -192,17 +222,20 @@ kernel void deepseek41_served_index_prefill(
         auto q1 = head.slice<64, 16>(64, 0);
         auto dots = mm.get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
         #pragma unroll
-        for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
+        for (ushort i = 0; i < dots.get_capacity(); ++i)
+            if (dots.is_valid_element(i)) dots[i] = 0.0f;
         mm.run(q0, k0, dots);
         mm.run(q1, k1, dots);
         #pragma unroll
-        for (uint i = 0; i < 16; ++i) {
+        for (ushort i = 0; i < dots.get_capacity(); ++i) {
+            if (!dots.is_valid_element(i)) continue;
             const uint y = min(uint(dots.get_multidimensional_index(i)[1]), active - 1);
             sum[i] += weights[ulong(row + y) * 32 + h] * served_index::positive(dots[i]);
         }
         if (h == 31) {
             #pragma unroll
-            for (uint i = 0; i < 16; ++i) {
+            for (ushort i = 0; i < dots.get_capacity(); ++i) {
+                if (!dots.is_valid_element(i)) continue;
                 const auto pos = dots.get_multidimensional_index(i);
                 const uint key = begin + pos[0], query = row + pos[1];
                 if (query < p.queries && key < p.keys) {
@@ -253,11 +286,13 @@ kernel void deepseek41_served_index_prefill_gather(
     auto q1 = head.slice<64, 16>(64, 0);
     auto dots = mm.get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
     #pragma unroll
-    for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
+    for (ushort i = 0; i < dots.get_capacity(); ++i)
+        if (dots.is_valid_element(i)) dots[i] = 0.0f;
     mm.run(q0, k0, dots);
     mm.run(q1, k1, dots);
     #pragma unroll
-    for (uint i = 0; i < 16; ++i) {
+    for (ushort i = 0; i < dots.get_capacity(); ++i) {
+        if (!dots.is_valid_element(i)) continue;
         const auto pos = dots.get_multidimensional_index(i);
         dots_by_head[sg * 16 + pos[1]][pos[0]] = served_index::positive(dots[i]);
     }

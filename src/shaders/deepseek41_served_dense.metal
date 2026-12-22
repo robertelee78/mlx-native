@@ -6,8 +6,24 @@ using namespace mpp::tensor_ops;
 
 struct ServedDense { uint m, n, k, groups, span, narrow; };
 
-// One SIMD group owns a complete tile. Read four adjacent channels per
-// lane directly into the matrix fragments. No transposed head workspace.
+// Fragment ownership is implementation-defined. Keep packed adjacent loads,
+// but derive both the row and the selected component from the fragment itself.
+template<typename F, typename X>
+inline void served_dense_load(thread F &tile_values, device const X *src,
+                              uint first, uint rows, ulong stride, uint step,
+                              uint pack_stride = 1) {
+    #pragma unroll
+    for (ushort i = 0; i < tile_values.get_capacity(); ++i) {
+        if (!tile_values.is_valid_element(i)) continue;
+        const auto pos = tile_values.get_multidimensional_index(i);
+        const uint row = min(first + uint(pos[1]), rows - 1);
+        const bfloat4 values = bfloat4(src[ulong(row) * stride + step +
+                                           uint(pos[0]) / 4 * pack_stride]);
+        tile_values[i] = values[uint(pos[0]) & 3];
+    }
+}
+
+// One SIMD group owns a complete tile. No transposed head workspace.
 template<typename W, bool Interleaved = false>
 kernel void served_dense(constant ServedDense &p [[buffer(0)]],
                          device const packed_float4 *input [[buffer(1)]],
@@ -24,7 +40,8 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                     remove_addrspace_t<decltype(b)>, float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
     // A 2x2 group keeps both operands local without a staging buffer or
     // barrier. Every SIMD still owns its original 32x32 accumulator.
     if (simds == 4) {
@@ -32,8 +49,6 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
         tile.y = tile.y * 2 + (simd >> 1);
     }
     uint first = tile.y * 32, col = tile.z * p.n + tile.x * 32;
-    uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
-    uint pack = (lane & 1) | ((lane >> 2) & 2);
     ulong stride = p.k / 4;
     // Accumulate each K partition independently and fold in increasing
     // order before the BF16 store. No extra device workspace or pass.
@@ -43,30 +58,25 @@ kernel void served_dense(constant ServedDense &p [[buffer(0)]],
     for (uint start = 0; start < stop; start += Interleaved ? 1 : p.span) {
         auto partial = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                             remove_addrspace_t<decltype(b)>, float>();
-        for (uint i = 0; i < partial.get_capacity(); ++i) partial[i] = 0.0f;
+        for (uint i = 0; i < partial.get_capacity(); ++i)
+            if (partial.is_valid_element(i)) partial[i] = 0.0f;
         const uint first_k = Interleaved ? start * 16 : start;
         const uint end_k = Interleaved ? uint(stride) : min(start + p.span, uint(stride));
-        for (uint k = first_k + pack; k < end_k; k += 4) {
-            #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                // Tail lanes may read the final valid row; stores stay masked.
-                uint row = min(first + r + 8 * j, p.m - 1);
-                bfloat4 x = bfloat4(input[(ulong(row) * p.groups + tile.z) * stride + k]);
-                bfloat4 w = bfloat4(weight[(col + r + 8 * j) * stride + k]);
-                for (uint e = 0; e < 4; ++e) {
-                    a[j * 4 + e] = x[e];
-                    b[j * 4 + e] = w[e];
-                }
-            }
+        for (uint k = first_k; k < end_k; k += 4) {
+            served_dense_load(a, input + tile.z * stride, first, p.m,
+                              p.groups * stride, k);
+            served_dense_load(b, weight, col, col + 32, stride, k);
             op.run(a, b, partial);
             // Each step reads 16 values (four packs). After four steps,
             // skip the other three 64-value stripes in this partition.
             if (Interleaved && (k & 15) >= 12) k += 3 * 16;
         }
-        for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] += partial[i];
+        for (uint i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] += partial[i];
     }
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
         const auto pos = acc.get_multidimensional_index(i);
         uint row = first + pos[1];
         if (row < p.m) output[ulong(row) * p.groups * p.n + col + pos[0]] = p.narrow ? float(bfloat(acc[i])) : acc[i];
@@ -93,7 +103,14 @@ kernel void served_dense_compact(
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                     remove_addrspace_t<decltype(b)>, float>();
-    float sums[32] = {};
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    auto total = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                      remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < total.get_capacity(); ++i)
+        if (total.is_valid_element(i)) total[i] = 0.0f;
+    auto next_a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto next_b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     const uint block = tile.y * Stripe + tile.x % Stripe;
     // One uniform decision per group, before the first barrier.
     if constexpr (Stripe > 1) {
@@ -101,18 +118,13 @@ kernel void served_dense_compact(
     }
     const uint first = block * 64 + (sg / Groups) * 32;
     const uint col = tile.z * p.n + (tile.x / Stripe * Groups + sg % Groups) * 32;
-    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
-    const uint pack = (lane & 1) | ((lane >> 2) & 2);
     const uint stride = p.k / 4;
     const uint paired = stride & ~7u;
-    x += (ulong(min(first + r, p.m - 1)) * p.groups + tile.z) * stride + pack;
-    const uint last = p.m - 1 - min(first + r, p.m - 1);
-    w += ulong(col + r) * stride + pack;
+    x += tile.z * stride;
     // Short suffixes can require two or four independent K sums. The host
     // guarantees whole K32 pairs per partition on that path. Never fold a
     // partial into the next matrix multiply, even for BF16 output.
     const uint span = Split ? p.span : stride;
-    float total[32] = {};
     for (uint start = 0; start < paired; start += span) {
         const uint end = Split ? start + span : paired;
 #pragma clang loop unroll(disable)
@@ -120,61 +132,35 @@ kernel void served_dense_compact(
             threadgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(disable)
             for (uint k = base; k < min(base + Interval, end); k += 8) {
-                bfloat left[2][16], right[2][16];
-#pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-#pragma unroll
-                    for (uint t = 0; t < 2; ++t) {
-                        const uint step = k + t * 4;
-                        const bfloat4 vx = x[min(j * 8, last) * p.groups * stride + step];
-                        const bfloat4 vw = w[j * 8 * stride + step];
-                        for (uint i = 0; i < 4; ++i) {
-                            left[t][j * 4 + i] = vx[i];
-                            right[t][j * 4 + i] = vw[i];
-                        }
-                    }
-                }
-#pragma unroll
-                for (uint t = 0; t < 2; ++t) {
-#pragma unroll
-                    for (uint i = 0; i < 16; ++i) {
-                        a[i] = left[t][i];
-                        b[i] = right[t][i];
-                    }
-                    for (uint i = 0; i < 32; ++i) acc[i] = sums[i];
-                    op.run(a, b, acc);
-                    for (uint i = 0; i < 32; ++i) sums[i] = acc[i];
-                }
+                served_dense_load(a, x, first, p.m, p.groups * stride, k);
+                served_dense_load(b, w, col, col + 32, stride, k);
+                served_dense_load(next_a, x, first, p.m, p.groups * stride, k + 4);
+                served_dense_load(next_b, w, col, col + 32, stride, k + 4);
+                op.run(a, b, acc);
+                op.run(next_a, next_b, acc);
             }
         }
         if constexpr (Split) {
 #pragma unroll
-            for (uint i = 0; i < 32; ++i) {
-                total[i] += sums[i];
-                sums[i] = 0.0f;
+            for (uint i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                total[i] += acc[i];
+                acc[i] = 0.0f;
             }
         }
     }
     // A final K16 is legal. Keep the hot pair loop branch-free.
     if (paired != stride) {
-#pragma unroll
-        for (uint j = 0; j < 4; ++j) {
-            const bfloat4 vx = x[min(j * 8, last) * p.groups * stride + paired];
-            const bfloat4 vw = w[j * 8 * stride + paired];
-            for (uint i = 0; i < 4; ++i) {
-                a[j * 4 + i] = vx[i];
-                b[j * 4 + i] = vw[i];
-            }
-        }
-        for (uint i = 0; i < 32; ++i) acc[i] = sums[i];
+        served_dense_load(a, x, first, p.m, p.groups * stride, paired);
+        served_dense_load(b, w, col, col + 32, stride, paired);
         op.run(a, b, acc);
-        for (uint i = 0; i < 32; ++i) sums[i] = acc[i];
     }
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
         const auto pos = acc.get_multidimensional_index(i);
         const uint row = first + pos[1];
-        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(Split ? total[i] : sums[i]));
+        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(Split ? total[i] : acc[i]));
     }
 }
 
@@ -206,41 +192,36 @@ kernel void ds41_rows(constant ServedDense &p [[buffer(0)]],
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                     remove_addrspace_t<decltype(b)>, float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
-    const uint pack = (lane & 1) | ((lane >> 2) & 2);
     const ulong stride = p.k / 4;
     const uint col = tile * 32;
     for (uint start = sg * 32; start < stride; start += 8 * 32) {
         #pragma unroll
         for (uint k = 0; k < 8; ++k) {
-            #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
-                const uint at = start + k + pack * 8;
-                bfloat4 w = bfloat4(float4(weight[(col + r + j * 8) * stride + at]));
-                for (uint e = 0; e < 4; ++e) b[4*j+e] = w[e];
-                if (j < 2) {
-                    const uint row = min(p.m - 1, r + j * 8);
-                    bfloat4 x = bfloat4(float4(input[row * stride + at]));
-                    for (uint e = 0; e < 4; ++e) a[4*j+e] = x[e];
-                }
-            }
+            served_dense_load(a, input, 0, p.m, stride, start + k, 8);
+            served_dense_load(b, weight, col, col + 32, stride, start + k, 8);
             op.run(a, b, acc);
         }
     }
     threadgroup float terms[7*512];
     if (sg) {
-        for (ushort i = 0; i < 16; ++i) terms[(sg-1)*512+i*32+lane] = acc[i];
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto pos = acc.get_multidimensional_index(i);
+            terms[(sg - 1) * 512 + pos[1] * 32 + pos[0]] = acc[i];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg) return;
     #pragma unroll
-    for (ushort i = 0; i < 16; ++i) {
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
         const auto pos = acc.get_multidimensional_index(i);
         float y = acc[i];
         #pragma unroll
-        for (ushort j = 0; j < 7; ++j) y += terms[j*512+i*32+lane];
+        for (ushort j = 0; j < 7; ++j) y += terms[j * 512 + pos[1] * 32 + pos[0]];
         if (pos[1] < p.m) output[pos[1] * p.n + col + pos[0]] = float(bfloat(y));
     }
 }
