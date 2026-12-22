@@ -1,0 +1,68 @@
+name: Qualify Flash-1214 release AOT
+
+# An explicit component check, not a push gate or a model-running campaign.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: macos-26
+    timeout-minutes: 10
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      MLX_NATIVE_REQUIRE_METAL_TENSOR_ARTIFACT: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Confirm incident release toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          test "$(xcodebuild -version | tail -1)" = 'Build version 17F113'
+          test "$(xcrun --sdk macosx --show-sdk-version)" = '26.5'
+          xcrun -sdk macosx metal --version
+      - name: Compile and inspect component without loading weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/flash41-aot"
+          mkdir -p "$root"
+          rustc --edition=2021 build.rs -o "$RUNNER_TEMP/native-build"
+          CARGO_CFG_TARGET_OS=macos CARGO_MANIFEST_DIR="$PWD" OUT_DIR="$root" \
+            "$RUNNER_TEMP/native-build" 2>&1 | tee "$root/build.log"
+          xcrun -sdk macosx metal-nm --defined-only --just-symbol-name \
+            "$root/default.metallib" | LC_ALL=C sort > "$root/exports.txt"
+          export ROOT="$root"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          root = pathlib.Path(os.environ['ROOT'])
+          def command(*args):
+              return subprocess.check_output(args, text=True).strip()
+          library = root / 'default.metallib'
+          receipt = {
+              'source_sha': command('git', 'rev-parse', 'HEAD'),
+              'library_sha256': hashlib.sha256(library.read_bytes()).hexdigest(),
+              'exports_sha256': hashlib.sha256((root / 'exports.txt').read_bytes()).hexdigest(),
+              'xcode': command('xcodebuild', '-version'),
+              'sdk': command('xcrun', '--sdk', 'macosx', '--show-sdk-version'),
+              'metal_compiler': command('xcrun', '-sdk', 'macosx', 'metal', '--version'),
+              'scope': 'AOT compilation/export evidence only; M5 Ultra numerical proof runs separately',
+          }
+          (root / 'build.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: flash41-aot-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/flash41-aot/default.metallib
+            ${{ runner.temp }}/flash41-aot/exports.txt
+            ${{ runner.temp }}/flash41-aot/build.json
+            ${{ runner.temp }}/flash41-aot/build.log
+          if-no-files-found: error
+          retention-days: 14
