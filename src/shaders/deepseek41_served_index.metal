@@ -56,12 +56,15 @@ inline void served_index_decode(
         // Tensor coordinates are remapped to it before any lane shuffle.
         const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
         const uint pair = (lane & 1) | ((lane >> 2) & 2);
-        for (ushort i = 0; i < right.get_capacity(); ++i)
-            if (right.is_valid_element(i)) right[i] = bfloat(0);
-        auto q0 = right, q1 = right, q2 = right, q3 = right;
-        auto q4 = right, q5 = right, q6 = right, q7 = right;
+        auto q1 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q2 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q3 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q4 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q5 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q6 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto q7 = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
         thread remove_addrspace_t<decltype(right)> *q[8] = {
-            &q0, &q1, &q2, &q3, &q4, &q5, &q6, &q7};
+            &right, &q1, &q2, &q3, &q4, &q5, &q6, &q7};
         float w[8];
         #pragma unroll
         for (uint step = 0; step < 8; ++step) {

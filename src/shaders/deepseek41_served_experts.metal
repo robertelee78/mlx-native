@@ -99,7 +99,10 @@ served_experts(constant ServedExpert &p [[buffer(0)]], device const X *input [[b
                                                      remove_addrspace_t<decltype(b)>, float>();
     for (uint i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    auto pair = acc;
+    auto pair = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                     remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < pair.get_capacity(); ++i)
+        if (pair.is_valid_element(i)) pair[i] = 0.0f;
     const uint stride = p.k / 4;
     for (uint pos = 0; pos < stride; pos += 4) {
         served_expert_input(a, input, ids, base, rows, 0, p.slots, stride, pos);
@@ -185,7 +188,10 @@ kernel void served_tiled_experts(
                                                      remove_addrspace_t<decltype(b)>, float>();
     for (ushort i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    auto other = acc;
+    auto other = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                      remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < other.get_capacity(); ++i)
+        if (other.is_valid_element(i)) other[i] = 0.0f;
     auto next_a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto next_b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     const device uchar *bank = Gate && tid >= 128 ? up : weight;

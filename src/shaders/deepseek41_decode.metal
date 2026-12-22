@@ -57,9 +57,10 @@ inline device const bfloat *key(device const bfloat *cache, device const bfloat 
 // Draft uses native float GEMMs (TF32 operands, float accumulator), target
 // uses BF16. A two-row draft has a split contraction at channel 256.
 template<typename T, bool draft>
-inline auto scores(device const bfloat *q, device const bfloat *cache,
+inline void scores(device const bfloat *q, device const bfloat *cache,
                    device const bfloat *block, threadgroup const ulong *tags,
-                   uint parts, bool active, device const bfloat *bank = nullptr) {
+                   uint parts, bool active, threadgroup float *destination,
+                   uint pitch, uint columns, device const bfloat *bank = nullptr) {
     constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, draft,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
@@ -67,9 +68,11 @@ inline auto scores(device const bfloat *q, device const bfloat *cache,
     auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
     auto acc = op.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
-    for (ushort e = 0; e < acc.get_capacity(); ++e)
-        if (acc.is_valid_element(e)) acc[e] = 0.0f;
-    auto result = acc;
+    // Allocate independently: the release SDK cannot copy cooperative tensors.
+    auto result = op.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    for (ushort e = 0; e < result.get_capacity(); ++e)
+        if (result.is_valid_element(e)) result[e] = 0.0f;
     const uint step = 512 / parts;
     if (active) for (uint start = 0; start < 512; start += step) {
         for (ushort e = 0; e < acc.get_capacity(); ++e)
@@ -98,20 +101,22 @@ inline auto scores(device const bfloat *q, device const bfloat *cache,
         for (ushort e = 0; e < result.get_capacity(); ++e)
             if (result.is_valid_element(e)) result[e] += acc[e];
     }
-    return result;
+    for (ushort e = 0; e < result.get_capacity(); ++e) {
+        if (!result.is_valid_element(e)) continue;
+        const auto ix = result.get_multidimensional_index(e);
+        float value = result[e];
+        if constexpr (draft) value = uint(ix[0]) < columns ? value * scale : 0.0f;
+        destination[uint(ix[1]) * pitch + uint(ix[0])] = value;
+    }
 }
 
 // The draft keeps head-major float probabilities and one 32-column tile.
-inline auto draft_product(threadgroup const float *weights, threadgroup const ulong *tags,
+// Fill caller-owned storage in place; do not return a cooperative object.
+template<typename Op, typename A, typename B, typename D>
+inline void draft_product(thread Op &op, thread A &a, thread B &b, thread D &acc,
+                          threadgroup const float *weights, threadgroup const ulong *tags,
                           device const bfloat *cache, device const bfloat *block,
                           uint column, uint count) {
-    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, true,
-        matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroup> op;
-    auto a = op.get_left_input_cooperative_tensor<float, float, float>();
-    auto b = op.get_right_input_cooperative_tensor<float, float, float>();
-    auto acc = op.template get_destination_cooperative_tensor<
-        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e)
         if (acc.is_valid_element(e)) acc[e] = 0.0f;
     for (uint k = 0; k < count; k += 16) {
@@ -130,7 +135,6 @@ inline auto draft_product(threadgroup const float *weights, threadgroup const ul
         }
         op.run(a, b, acc);
     }
-    return acc;
 }
 
 inline float2 finish(float2 v, device const float *phase, uint col, bool before, bool after) {
@@ -191,16 +195,11 @@ kernel void ds41_split(
 
     Lane lane(id);
     const uint offset = 32 * sg;
-    auto dots = scores<bfloat, false>(q + head * 512, cache, block,
-                                     tags + offset, 1, offset < count, donor);
     // Reuse the probability buffer before it contains probabilities.
     // Each SIMD owns a coordinate-addressed 16x32 F32 handoff (no new scratch).
     threadgroup float *handoff = reinterpret_cast<threadgroup float *>(weights) + sg * 512;
-    for (ushort e = 0; e < dots.get_capacity(); ++e) {
-        if (!dots.is_valid_element(e)) continue;
-        const auto ix = dots.get_multidimensional_index(e);
-        handoff[uint(ix[1]) * 32 + uint(ix[0])] = dots[e];
-    }
+    scores<bfloat, false>(q + head * 512, cache, block, tags + offset,
+                         1, offset < count, handoff, 32, 32, donor);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     float score[16];
     for (uint e = 0; e < 16; ++e) score[e] = handoff[lane.r(e) * 32 + lane.c(e)];
@@ -361,14 +360,9 @@ kernel void deepseek41_decode_dspark(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     Lane lane(id);
     if (sg < 5) {
-        auto score = scores<float, true>(q + head * 512, ring, block,
-            tags + sg * 32, p.y == 2 ? 2 : 1, sg * 32 < count);
-        for (ushort e = 0; e < score.get_capacity(); ++e) {
-            if (!score.is_valid_element(e)) continue;
-            const auto ix = score.get_multidimensional_index(e);
-            const uint k = sg * 32 + uint(ix[0]);
-            prob[uint(ix[1]) * 160 + k] = k < count ? score[e] * scale : 0.0f;
-        }
+        scores<float, true>(q + head * 512, ring, block, tags + sg * 32,
+            p.y == 2 ? 2 : 1, sg * 32 < count, prob + sg * 32,
+            160, count - min(count, sg * 32));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Two rows per SIMD group. Small reductions are sequential. Longer
@@ -404,8 +398,19 @@ kernel void deepseek41_decode_dspark(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    auto left_product = draft_product(prob, tags, ring, block, sg * 64, count);
-    auto right_product = draft_product(prob, tags, ring, block, sg * 64 + 32, count);
+    constexpr auto product_desc = matmul2d_descriptor(16, 32, 16, false, false, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<product_desc, execution_simdgroup> product_op;
+    auto product_a = product_op.get_left_input_cooperative_tensor<float, float, float>();
+    auto product_b = product_op.get_right_input_cooperative_tensor<float, float, float>();
+    auto left_product = product_op.get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(product_a)>, remove_addrspace_t<decltype(product_b)>, float>();
+    auto right_product = product_op.get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(product_a)>, remove_addrspace_t<decltype(product_b)>, float>();
+    draft_product(product_op, product_a, product_b, left_product,
+                  prob, tags, ring, block, sg * 64, count);
+    draft_product(product_op, product_a, product_b, right_product,
+                  prob, tags, ring, block, sg * 64 + 32, count);
     // Every probability reader finishes before this buffer is reused.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tile[2][16];

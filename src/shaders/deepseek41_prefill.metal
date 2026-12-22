@@ -140,9 +140,10 @@ inline void pf41_qk(constant Prefill41 &p, const device bfloat *q,
     auto dot = mm.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     const uint base = 32 * sg;
-    for (ushort i = 0; i < dot.get_capacity(); ++i)
-        if (dot.is_valid_element(i)) dot[i] = 0.f;
-    auto sums = dot;
+    auto sums = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < sums.get_capacity(); ++i)
+        if (sums.is_valid_element(i)) sums[i] = 0.f;
 
     // Wide's narrow single-matrix scores sum 64-channel stripes in two
     // or four partitions. Small split-K matrices instead sum two halves.
@@ -350,11 +351,25 @@ kernel void pf41_attention(
     auto b = mm.template get_right_input_cooperative_tensor<half, T, float>();
     auto pv = mm.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
-    for (ushort i = 0; i < pv.get_capacity(); ++i)
-        if (pv.is_valid_element(i)) pv[i] = 0.f;
-    auto acc0 = pv, acc1 = pv, acc2 = pv, acc3 = pv;
-    thread remove_addrspace_t<decltype(pv)> *acc[4] = {&acc0, &acc1, &acc2, &acc3};
-    auto local0 = pv, local1 = pv, local2 = pv, local3 = pv;
+    auto acc1 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto acc2 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto acc3 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    thread remove_addrspace_t<decltype(pv)> *acc[4] = {&pv, &acc1, &acc2, &acc3};
+    for (ushort i = 0; i < pv.get_capacity(); ++i) {
+        if (!pv.is_valid_element(i)) continue;
+        pv[i] = acc1[i] = acc2[i] = acc3[i] = 0.f;
+    }
+    auto local0 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto local1 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto local2 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto local3 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     thread remove_addrspace_t<decltype(pv)> *local_product[4] = {&local0, &local1, &local2, &local3};
     for (uint tile = 0; tile < tiles; ++tile) {
         prepare(tile, Flash);
@@ -566,10 +581,17 @@ kernel void pf41_fragment(
     auto b = mm.template get_right_input_cooperative_tensor<half, bfloat, float>();
     auto pv = mm.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
-    for (ushort e = 0; e < pv.get_capacity(); ++e)
-        if (pv.is_valid_element(e)) pv[e] = 0.f;
-    auto acc0 = pv, acc1 = pv, acc2 = pv, acc3 = pv;
-    thread remove_addrspace_t<decltype(pv)> *acc[4] = {&acc0, &acc1, &acc2, &acc3};
+    auto acc1 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto acc2 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    auto acc3 = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    thread remove_addrspace_t<decltype(pv)> *acc[4] = {&pv, &acc1, &acc2, &acc3};
+    for (ushort e = 0; e < pv.get_capacity(); ++e) {
+        if (!pv.is_valid_element(e)) continue;
+        pv[e] = acc1[e] = acc2[e] = acc3[e] = 0.f;
+    }
     #pragma clang loop unroll(disable)
     for (uint tile = 0; tile < tiles; ++tile) {
         const threadgroup uint2 *slot = keys.slot + 128 * tile;

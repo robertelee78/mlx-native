@@ -57,10 +57,13 @@ kernel void deepseek41_vision_served_attention(
     auto vals = blend.get_right_input_cooperative_tensor<float, bfloat, float>();
     auto outTile = blend.get_destination_cooperative_tensor<remove_addrspace_t<decltype(prob)>,
         remove_addrspace_t<decltype(vals)>, float>();
-    for (ushort j = 0; j < outTile.get_capacity(); ++j)
-        if (outTile.is_valid_element(j)) outTile[j] = 0.f;
-    auto o0 = outTile, o1 = outTile;
-    thread remove_addrspace_t<decltype(outTile)> *o[2] = {&o0, &o1};
+    auto o1 = blend.get_destination_cooperative_tensor<remove_addrspace_t<decltype(prob)>,
+        remove_addrspace_t<decltype(vals)>, float>();
+    for (ushort j = 0; j < outTile.get_capacity(); ++j) {
+        if (!outTile.is_valid_element(j)) continue;
+        outTile[j] = o1[j] = 0.f;
+    }
+    thread remove_addrspace_t<decltype(outTile)> *o[2] = {&outTile, &o1};
     // Software-owned rows/channels retain the original max/sum tree.
     const uint r = ((lane >> 1) & 3) + 4 * (lane >> 4);
     const uint c = 4 * (lane & 1) + (lane & 8);

@@ -105,7 +105,10 @@ kernel void served_dense_compact(
                                                     remove_addrspace_t<decltype(b)>, float>();
     for (ushort i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    auto total = acc;
+    auto total = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                      remove_addrspace_t<decltype(b)>, float>();
+    for (ushort i = 0; i < total.get_capacity(); ++i)
+        if (total.is_valid_element(i)) total[i] = 0.0f;
     auto next_a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto next_b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     const uint block = tile.y * Stripe + tile.x % Stripe;
