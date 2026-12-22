@@ -49,9 +49,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(device: &MlxDevice) -> Self {
+    fn new(device: &MlxDevice, span_count: usize) -> Self {
         let mut rng = Random(0x70af_4859);
-        let capacity = (START + SPANS * ROWS) / 2;
+        let capacity = (START + span_count * ROWS) / 2;
         let mut slab = view(device, DType::BF16, &[1, COMPRESSED + capacity, D]);
         rng.fill(&mut slab);
         let mut sinks = view(device, DType::F32, &[H]);
@@ -59,8 +59,8 @@ impl Fixture {
             *x = if h == 63 { 120. } else { h as f32 / 16. - 2. };
         }
         let mut ids: Vec<i32> = (0..(START / 2) as i32).collect();
-        let mut spans = Vec::with_capacity(SPANS);
-        for span in 0..SPANS {
+        let mut spans = Vec::with_capacity(span_count);
+        for span in 0..span_count {
             let mut q = view(device, DType::BF16, &[1, ROWS, H, D]);
             let mut window = view(device, DType::BF16, &[1, ROWS, D]);
             let mut phases = view(device, DType::F32, &[ROWS, 64]);
@@ -85,6 +85,25 @@ impl Fixture {
             spans.push(Span { q, window, picks, phases });
         }
         Self { slab, sinks, spans }
+    }
+
+    fn force_maximum_changes(&mut self) {
+        // Four successive maximum changes at compressed tile boundaries.
+        let span = &mut self.spans[0];
+        let q = &mut span.q.as_mut_slice::<bf16>().unwrap()[..D];
+        q.fill(bf16::ZERO);
+        q[0] = bf16::from_f32(4.);
+        let picks = span.picks.as_mut_slice::<i32>().unwrap();
+        for tile in 0..4 {
+            let index = picks[tile * W] as usize;
+            self.slab.as_mut_slice::<bf16>().unwrap()[(COMPRESSED + index) * D] =
+                bf16::from_f32(32. + tile as f32 * 16.);
+        }
+        picks[K..2 * K].fill(-1);
+        picks[2 * K + W..2 * K + 2 * W].fill(-1);
+        for x in picks[3 * K..].iter_mut().step_by(7) {
+            *x = -1;
+        }
     }
 
     fn encode(
@@ -170,6 +189,58 @@ fn stats(mut values: Vec<f64>) -> (f64, f64, f64) {
 }
 
 #[test]
+fn fragment_flash_rescales_nonuniform_tiles_before_rotary() {
+    let device = MlxDevice::new().unwrap();
+    // The incident target supports both fragment geometries. Other devices
+    // may legitimately select the public dispatcher's smaller fallback.
+    if device.name() != "Apple M5 Ultra" {
+        return;
+    }
+    let mut reg = KernelRegistry::new();
+    let flash64 = reg.get_pipeline(VARIANTS[2].0, device.metal_device()).unwrap();
+    assert!(flash64.max_total_threads_per_threadgroup() >= VARIANTS[2].1);
+    assert!(
+        flash64.static_threadgroup_memory_length()
+            <= device.metal_device().max_threadgroup_memory_length()
+    );
+    let mut f = Fixture::new(&device, 1);
+    f.force_maximum_changes();
+    // Nontrivial phases at every rotated pair, including both tail ends.
+    for pair in f.spans[0].phases.as_mut_slice::<f32>().unwrap().chunks_exact_mut(2) {
+        pair.copy_from_slice(&[0.6, 0.8]);
+    }
+    // An empty trailing compressed tile must not retain another row's values.
+    f.spans[0].picks.as_mut_slice::<i32>().unwrap()[2 * K + 3 * W..3 * K].fill(-1);
+    let mut baseline = [view(&device, DType::F32, &[1, ROWS, H, D])];
+    let mut candidate = [view(&device, DType::F32, &[1, ROWS, H, D])];
+    let mut flag = view(&device, DType::U32, &[1]);
+
+    let mut check = |f: &Fixture, bad: bool| {
+        for variant in 0..VARIANTS.len() {
+            let out = if variant == 0 { &mut baseline } else { &mut candidate };
+            out[0].as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            flag.as_mut_slice::<u32>().unwrap()[0] = STICKY;
+            let mut enc = device.command_encoder().unwrap();
+            f.encode(&mut enc, &mut reg, &device, variant, START as u32 - 3, out, &flag);
+            enc.commit_and_wait().unwrap();
+            assert_eq!(flag.as_slice::<u32>().unwrap()[0], STICKY | u32::from(bad));
+            assert!(out[0].as_slice::<f32>().unwrap().iter().all(|v| v.is_finite()));
+            if variant != 0 {
+                compare(&baseline, &candidate, variant);
+            }
+        }
+    };
+    check(&f, false);
+
+    // Future and malformed picks must remain sticky under the same rescaling.
+    let picks = f.spans[0].picks.as_mut_slice::<i32>().unwrap();
+    picks[0] = (START / 2) as i32;
+    picks[K + 127] = -2;
+    picks[3 * K - 1] = i32::MAX;
+    check(&f, true);
+}
+
+#[test]
 #[ignore = "Metal 4 full-width staged vs fragment flash parity and GPU time"]
 fn full_k_fragment_ab() {
     let device = MlxDevice::new().unwrap();
@@ -182,7 +253,7 @@ fn full_k_fragment_ab() {
         assert_eq!(p.thread_execution_width(), 32);
         assert!(threads <= limit && bytes <= device.metal_device().max_threadgroup_memory_length());
     }
-    let mut f = Fixture::new(&device);
+    let mut f = Fixture::new(&device, SPANS);
     let ring = RING * D..(RING + W) * D;
     let initial = f.slab.as_slice::<bf16>().unwrap()[ring.clone()].to_vec();
     let mut flag = view(&device, DType::U32, &[1]);
@@ -259,22 +330,7 @@ fn full_k_fragment_ab() {
             }
         }
     };
-    // Force four successive maximum changes at compressed tile boundaries.
-    let span = &mut f.spans[0];
-    let q = &mut span.q.as_mut_slice::<bf16>().unwrap()[..D];
-    q.fill(bf16::ZERO);
-    q[0] = bf16::from_f32(4.);
-    let picks = span.picks.as_mut_slice::<i32>().unwrap();
-    for tile in 0..4 {
-        let index = picks[tile * W] as usize;
-        f.slab.as_mut_slice::<bf16>().unwrap()[(COMPRESSED + index) * D] =
-            bf16::from_f32(32. + tile as f32 * 16.);
-    }
-    picks[K..2 * K].fill(-1);
-    picks[2 * K + W..2 * K + 2 * W].fill(-1);
-    for x in picks[3 * K..].iter_mut().step_by(7) {
-        *x = -1;
-    }
+    f.force_maximum_changes();
     check(&f, START as u32 - 3, false);
     let picks = f.spans[0].picks.as_mut_slice::<i32>().unwrap();
     picks[0] = (START / 2) as i32; // allocated but not visible yet

@@ -159,7 +159,8 @@ kernel void head41_tensor(
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto sum = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     #pragma unroll
-    for (ushort j = 0; j < sum.get_capacity(); ++j) sum[j] = 0.0f;
+    for (ushort j = 0; j < sum.get_capacity(); ++j)
+        if (sum.is_valid_element(j)) sum[j] = 0.0f;
 
     const uint span = Striped ? 8 : p.k / (16 * p.groups);
     const uint end = Striped ? ((p.k - 1) / 128 + 1) * 8 : span * (sg + 1);
