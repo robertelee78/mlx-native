@@ -17,7 +17,10 @@
 //!   the whole metallib — survivors are linked, failures fall back to runtime
 //!   source compile per-shader. The Q4 tensor shader has one narrower hosted
 //!   downgrade: the SDK exactly reports a missing `<metal_tensor>` header.
-//!   Every other failure in that release-qualified shader is fatal.
+//!   Every other failure in that release-qualified shader is fatal. Flash-1214
+//!   cooperative-tensor shaders must compile and retain their named exports
+//!   when the SDK provides <metal_tensor>. Only its exact absence permits
+//!   the portable ordinary-build fallback; release qualification forbids it.
 //! - Re-runs only when a .metal file under src/shaders/ changes.
 //!
 //! Environment hygiene (2026-08-02 RCA): the `metal` frontend derives its
@@ -171,6 +174,7 @@ fn main() {
     let mut air_files: Vec<PathBuf> = Vec::with_capacity(metal_files.len());
     let mut failures: Vec<(PathBuf, String)> = Vec::new();
     let mut tensor_air_compiled = false;
+    let mut flash41_shaders = Vec::new();
     for metal_path in &metal_files {
         let stem = metal_path
             .file_stem()
@@ -188,7 +192,8 @@ fn main() {
         // long-context position encoding remains source-reference stable.
         // V4.1 activation quantization also requires IEEE rounding, signed
         // zero and subnormal behavior on both compilation origins.
-        if stem == "deepseek_tail_rope" || stem == "deepseek41_activation_quant"
+        if stem == "deepseek_tail_rope"
+            || stem == "deepseek41_activation_quant"
             || stem == "deepseek41_vision"
             || stem.starts_with("deepseek41_vision_")
             || stem == "deepseek41_engram"
@@ -242,36 +247,46 @@ fn main() {
 
         match output {
             Ok(o) if o.status.success() => {
-                if stem == metal_tensor::Q4_TENSOR_SHADER_STEM {
-                    let air_bytes = fs::metadata(&air_path).map(|metadata| metadata.len());
-                    match air_bytes {
-                        Ok(bytes) if bytes > 0 => tensor_air_compiled = true,
+                if stem == metal_tensor::Q4_TENSOR_SHADER_STEM
+                    || metal_tensor::requires_flash41_artifact(&stem)
+                {
+                    match fs::metadata(&air_path) {
+                        Ok(metadata) if metadata.len() > 0 => {
+                            if stem == metal_tensor::Q4_TENSOR_SHADER_STEM {
+                                tensor_air_compiled = true;
+                            }
+                        }
                         Ok(_) => panic!(
-                            "mlx-native build.rs: the Q4 tensor shader compiler reported success \
+                            "mlx-native build.rs: required shader {stem} compiler reported success \
                              but produced an empty AIR artifact: {}",
                             air_path.display(),
                         ),
                         Err(error) => panic!(
-                            "mlx-native build.rs: the Q4 tensor shader compiler reported success \
+                            "mlx-native build.rs: required shader {stem} compiler reported success \
                              but its AIR artifact {} cannot be inspected: {error}",
                             air_path.display(),
                         ),
                     }
+                }
+                if metal_tensor::requires_flash41_artifact(&stem) {
+                    flash41_shaders.push(metal_path.as_path());
                 }
                 air_files.push(air_path);
             }
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr).to_string();
                 let first_line = stderr.lines().next().unwrap_or(&stderr);
-                if stem == metal_tensor::Q4_TENSOR_SHADER_STEM
-                    && !metal_tensor::is_exact_missing_metal_tensor_capability(&stem, &stderr)
+                if (metal_tensor::requires_flash41_artifact(&stem)
+                    || stem == metal_tensor::Q4_TENSOR_SHADER_STEM)
+                    && (require_tensor_artifact
+                        || !metal_tensor::is_exact_missing_metal_tensor_capability(&stem, &stderr))
                 {
                     panic!(
-                        "mlx-native build.rs: Q4 tensor shader regression while compiling {} \
-                         (status={}): {}",
+                        "mlx-native build.rs: required shader regression while compiling {} \
+                         (status={}):\n{}",
                         metal_path.display(),
                         o.status,
-                        first_line,
+                        stderr,
                     );
                 }
                 failures.push((metal_path.clone(), first_line.to_string()));
@@ -292,10 +307,11 @@ fn main() {
                 }
             }
             Err(e) => {
-                if stem == metal_tensor::Q4_TENSOR_SHADER_STEM {
+                if stem == metal_tensor::Q4_TENSOR_SHADER_STEM
+                    || metal_tensor::requires_flash41_artifact(&stem)
+                {
                     panic!(
-                        "mlx-native build.rs: cannot invoke xcrun metal for the release-qualified \
-                         Q4 tensor shader {}: {e}",
+                        "mlx-native build.rs: cannot invoke xcrun metal for required shader {}: {e}",
                         metal_path.display(),
                     );
                 }
@@ -391,14 +407,15 @@ fn main() {
     };
 
     if !linked_nonempty_artifact {
-        if require_tensor_artifact {
-            panic!(
-                "mlx-native build.rs: the release gate requires a successfully linked, \
-                 nonempty Metal tensor artifact"
-            );
-        }
+        assert!(
+            !require_tensor_artifact && flash41_shaders.is_empty(),
+            "mlx-native build.rs: required Flash-1214 shaders need a successfully linked, \
+             nonempty Metal artifact",
+        );
         return;
     }
+
+    metal_tensor::verify_flash41_exports(&flash41_shaders, &metallib_path);
 
     // This cfg is an artifact receipt, not an SDK capability guess: the exact
     // Q4 tensor AIR was included in a successful, nonempty metallib link.
