@@ -333,13 +333,6 @@ fn required_expert_weight_bytes(
             "expert stride exceeds the signed Metal kernel ABI".into(),
         ));
     }
-    // Apart from MXFP4, whose blocks are bytes, every expert block holds a
-    // field of 16 bits or more, which Metal reads at its natural alignment.
-    if expert_stride % 2 != 0 && ggml_type != GgmlType::MXFP4 {
-        return Err(MlxError::InvalidArgument(format!(
-            "expert stride {expert_stride} is odd"
-        )));
-    }
     let bytes = ggml_expert_bytes(ggml_type, n_experts, n, k, expert_stride)?;
     usize::try_from(bytes)
         .map_err(|_| MlxError::InvalidArgument("expert GGUF bytes exceed usize".into()))
