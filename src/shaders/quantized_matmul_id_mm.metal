@@ -221,6 +221,23 @@ typedef struct {
 static_assert(sizeof(block_iq3_s) == 110, "IQ3_S block geometry");
 static_assert(sizeof(block_iq2_xs) == 74, "IQ2_XS block geometry");
 static_assert(sizeof(block_iq1_s) == 50, "IQ1_S block geometry");
+typedef struct {
+    uint8_t qs[QK_K / 8];
+    uint8_t qh[QK_K / 16];
+    uint16_t scales[4];
+} block_iq1_m;
+typedef struct {
+    half d;
+    uint8_t qs[16];
+} block_q1_0;
+static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
+static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+// The fp16 scale is spread over the top nibble of each scale word.
+inline float iq1_m_scale(device const block_iq1_m * xb) {
+    device const uint16_t * sc = xb->scales;
+    return float(as_type<half>(uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0)
+        | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000))));
+}
 
 typedef struct { uint8_t e; uint8_t qs[16]; } block_mxfp4;
 constant int8_t mxfp4_doubled_mm[16] = {
@@ -1744,6 +1761,30 @@ void dequantize_iq1_s(device const block_iq1_s * xb, short il, thread type4x4 & 
     }
 }
 
+template <typename type4x4>
+void dequantize_iq1_m(device const block_iq1_m * xb, short il, thread type4x4 & reg) {
+    const int group = il / 2;
+    const uint8_t qh = xb->qh[il];
+    const float dl = iq1_m_scale(xb)
+        * (1 + 2 * ((xb->scales[group / 2] >> (6 * (group % 2) + 3 * (il % 2))) & 7));
+    for (int l = 0; l < 2; ++l) {
+        const uint8_t high = qh >> (4 * l);
+        const float delta = high & 8 ? -0.125f : 0.125f;
+        const int idx = xb->qs[2 * il + l] | ((high & 7) << 8);
+        constant const int8_t * grid = (constant const int8_t *)(iq1s_grid + idx);
+        for (int j = 0; j < 8; ++j)
+            reg[2 * l + j / 4][j % 4] = dl * (grid[j] + delta);
+    }
+}
+
+template <typename type4x4>
+void dequantize_q1_0(device const block_q1_0 * xb, short il, thread type4x4 & reg) {
+    const float d = float(xb->d);
+    const uint bits = uint(xb->qs[2 * il]) | (uint(xb->qs[2 * il + 1]) << 8);
+    for (int i = 0; i < 16; ++i)
+        reg[i / 4][i % 4] = (bits >> i) & 1 ? d : -d;
+}
+
 // ADR-013 P16 — Q4_K dequant for the mm_id MMA-tile path.
 // Spec source: reference `dequantize_q4_K`. Fills a 4x4 tile with the
 // 16 dequantized values addressed by `il` (which selects sub-block + half
@@ -2638,6 +2679,18 @@ kernel void hf2q_mul_mm_id_impl<block_iq1_s, QK_NL, dequantize_iq1_s>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_iq1_m_f32")]]
+kernel void hf2q_mul_mm_id_impl<block_iq1_m, QK_NL, dequantize_iq1_m>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_q1_0_f32")]]
+kernel void hf2q_mul_mm_id_impl<block_q1_0, 8, dequantize_q1_0>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_mxfp4_f32")]]
 kernel void hf2q_mul_mm_id_impl<block_mxfp4, 2, dequantize_mxfp4>(
     constant GgmlMatmulIdMm_MmParams &,
@@ -2743,6 +2796,18 @@ kernel void hf2q_mul_mm_id_impl<block_iq2_xs, QK_NL, dequantize_iq2_xs, true>(
 
 template [[host_name("kernel_mul_mm_id_iq1_s_f32_c")]]
 kernel void hf2q_mul_mm_id_impl<block_iq1_s, QK_NL, dequantize_iq1_s, true>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_iq1_m_f32_c")]]
+kernel void hf2q_mul_mm_id_impl<block_iq1_m, QK_NL, dequantize_iq1_m, true>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_q1_0_f32_c")]]
+kernel void hf2q_mul_mm_id_impl<block_q1_0, 8, dequantize_q1_0, true>(
     constant GgmlMatmulIdMm_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);

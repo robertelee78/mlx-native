@@ -453,6 +453,8 @@ fn expert_only_type(ggml_type: GgmlType) -> bool {
             | GgmlType::IQ2_S
             | GgmlType::IQ2_XS
             | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::Q1_0
             | GgmlType::IQ3_S
             | GgmlType::MXFP4
     )
@@ -473,7 +475,7 @@ fn dense_kernel_missing(request: &GgmlCapabilityRequest) -> Option<GgmlCapabilit
 
 /// Checked packed bytes for one GGUF storage row containing `K` values.
 pub fn ggml_packed_row_bytes(ggml_type: GgmlType, k: u32) -> Result<u64> {
-    if !quantized_matmul_type(ggml_type) && !matches!(ggml_type, GgmlType::NVFP4 | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3) {
+    if !quantized_matmul_type(ggml_type) && !matches!(ggml_type, GgmlType::NVFP4 | GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3) {
         return Err(MlxError::InvalidArgument(format!(
             "{ggml_type:?} is not a block-quantized matmul type"
         )));
@@ -585,7 +587,7 @@ fn validate_common(request: &GgmlCapabilityRequest) -> Option<GgmlCapability> {
             | GgmlInvocation::ExpertPooled { .. }
             | GgmlInvocation::ExpertPooledPair { .. }
             | GgmlInvocation::ExpertPooledSlottedReusingSchedule { .. });
-    if matches!(request.ggml_type, GgmlType::NVFP4 | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3)
+    if matches!(request.ggml_type, GgmlType::NVFP4 | GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3)
         && !mxfp4_expert {
         return Some(GgmlCapability::unsupported(
             request,

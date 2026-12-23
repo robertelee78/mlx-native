@@ -690,3 +690,50 @@ fn excluded_shared_page_tensor_creates_no_view_allocation_or_residency_entry() {
 
 #[path = "common/adr066_shard_owners.rs"]
 mod retained_shard_owners;
+
+#[test]
+fn a_table_in_its_own_file_joins_a_complete_set_and_padded_shapes_are_restated() {
+    let dir = Directory::new();
+    let padded = Tensor { name: "head", shape: &[1, 1, 2], wire: 0, offset: 0 };
+    let first = dir.write(1, 2, &body(0, 2, 1, &[], &[], None));
+    dir.write(2, 2, &body(1, 2, 1, &[padded], &f32_bytes(&[1.25, -2.5]), None));
+    // Numbered as the third part of a set that has no such name.
+    let table = dir.0.join("table.gguf");
+    fs::write(&table, body(2, 3, 2, &[table_tensor()], &mxfp8_payload(), None)).unwrap();
+    assert!(matches!(shard_failure(&table), GgufShardError::InvalidPath { .. }));
+
+    let open = || GgufFile::open(&first).unwrap();
+    for wrong in [&[1, 2, 1][..], &[2, 2], &[]] {
+        assert!(open().with_tensor_shape("head", wrong).is_err(), "{wrong:?}");
+    }
+    let gguf = open().with_tensor_shape("head", &[2]).unwrap()
+        .with_detached_tensor(&table, TABLE).unwrap();
+    assert_eq!(gguf.shard_count(), 3);
+    assert_eq!(gguf.tensor_info("head").unwrap().shape, [2]);
+    assert_eq!(gguf.read_tensor_f32_host("head").unwrap(), [1.25, -2.5]);
+    let source = gguf.tensor_source(TABLE).unwrap();
+    assert_eq!((source.shard_index(), source.tensor_info().shape.as_slice()), (2, &[8, 256][..]));
+    let mut row = [bf16::ZERO; 256];
+    source.row_decoder().unwrap().read_at_bf16(
+        source.range(), |offset, out| source.read_exact_at(offset, out),
+        &[7], &mut row, &mut GgufRowWorkspace::default(),
+    ).unwrap();
+    assert!(row.iter().all(|v| *v == bf16::ONE));
+
+    assert!(gguf.with_detached_tensor(&table, TABLE).is_err(), "already present");
+    assert!(open().with_detached_tensor(&table, "head").is_err(), "another tensor");
+    assert!(open().with_detached_tensor(&dir.member(2, 2), TABLE).is_err(), "no table inside");
+    let short = fs::read(&table).unwrap();
+    fs::write(&table, &short[..short.len() - 100]).unwrap();
+    assert!(open().with_detached_tensor(&table, TABLE).is_err(), "truncated");
+
+    // A merged file keeps a split count of zero under an ordinary name.
+    let merged = dir.0.join("merged.gguf");
+    fs::write(&merged, body(0, 0, 1, &[body_tensor("head")], &f32_bytes(&[1.0, 2.0]), None)).unwrap();
+    assert_eq!(GgufFile::open(&merged).unwrap().shard_count(), 1);
+    // A later part, or one that counts more tensors, is not a whole model.
+    for (no, total) in [(1, 1), (0, 2)] {
+        fs::write(&merged, body(no, 1, total, &[body_tensor("head")], &f32_bytes(&[1.0, 2.0]), None)).unwrap();
+        assert!(matches!(shard_failure(&merged), GgufShardError::InvalidPath { .. }));
+    }
+}

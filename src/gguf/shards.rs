@@ -228,6 +228,18 @@ pub(super) fn open(path: &Path) -> Result<GgufFile> {
     if name.is_none() && !split {
         return Ok(gguf);
     }
+    // Merge tools leave a split count of 0 or 1 behind. The directory shows
+    // whether such a file is whole; its name does not.
+    let states = |key, expected| {
+        !gguf.metadata.contains_key(key) || integer(gguf.metadata.get(key)) == Some(expected)
+    };
+    if name.is_none()
+        && matches!(integer(gguf.metadata.get("split.count")), Some(0 | 1))
+        && states("split.no", 0)
+        && states("split.tensors.count", gguf.tensors.len() as u64)
+    {
+        return Ok(gguf);
+    }
     let name = name.ok_or_else(|| GgufShardError::InvalidPath { path: path.into() })?;
     expect(&gguf.metadata, 0, "split.no", 0)?;
     expect(&gguf.metadata, 0, "split.count", name.count as u64)?;
@@ -359,6 +371,82 @@ impl GgufFile {
         source.file.try_clone().map_err(|error| {
             MlxError::IoError(format!("clone retained GGUF shard {index}: {error}"))
         })
+    }
+    /// Add one tensor that a publisher ships as its own file beside a model.
+    ///
+    /// The file must hold exactly that tensor and the model must not have it.
+    /// Split keys in the file are ignored: they number it within a set that
+    /// was never published under one name. The caller chooses the path; the
+    /// new source is the last shard, and payload reads use its retained FD.
+    pub fn with_detached_tensor(mut self, path: &Path, name: &str) -> Result<Self> {
+        if self.tensors.contains_key(name) {
+            return Err(GgufShardError::DuplicateTensor { name: name.into() }.into());
+        }
+        if inkling::marked(&self.metadata, false)? {
+            // Its packed tensors obey rules checked over the whole directory.
+            return Err(MlxError::InvalidArgument(
+                "a packed Inkling model takes no detached tensor".into(),
+            ));
+        }
+        let file = File::open(path)
+            .map_err(|e| MlxError::IoError(format!("open GGUF '{}': {e}", path.display())))?;
+        let mut parsed = header::parse_with_encoding(
+            BufReader::new(file),
+            None,
+            self.metadata.get(ENGRAM_ENCODING_KEY),
+        )?;
+        let mut info = match parsed.tensors.remove(name) {
+            Some(info) if parsed.tensors.is_empty() => info,
+            _ => {
+                return Err(MlxError::GgufParseError(format!(
+                    "'{}' must contain only the tensor '{name}'",
+                    path.display()
+                )))
+            }
+        };
+        let index = self.sources.len();
+        info.shard_index = index;
+        self.tensors.insert(name.into(), info);
+        self.sources.push(Source {
+            info: GgufShardInfo {
+                index,
+                path: Some(path.into()),
+                tensor_data_offset: parsed.tensor_data_offset,
+                file_len: parsed.file_len,
+                alignment: parsed.alignment,
+            },
+            file: parsed.reader.into_inner(),
+        });
+        // Bounds are the same check every other payload gets.
+        self.tensor_source(name)?;
+        Ok(self)
+    }
+    /// Describe one tensor's rows with other outer dimensions: writers pad with
+    /// ones, or keep `[groups, rows, width]` for what is `[groups * rows, width]`.
+    /// The row width and the element count must not change, so neither the
+    /// order, byte length nor storage of the elements does.
+    pub fn with_tensor_shape(mut self, name: &str, shape: &[usize]) -> Result<Self> {
+        let packed = inkling::marked(&self.metadata, false)?;
+        let info = self.tensors.get_mut(name).ok_or_else(|| {
+            MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
+        })?;
+        let elements =
+            |shape: &[usize]| shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
+        // Packed experts keep their scales by [expert, row], so their rank is
+        // part of the storage.
+        if packed
+            || info.ggml_type == GgmlType::NVFP4
+            || shape.last() != info.shape.last()
+            || elements(shape).is_none()
+            || elements(shape) != elements(&info.shape)
+        {
+            return Err(MlxError::InvalidArgument(format!(
+                "tensor '{name}' of shape {:?} cannot be described as {shape:?}",
+                info.shape
+            )));
+        }
+        info.shape = shape.to_vec();
+        Ok(self)
     }
     /// Add sticky named exclusions before creating device resources. This does
     /// not revoke buffers previously returned to a caller. Unknown names fail

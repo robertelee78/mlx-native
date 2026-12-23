@@ -93,6 +93,9 @@ const GGML_TYPE_IQ2_XXS: u32 = 16;
 const GGML_TYPE_IQ2_XS: u32 = 17;
 const GGML_TYPE_IQ3_XXS: u32 = 18;
 const GGML_TYPE_IQ1_S: u32 = 19;
+const GGML_TYPE_IQ1_M: u32 = 29;
+const GGML_TYPE_Q1_0: u32 = 41;
+const GGML_TYPE_Q2_0: u32 = 42;
 const GGML_TYPE_IQ3_S: u32 = 21;
 const GGML_TYPE_IQ2_S: u32 = 22;
 const GGML_TYPE_I16: u32 = 25;
@@ -148,7 +151,12 @@ impl MetadataValue {
             MetadataValue::Uint32(v) => Some(*v),
             MetadataValue::Uint8(v) => Some(*v as u32),
             MetadataValue::Uint16(v) => Some(*v as u32),
-            MetadataValue::Int32(v) if *v >= 0 => Some(*v as u32),
+            // Writers disagree on width and sign; the value decides.
+            MetadataValue::Int8(v) => u32::try_from(*v).ok(),
+            MetadataValue::Int16(v) => u32::try_from(*v).ok(),
+            MetadataValue::Int32(v) => u32::try_from(*v).ok(),
+            MetadataValue::Int64(v) => u32::try_from(*v).ok(),
+            MetadataValue::Uint64(v) => u32::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -432,6 +440,9 @@ fn ggml_type_from_u32(id: u32) -> Result<GgmlType> {
         GGML_TYPE_IQ2_XS => Ok(GgmlType::IQ2_XS),
         GGML_TYPE_IQ3_XXS => Ok(GgmlType::IQ3_XXS),
         GGML_TYPE_IQ1_S => Ok(GgmlType::IQ1_S),
+        GGML_TYPE_IQ1_M => Ok(GgmlType::IQ1_M),
+        GGML_TYPE_Q1_0 => Ok(GgmlType::Q1_0),
+        GGML_TYPE_Q2_0 => Ok(GgmlType::Q2_0),
         GGML_TYPE_IQ3_S => Ok(GgmlType::IQ3_S),
         GGML_TYPE_IQ2_S => Ok(GgmlType::IQ2_S),
         GGML_TYPE_I16 => Ok(GgmlType::I16),
@@ -1394,6 +1405,9 @@ fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Re
         GgmlType::IQ2_S => iq::decode_iq2_s(data, output),
         GgmlType::IQ2_XS => iq::decode_iq2_xs(data, output),
         GgmlType::IQ1_S => iq::decode_iq1_s(data, output),
+        GgmlType::IQ1_M => iq::decode_iq1_m(data, output),
+        GgmlType::Q1_0 => iq::decode_q1_0(data, output),
+        GgmlType::Q2_0 => iq::decode_q2_0(data, output),
         GgmlType::IQ3_S => iq::decode_iq3_s(data, output),
         GgmlType::NVFP4 => Err(MlxError::GgufParseError("NVFP4 requires per-expert outer factors".into())),
         GgmlType::MXFP4 | GgmlType::MXFP8 | GgmlType::F8_E4M3 => microscaling::decode(data, ggml_type, output),
@@ -1777,6 +1791,9 @@ impl GgufFile {
             | GgmlType::IQ3_XXS
             | GgmlType::IQ2_XS
             | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::Q1_0
+            | GgmlType::Q2_0
             | GgmlType::IQ3_S
             | GgmlType::IQ2_S => {
                 // Store raw GGML blocks as a U8 buffer. Where a Metal
@@ -2046,6 +2063,9 @@ fn raw_tensor_dtype(ggml_type: GgmlType) -> DType {
         | GgmlType::IQ3_XXS
         | GgmlType::IQ2_XS
         | GgmlType::IQ1_S
+        | GgmlType::IQ1_M
+        | GgmlType::Q1_0
+        | GgmlType::Q2_0
         | GgmlType::IQ3_S
         | GgmlType::IQ2_S => DType::U8,
     }

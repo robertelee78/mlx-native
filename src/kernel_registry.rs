@@ -731,6 +731,8 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mv_id_iq2_s_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq2_xs_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq1_s_f32".into(), ggml_id_src);
+        sources.insert("kernel_mul_mv_id_iq1_m_f32".into(), ggml_id_src);
+        sources.insert("kernel_mul_mv_id_q1_0_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq3_s_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_mxfp4_f32".into(), ggml_id_src);
         // ADR-063 Q4-GEMMA-DECODE F2 — expert-grouped Q4_K gate_up with the
@@ -827,6 +829,8 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mm_id_iq2_s_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq2_xs_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq1_s_f32".into(), ggml_id_mm_src);
+        sources.insert("kernel_mul_mm_id_iq1_m_f32".into(), ggml_id_mm_src);
+        sources.insert("kernel_mul_mm_id_q1_0_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq3_s_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_mxfp4_f32".into(), ggml_id_mm_src);
         // ADR-063 P2 — compact tile schedule: map0c builder and the `_c`
@@ -852,6 +856,8 @@ impl KernelRegistry {
             "kernel_mul_mm_id_iq2_s_f32_c",
             "kernel_mul_mm_id_iq2_xs_f32_c",
             "kernel_mul_mm_id_iq1_s_f32_c",
+            "kernel_mul_mm_id_iq1_m_f32_c",
+            "kernel_mul_mm_id_q1_0_f32_c",
             "kernel_mul_mm_id_iq3_s_f32_c",
             "kernel_mul_mm_id_mxfp4_f32_c",
         ] {
@@ -952,6 +958,8 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mm_id_iq2_s_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq2_xs_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq1_s_tensor_f32".into(), ggml_id_mm_tensor_src);
+        sources.insert("kernel_mul_mm_id_iq1_m_tensor_f32".into(), ggml_id_mm_tensor_src);
+        sources.insert("kernel_mul_mm_id_q1_0_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq3_s_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_mxfp4_tensor_f32".into(), ggml_id_mm_tensor_src);
         for name in [
@@ -971,6 +979,8 @@ impl KernelRegistry {
             "kernel_mul_mm_id_iq2_s_tensor_f32_c",
             "kernel_mul_mm_id_iq2_xs_tensor_f32_c",
             "kernel_mul_mm_id_iq1_s_tensor_f32_c",
+            "kernel_mul_mm_id_iq1_m_tensor_f32_c",
+            "kernel_mul_mm_id_q1_0_tensor_f32_c",
             "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             "kernel_mul_mm_id_mxfp4_tensor_f32_c",
         ] {

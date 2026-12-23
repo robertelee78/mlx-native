@@ -401,6 +401,8 @@ fn iq_formats_admit_v41_experts_without_claiming_dense_kernels() {
         GgmlType::IQ2_S,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_S,
+        GgmlType::IQ1_M,
+        GgmlType::Q1_0,
         GgmlType::IQ3_S,
     ] {
         for (k, n) in [(5_120, 2_304), (2_304, 5_120)] {

@@ -95,6 +95,9 @@ fn wire_id_geometry_and_serde_contracts_are_distinct() {
         (GgmlType::IQ2_XS, "iq2_xs", 256, 74),
         (GgmlType::IQ1_S, "iq1_s", 256, 50),
         (GgmlType::IQ3_S, "iq3_s", 256, 110),
+        (GgmlType::IQ1_M, "iq1_m", 256, 56),
+        (GgmlType::Q1_0, "q1_0", 128, 18),
+        (GgmlType::Q2_0, "q2_0", 64, 18),
     ] {
         assert_eq!(kind.block_values(), values);
         assert_eq!(kind.block_bytes(), bytes);
@@ -116,7 +119,10 @@ fn wire_id_geometry_and_serde_contracts_are_distinct() {
     );
     assert_eq!(test_only_ggml_type_from_u32(25).unwrap(), GgmlType::I16);
     assert_eq!(test_only_ggml_type_from_u32(26).unwrap(), GgmlType::I32);
-    assert!(test_only_ggml_type_from_u32(29).is_err());
+    assert_eq!(test_only_ggml_type_from_u32(29).unwrap(), GgmlType::IQ1_M);
+    assert_eq!(test_only_ggml_type_from_u32(41).unwrap(), GgmlType::Q1_0);
+    assert_eq!(test_only_ggml_type_from_u32(42).unwrap(), GgmlType::Q2_0);
+    assert!(test_only_ggml_type_from_u32(44).is_err());
     assert_eq!(
         test_only_compute_byte_len(&[768_022_850, 256], GgmlType::MXFP8).unwrap(),
         202_758_032_400
@@ -472,7 +478,7 @@ fn native_scalars_controls_and_existing_iq_storage_remain_admitted() {
 
 #[test]
 fn every_operation_refuses_storage_without_a_kernel() {
-    for kind in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::F8_E4M3, GgmlType::NVFP4] {
+    for kind in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::F8_E4M3, GgmlType::NVFP4, GgmlType::Q2_0] {
         let shape = GgmlExpertShape {
             n_tokens: 1,
             n: 32,

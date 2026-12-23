@@ -26,7 +26,7 @@ use support::Rng;
 
 const N3: &[GgmlType] = &[GgmlType::IQ3_XXS, GgmlType::IQ2_S];
 const N4: &[GgmlType] = &[GgmlType::IQ3_S, GgmlType::IQ2_XS, GgmlType::IQ2_XXS];
-const N5: &[GgmlType] = &[GgmlType::IQ1_S];
+const N5: &[GgmlType] = &[GgmlType::IQ1_S, GgmlType::IQ1_M, GgmlType::Q1_0];
 const MAIN: DeepSeek41Shape = DeepSeek41Shape::Main;
 // Only one bank at a time, even with --include-ignored. Encoder counters are
 // process-wide, so tail cases must not overlap the timed interval either.
@@ -45,7 +45,7 @@ struct Shape {
 }
 
 impl Shape {
-    fn row_bytes(self) -> usize { self.k / 256 * self.kind.block_bytes() as usize }
+    fn row_bytes(self) -> usize { self.k / self.kind.block_values() as usize * self.kind.block_bytes() as usize }
     fn matrix_bytes(self) -> usize { self.n * self.row_bytes() }
     fn stride(self) -> usize { self.matrix_bytes() + self.padding }
     fn bank_bytes(self) -> usize { (self.experts - 1) * self.stride() + self.matrix_bytes() }
@@ -79,8 +79,16 @@ fn bank(device: &MlxDevice, shape: Shape) -> MlxBuffer {
             let mut scale = rng.scale_f16_bits(true);
             // IQ1_S has magnitudes as small as d/8. Keep those normal in
             // half staging by raising the lowest exponent from -12 to -11.
-            if shape.kind == GgmlType::IQ1_S && scale & 0x7c00 == 3 << 10 {
+            if matches!(shape.kind, GgmlType::IQ1_S | GgmlType::IQ1_M) && scale & 0x7c00 == 3 << 10 {
                 scale += 1 << 10;
+            }
+            if shape.kind == GgmlType::IQ1_M {
+                // The scale occupies the top nibble of each of the four scale words.
+                for word in 0..4 {
+                    let high = &mut block[49 + 2 * word];
+                    *high = (*high & 15) | (((scale >> (4 * word)) & 15) as u8) << 4;
+                }
+                continue;
             }
             block[..2].copy_from_slice(&scale.to_le_bytes());
         }
@@ -101,6 +109,8 @@ impl Route {
             GgmlType::IQ2_XS => "iq2_xs",
             GgmlType::IQ2_XXS => "iq2_xxs",
             GgmlType::IQ1_S => "iq1_s",
+            GgmlType::IQ1_M => "iq1_m",
+            GgmlType::Q1_0 => "q1_0",
             _ => unreachable!(),
         };
         match self {
