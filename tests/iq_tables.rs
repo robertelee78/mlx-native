@@ -30,7 +30,8 @@ const IQ1S_GRID_SHA256: &str =
     "07540ffc1aeaf6ad4d97e96b0fcc765aae39671d4ae4a27bbd0e796fde167c6a";
 
 /// Every shader that carries the IQ codebook tables.
-const IQ_SHADERS: [&str; 3] = [
+const IQ_SHADERS: [&str; 4] = [
+    "src/shaders/grid_block_readers.h",
     "src/shaders/quantized_matmul_id_ggml.metal",
     "src/shaders/quantized_matmul_id_mm.metal",
     "src/shaders/quantized_matmul_id_mm_tensor.metal",

@@ -408,7 +408,7 @@ impl KernelRegistry {
         // Used at prefill m > 8 to reuse each weight tile across a 32-row
         // block via threadgroup-staged simdgroup MMA, instead of re-reading
         // every block per prompt-token as the mv kernel does.
-        let ggml_mm_src: &'static str = include_str!("shaders/quantized_matmul_mm.metal");
+        let ggml_mm_src: &'static str = crate::ops::embedding_kquant::DENSE_BLOCK_SHADER_SOURCE;
         sources.insert("kernel_mul_mm_q4_0_f32".into(), ggml_mm_src);
         sources.insert("kernel_mul_mm_q5_0_f32".into(), ggml_mm_src);
         sources.insert("kernel_mul_mm_q8_0_f32".into(), ggml_mm_src);
@@ -433,8 +433,19 @@ impl KernelRegistry {
         // kernel_registry's runtime-probe (see MlxDevice::has_tensor) gates
         // compilation so non-tensor devices transparently fall back to the
         // non-tensor `kernel_mul_mm_<q>_f32` kernels.
-        let ggml_mm_tensor_src: &'static str =
-            include_str!("shaders/quantized_matmul_mm_tensor.metal");
+        let ggml_mm_tensor_src: &'static str = concat!(
+            include_str!("shaders/grid_block_readers.h"),
+            "\n",
+            include_str!("shaders/quantized_matmul_mm_tensor.metal")
+        );
+        // Codebook, grid and Q4_1 formats: dense mm in all three layouts.
+        for name in [
+            "q4_1", "iq4_xs", "iq2_xxs", "iq3_xxs", "iq2_s", "iq2_xs", "iq1_s", "iq1_m", "iq3_s",
+        ] {
+            sources.insert(format!("kernel_mul_mm_{name}_f32"), ggml_mm_src);
+            sources.insert(format!("kernel_mul_mm_{name}_tensor_f32"), ggml_mm_tensor_src);
+            sources.insert(format!("kernel_mul_mm_{name}_tensor_v2_f32"), ggml_mm_tensor_src);
+        }
         sources.insert("kernel_mul_mm_q4_0_tensor_f32".into(), ggml_mm_tensor_src);
         sources.insert("kernel_mul_mm_q5_0_tensor_f32".into(), ggml_mm_tensor_src);
         sources.insert(
@@ -733,6 +744,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mv_id_iq1_s_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq1_m_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_q1_0_f32".into(), ggml_id_src);
+        sources.insert("kernel_mul_mv_id_q4_1_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq3_s_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_mxfp4_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_nvfp4_f32".into(), ggml_id_src);
@@ -832,6 +844,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mm_id_iq1_s_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq1_m_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_q1_0_f32".into(), ggml_id_mm_src);
+        sources.insert("kernel_mul_mm_id_q4_1_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq3_s_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_mxfp4_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_nvfp4_f32".into(), ggml_id_mm_src);
@@ -860,6 +873,7 @@ impl KernelRegistry {
             "kernel_mul_mm_id_iq1_s_f32_c",
             "kernel_mul_mm_id_iq1_m_f32_c",
             "kernel_mul_mm_id_q1_0_f32_c",
+            "kernel_mul_mm_id_q4_1_f32_c",
             "kernel_mul_mm_id_iq3_s_f32_c",
             "kernel_mul_mm_id_mxfp4_f32_c",
             "kernel_mul_mm_id_nvfp4_f32_c",
@@ -963,6 +977,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mm_id_iq1_s_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq1_m_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_q1_0_tensor_f32".into(), ggml_id_mm_tensor_src);
+        sources.insert("kernel_mul_mm_id_q4_1_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq3_s_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_mxfp4_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_nvfp4_tensor_f32".into(), ggml_id_mm_tensor_src);
@@ -985,6 +1000,7 @@ impl KernelRegistry {
             "kernel_mul_mm_id_iq1_s_tensor_f32_c",
             "kernel_mul_mm_id_iq1_m_tensor_f32_c",
             "kernel_mul_mm_id_q1_0_tensor_f32_c",
+            "kernel_mul_mm_id_q4_1_tensor_f32_c",
             "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             "kernel_mul_mm_id_mxfp4_tensor_f32_c",
             "kernel_mul_mm_id_nvfp4_tensor_f32_c",

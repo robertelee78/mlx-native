@@ -264,6 +264,12 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
 static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+typedef struct {
+    half    d;
+    half    m;
+    uint8_t qs[16];
+} block_q4_1;
+static_assert(sizeof(block_q4_1) == 20, "Q4_1 block geometry");
 // The fp16 scale is spread over the top nibble of each scale word.
 inline float iq1_m_scale(device const block_iq1_m * xb) {
     device const uint16_t * sc = xb->scales;
@@ -3656,6 +3662,18 @@ inline float dot_iq32(device const block_q1_0 * xb, int ib, thread const float *
     return float(xb->d) * (sum[0] + sum[1] + sum[2] + sum[3]);
 }
 
+// Q4_1 has 32 values per block, so one group: values 0..15 are the low nibbles.
+inline float dot_iq32(device const block_q4_1 * xb, int, thread const float * y) {
+    float2 sum = 0.f;
+    float total = 0.f;
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t q = xb->qs[i];
+        sum += float2(y[i], y[i + 16]) * float2(q & 15, q >> 4);
+        total += y[i] + y[i + 16];
+    }
+    return float(xb->d) * (sum[0] + sum[1]) + float(xb->m) * total;
+}
+
 // Two independent simdgroups, each reusing its input over four expert rows.
 template <typename block_q, int BLOCK_VALUES = QK_K>
 kernel void kernel_mul_mv_id_iq_f32_impl(
@@ -3710,6 +3728,11 @@ kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_s>(
 
 template [[host_name("kernel_mul_mv_id_iq1_m_f32")]]
 kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_m>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_q4_1_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_q4_1, 32>(
     device const char *, device const float *, device float *, device const uint *,
     constant GgmlMatvecIdParams &, uint3, uint, uint);
 

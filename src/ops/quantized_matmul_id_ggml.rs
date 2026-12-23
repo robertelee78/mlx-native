@@ -138,7 +138,7 @@ pub struct GgmlQuantizedMatmulIdParams {
 
 impl GgmlType {
     /// Metal kernel function name for the mat-vec `_id` variant.
-    fn id_kernel_name(self) -> Result<&'static str> {
+    pub(crate) fn id_kernel_name(self) -> Result<&'static str> {
         Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mv_id_q4_0_f32",
             GgmlType::Q5_0 => "kernel_mul_mv_id_q5_0_f32",
@@ -172,6 +172,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mv_id_iq1_s_f32",
             GgmlType::IQ1_M => "kernel_mul_mv_id_iq1_m_f32",
             GgmlType::Q1_0 => "kernel_mul_mv_id_q1_0_f32",
+            GgmlType::Q4_1 => "kernel_mul_mv_id_q4_1_f32",
             GgmlType::IQ3_S => "kernel_mul_mv_id_iq3_s_f32",
         })
     }
@@ -213,6 +214,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_f32",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_f32",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_f32",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_f32",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32",
         })
     }
@@ -253,6 +255,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_tensor_f32",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_tensor_f32",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_tensor_f32",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_tensor_f32",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32",
         })
     }
@@ -278,6 +281,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_f32_c",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_f32_c",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_f32_c",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_f32_c",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32_c",
             GgmlType::NVFP4 => "kernel_mul_mm_id_nvfp4_f32_c",
@@ -310,6 +314,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_tensor_f32_c",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_tensor_f32_c",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_tensor_f32_c",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_tensor_f32_c",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32_c",
             GgmlType::NVFP4 => "kernel_mul_mm_id_nvfp4_tensor_f32_c",
@@ -1618,6 +1623,70 @@ fn mv_id_gpu_params(
     }
 }
 
+/// Threadgroup memory the grid `_id` mat-vec kernels stage their tables in.
+pub(crate) fn mv_id_shared_bytes(ggml_type: GgmlType) -> Option<u64> {
+    match ggml_type {
+        GgmlType::IQ2_XXS => Some(IQ2_XXS_MV_ID_SHARED_BYTES),
+        GgmlType::IQ3_XXS => Some(IQ3_XXS_MV_ID_SHARED_BYTES),
+        _ => None,
+    }
+}
+
+/// Dense mat-vec for formats whose only mat-vec kernel is expert-routed: the
+/// weight is a bank of one expert and every input row selects it.
+pub(crate) fn dispatch_dense_mv_as_one_expert(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &super::quantized_matmul_ggml::GgmlQuantizedMatmulParams,
+) -> Result<()> {
+    let ids = vec![0u32; params.m as usize];
+    let ids: &[u8] = bytemuck::cast_slice(&ids);
+    // Inline Metal arguments hold at most 4 KiB.
+    if ids.len() > 4096 {
+        return Err(MlxError::InvalidArgument(format!(
+            "dense {:?} mat-vec takes at most 1024 rows, got {}",
+            params.ggml_type, params.m
+        )));
+    }
+    let gpu_params = mv_id_gpu_params(
+        &GgmlQuantizedMatmulIdParams {
+            n_tokens: params.m,
+            top_k: 1,
+            n: params.n,
+            k: params.k,
+            n_experts: 1,
+            expert_stride: 0,
+            ggml_type: params.ggml_type,
+        },
+        false,
+    );
+    let pipeline = registry.get_pipeline(params.ggml_type.id_kernel_name()?, device.metal_device())?;
+    let bindings = [
+        (0, KernelArg::Buffer(weight)),
+        (1, KernelArg::Buffer(input)),
+        (2, KernelArg::Buffer(output)),
+        (3, KernelArg::Bytes(ids)),
+        (4, KernelArg::Bytes(as_bytes(&gpu_params))),
+    ];
+    let threadgroups =
+        metal::MTLSize::new(div_ceil(params.n as usize, 8) as u64, u64::from(params.m), 1);
+    let threads = metal::MTLSize::new(32, 2, 1);
+    if let Some(bytes) = mv_id_shared_bytes(params.ggml_type) {
+        encoder.dispatch_tracked_threadgroups_with_args_and_shared(
+            pipeline, &bindings, &[(0, bytes)], &[weight, input], &[output], threadgroups, threads,
+        );
+    } else {
+        encoder.dispatch_tracked_threadgroups_with_args(
+            pipeline, &bindings, &[weight, input], &[output], threadgroups, threads,
+        );
+    }
+    Ok(())
+}
+
 /// Matrix-vector `_id` dispatch (decode path, unchanged from pre-Phase-3).
 #[allow(clippy::too_many_arguments)]
 fn dispatch_id_mv(
@@ -1692,7 +1761,7 @@ fn dispatch_id_mv(
         GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => (2u64, 32u64, 2usize),
         // ADR-066 N-IQ2XXS — two simdgroups of 32 lanes, four rows each.
         GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => (32u64, 2u64, 8usize),
-        GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ1_M | GgmlType::Q1_0 | GgmlType::IQ3_S => {
+        GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ1_M | GgmlType::Q1_0 | GgmlType::Q4_1 | GgmlType::IQ3_S => {
             (32u64, 2u64, 8usize)
         }
         GgmlType::F32
@@ -1734,12 +1803,7 @@ fn dispatch_id_mv(
     let threadgroups = metal::MTLSize::new(div_ceil(n, align) as u64, m as u64, 1);
     let threads_per_tg = metal::MTLSize::new(nth0, nth1, 1);
 
-    if matches!(params.ggml_type, GgmlType::IQ2_XXS | GgmlType::IQ3_XXS) {
-        let shared_bytes = if params.ggml_type == GgmlType::IQ3_XXS {
-            IQ3_XXS_MV_ID_SHARED_BYTES
-        } else {
-            IQ2_XXS_MV_ID_SHARED_BYTES
-        };
+    if let Some(shared_bytes) = mv_id_shared_bytes(params.ggml_type) {
         encoder.encode_threadgroups_with_args_and_shared(
             pipeline,
             &[
@@ -3796,6 +3860,7 @@ fn dispatch_id_mm_with_layout(
         | GgmlType::IQ1_S
         | GgmlType::IQ1_M
         | GgmlType::Q1_0
+        | GgmlType::Q4_1
         | GgmlType::IQ3_S
         | GgmlType::MXFP4
         | GgmlType::NVFP4 => {}
