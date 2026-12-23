@@ -230,10 +230,13 @@ pub(super) fn open(path: &Path) -> Result<GgufFile> {
     }
     // Merge tools leave a split count of 0 or 1 behind. The directory shows
     // whether such a file is whole; its name does not.
+    let states = |key, expected| {
+        !gguf.metadata.contains_key(key) || integer(gguf.metadata.get(key)) == Some(expected)
+    };
     if name.is_none()
         && matches!(integer(gguf.metadata.get("split.count")), Some(0 | 1))
-        && integer(gguf.metadata.get("split.tensors.count"))
-            .map_or(true, |total| total == gguf.tensors.len() as u64)
+        && states("split.no", 0)
+        && states("split.tensors.count", gguf.tensors.len() as u64)
     {
         return Ok(gguf);
     }
@@ -379,6 +382,12 @@ impl GgufFile {
         if self.tensors.contains_key(name) {
             return Err(GgufShardError::DuplicateTensor { name: name.into() }.into());
         }
+        if inkling::marked(&self.metadata, false)? {
+            // Its packed tensors obey rules checked over the whole directory.
+            return Err(MlxError::InvalidArgument(
+                "a packed Inkling model takes no detached tensor".into(),
+            ));
+        }
         let file = File::open(path)
             .map_err(|e| MlxError::IoError(format!("open GGUF '{}': {e}", path.display())))?;
         let mut parsed = header::parse_with_encoding(
@@ -420,8 +429,14 @@ impl GgufFile {
         let info = self.tensors.get_mut(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
-        let elements = shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
-        if shape.last() != info.shape.last() || elements != Some(info.shape.iter().product()) {
+        let elements =
+            |shape: &[usize]| shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
+        // NVFP4 pairs each outer row with a factor stored elsewhere.
+        if info.ggml_type == GgmlType::NVFP4
+            || shape.last() != info.shape.last()
+            || elements(shape).is_none()
+            || elements(shape) != elements(&info.shape)
+        {
             return Err(MlxError::InvalidArgument(format!(
                 "tensor '{name}' of shape {:?} cannot be described as {shape:?}",
                 info.shape

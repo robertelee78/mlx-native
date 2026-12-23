@@ -731,4 +731,9 @@ fn a_table_in_its_own_file_joins_a_complete_set_and_padded_shapes_are_restated()
     let merged = dir.0.join("merged.gguf");
     fs::write(&merged, body(0, 0, 1, &[body_tensor("head")], &f32_bytes(&[1.0, 2.0]), None)).unwrap();
     assert_eq!(GgufFile::open(&merged).unwrap().shard_count(), 1);
+    // A later part, or one that counts more tensors, is not a whole model.
+    for (no, total) in [(1, 1), (0, 2)] {
+        fs::write(&merged, body(no, 1, total, &[body_tensor("head")], &f32_bytes(&[1.0, 2.0]), None)).unwrap();
+        assert!(matches!(shard_failure(&merged), GgufShardError::InvalidPath { .. }));
+    }
 }
