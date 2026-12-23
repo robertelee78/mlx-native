@@ -448,6 +448,46 @@ impl GgufFile {
         info.shape = shape.to_vec();
         Ok(self)
     }
+    /// Describe one matrix as consecutive row ranges with their own names:
+    /// some writers store projections that share an input as one tensor. The
+    /// ranges must cover every row, and no payload byte moves.
+    pub fn with_split_rows(mut self, name: &str, parts: &[(&str, usize)]) -> Result<Self> {
+        let packed = inkling::marked(&self.metadata, false)?;
+        let info = self.tensors.get(name).cloned().ok_or_else(|| {
+            MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
+        })?;
+        let covered = parts
+            .iter()
+            .try_fold(0usize, |sum, &(_, rows)| sum.checked_add(rows));
+        if packed
+            || info.ggml_type == GgmlType::NVFP4
+            || info.shape.len() != 2
+            || covered != Some(info.shape[0])
+            || parts.iter().any(|&(_, rows)| rows == 0)
+        {
+            return Err(MlxError::InvalidArgument(format!(
+                "tensor '{name}' of shape {:?} cannot be split into rows {parts:?}",
+                info.shape
+            )));
+        }
+        let row_bytes = info.byte_len / info.shape[0];
+        let mut first_row = 0;
+        for &(part, rows) in parts {
+            if self.tensors.contains_key(part) {
+                return Err(GgufShardError::DuplicateTensor { name: part.into() }.into());
+            }
+            let mut piece = info.clone();
+            piece.name = part.into();
+            piece.shape[0] = rows;
+            piece.byte_len = rows * row_bytes;
+            // Within the payload the header check already bounded.
+            piece.offset += (first_row * row_bytes) as u64;
+            first_row += rows;
+            self.tensors.insert(part.into(), piece);
+        }
+        self.tensors.remove(name);
+        Ok(self)
+    }
     /// Add sticky named exclusions before creating device resources. This does
     /// not revoke buffers previously returned to a caller. Unknown names fail
     /// instead of silently admitting a misspelled table. Host reads remain valid.

@@ -26,6 +26,10 @@
 // dispatcher picks between this tensor kernel and the simdgroup fallback
 // based on a device-capability check.
 
+#ifndef MLX_NATIVE_GRID_BLOCK_READERS_H
+#include "grid_block_readers.h"
+#endif
+
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -137,11 +141,6 @@ typedef struct {
     half    d;
     uint8_t qs[QK4_0 / 2];
 } block_iq4_nl;
-
-constant int8_t kvalues_iq4nl[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-    1, 13, 25, 38, 53, 69, 89, 113
-};
 
 // ---- Dequantize helpers (identical to the non-tensor file; duplicated
 //      so this file is self-contained and independently compilable) ----
@@ -947,6 +946,97 @@ kernel void hf2q_mul_mm_tensor_impl<block_q4_K, QK_NL, dequantize_q4_K_t>(
 
 template [[host_name("kernel_mul_mm_iq4_nl_tensor_f32")]]
 kernel void hf2q_mul_mm_tensor_impl<block_iq4_nl, 2, dequantize_iq4_nl_t>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+// Codebook, grid and Q4_1 formats, read by grid_block_readers.h.
+template [[host_name("kernel_mul_mm_q4_1_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_q4_1, 2, read_q4_1>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_q4_1_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_q4_1, 2, 4, read_q4_1>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq4_xs_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq4_xs, QK_NL, read_iq4_xs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq4_xs_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq4_xs, QK_NL, 4, read_iq4_xs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_xxs_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq2_xxs, QK_NL, read_iq2_xxs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_xxs_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq2_xxs, QK_NL, 4, read_iq2_xxs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq3_xxs_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq3_xxs, QK_NL, read_iq3_xxs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq3_xxs_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq3_xxs, QK_NL, 4, read_iq3_xxs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_s_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq2_s, QK_NL, read_iq2_s>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_s_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq2_s, QK_NL, 4, read_iq2_s>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_xs_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq2_xs, QK_NL, read_iq2_xs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_xs_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq2_xs, QK_NL, 4, read_iq2_xs>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq1_s_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq1_s, QK_NL, read_iq1_s>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq1_s_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq1_s, QK_NL, 4, read_iq1_s>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq1_m_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq1_m, QK_NL, read_iq1_m>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq1_m_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq1_m, QK_NL, 4, read_iq1_m>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq3_s_tensor_f32")]]
+kernel void hf2q_mul_mm_tensor_impl<block_iq3_s, QK_NL, read_iq3_s>(
+    constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
+    threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq3_s_tensor_v2_f32")]]
+kernel void hf2q_mul_mm_tensor_v2_impl<block_iq3_s, QK_NL, 4, read_iq3_s>(
     constant GgmlMatmulMmTensorParams &, device const char *, device const char *, device char *,
     threadgroup char *, uint3, ushort, ushort);
 

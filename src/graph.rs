@@ -1586,6 +1586,29 @@ impl<'a> GraphSession<'a> {
         )
     }
 
+    /// Gather embedding rows of a block type without a gather of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embedding_gather_block(
+        &mut self,
+        registry: &mut KernelRegistry,
+        device: &MlxDevice,
+        weight: &MlxBuffer,
+        token_ids: &MlxBuffer,
+        output: &MlxBuffer,
+        params: &ops::embedding_kquant::EmbeddingBlockParams,
+    ) -> Result<()> {
+        ops::embedding_kquant::embedding_gather_block(
+            &mut self.encoder,
+            registry,
+            device,
+            weight,
+            token_ids,
+            output,
+            params,
+            ops::ActivationPrecision::F32,
+        )
+    }
+
     /// Gather GGML Q8_0 embedding rows directly into F32 activations.
     pub fn embedding_gather_q8_0(
         &mut self,

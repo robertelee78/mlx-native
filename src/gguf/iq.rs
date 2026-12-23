@@ -200,3 +200,17 @@ pub(super) fn decode_q2_0(data: &[u8], output: &mut [f32]) -> Result<()> {
     }
     Ok(())
 }
+
+/// 20-byte blocks: fp16 d, fp16 m and 32 four-bit codes, low nibbles first.
+pub(super) fn decode_q4_1(data: &[u8], output: &mut [f32]) -> Result<()> {
+    for (block, out) in blocks(data, output, GgmlType::Q4_1)? {
+        let d = f16_from_le_bytes([block[0], block[1]]);
+        let m = f16_from_le_bytes([block[2], block[3]]);
+        let (low, high) = out.split_at_mut(16);
+        for ((l, h), &codes) in low.iter_mut().zip(high).zip(&block[4..]) {
+            *l = (codes & 15) as f32 * d + m;
+            *h = (codes >> 4) as f32 * d + m;
+        }
+    }
+    Ok(())
+}

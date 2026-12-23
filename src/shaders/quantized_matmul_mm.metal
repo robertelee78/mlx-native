@@ -27,6 +27,10 @@
 //     a single correct variant.  Overhead is a couple of predicates per
 //     32-wide tile; orders of magnitude below the DRAM savings vs mv.
 
+#ifndef MLX_NATIVE_GRID_BLOCK_READERS_H
+#include "grid_block_readers.h"
+#endif
+
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
@@ -148,15 +152,6 @@ static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q
                  : uchar2{uchar((q[j+4+k] & 0xF) | ((q[j-4+k] & 0xc0) >> 2)),
                           uchar((q[j+4+k] >> 4)  | ((q[j-0+k] & 0xc0) >> 2))};
 }
-
-// IQ4_NL non-linear codebook (frozen by ggml-common.h:1109-1112).
-// Lock-step duplicate of the values in quantized_matmul_id_mm.metal,
-// quantized_matmul_id_ggml.metal, quantized_matmul_ggml.metal, and the
-// host-side `KVALUES_IQ4_NL` in src/gguf/mod.rs.
-constant int8_t kvalues_iq4nl[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-    1, 13, 25, 38, 53, 69, 89, 113
-};
 
 // ---- Dequantize helpers ----
 //
@@ -706,3 +701,177 @@ template [[host_name("kernel_mul_mm_q4_K_f32")]]
 kernel void hf2q_mul_mm_impl<block_q4_K, QK_NL, dequantize_q4_K>(
     constant GgmlMatmulMmParams &, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort);
+
+// Codebook, grid and Q4_1 formats, read by grid_block_readers.h.
+template [[host_name("kernel_mul_mm_q4_1_f32")]]
+kernel void hf2q_mul_mm_impl<block_q4_1, 2, read_q4_1>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq4_xs_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq4_xs, QK_NL, read_iq4_xs>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_xxs_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq2_xxs, QK_NL, read_iq2_xxs>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq3_xxs_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq3_xxs, QK_NL, read_iq3_xxs>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_s_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq2_s, QK_NL, read_iq2_s>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq2_xs_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq2_xs, QK_NL, read_iq2_xs>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq1_s_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq1_s, QK_NL, read_iq1_s>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq1_m_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq1_m, QK_NL, read_iq1_m>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_iq3_s_f32")]]
+kernel void hf2q_mul_mm_impl<block_iq3_s, QK_NL, read_iq3_s>(
+    constant GgmlMatmulMmParams &, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort);
+
+// ---- Embedding rows ----
+//
+// Reads the selected rows with the same block readers as the matmul above.
+// One thread writes 16 values. Parameters match EmbeddingKQuantParams.
+
+struct EmbeddingBlockParams {
+    uint vocab_size;
+    uint embed_dim;
+    uint blocks_per_row;
+    uint n_tokens;
+};
+
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &), bool BF16_BOUNDARY>
+kernel void embedding_gather_block_impl(
+    device const block_q *weights [[buffer(0)]],
+    device const uint *token_ids [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant EmbeddingBlockParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x * 16 >= p.embed_dim || gid.y >= p.n_tokens) return;
+    device float *out = output + gid.y * p.embed_dim + gid.x * 16;
+    const uint token = token_ids[gid.y];
+    float4x4 values(0.f);
+    if (token < p.vocab_size)
+        dequantize_func(weights + token * p.blocks_per_row + gid.x / nl, short(gid.x % nl), values);
+    for (uint i = 0; i < 16; ++i) {
+        const float value = values[i / 4][i % 4];
+        out[i] = BF16_BOUNDARY ? float(bfloat(value)) : value;
+    }
+}
+
+template [[host_name("embedding_gather_q3_k_f32")]]
+kernel void embedding_gather_block_impl<block_q3_K, QK_NL, dequantize_q3_K, false>(
+    device const block_q3_K *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_q3_k_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_q3_K, QK_NL, dequantize_q3_K, true>(
+    device const block_q3_K *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_q5_1_f32")]]
+kernel void embedding_gather_block_impl<block_q5_1, 2, dequantize_q5_1, false>(
+    device const block_q5_1 *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_q5_1_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_q5_1, 2, dequantize_q5_1, true>(
+    device const block_q5_1 *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq4_nl_f32")]]
+kernel void embedding_gather_block_impl<block_iq4_nl, 2, dequantize_iq4_nl, false>(
+    device const block_iq4_nl *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq4_nl_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq4_nl, 2, dequantize_iq4_nl, true>(
+    device const block_iq4_nl *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_q4_1_f32")]]
+kernel void embedding_gather_block_impl<block_q4_1, 2, read_q4_1, false>(
+    device const block_q4_1 *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_q4_1_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_q4_1, 2, read_q4_1, true>(
+    device const block_q4_1 *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq4_xs_f32")]]
+kernel void embedding_gather_block_impl<block_iq4_xs, QK_NL, read_iq4_xs, false>(
+    device const block_iq4_xs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq4_xs_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq4_xs, QK_NL, read_iq4_xs, true>(
+    device const block_iq4_xs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq2_xxs_f32")]]
+kernel void embedding_gather_block_impl<block_iq2_xxs, QK_NL, read_iq2_xxs, false>(
+    device const block_iq2_xxs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq2_xxs_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq2_xxs, QK_NL, read_iq2_xxs, true>(
+    device const block_iq2_xxs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq3_xxs_f32")]]
+kernel void embedding_gather_block_impl<block_iq3_xxs, QK_NL, read_iq3_xxs, false>(
+    device const block_iq3_xxs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq3_xxs_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq3_xxs, QK_NL, read_iq3_xxs, true>(
+    device const block_iq3_xxs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq2_s_f32")]]
+kernel void embedding_gather_block_impl<block_iq2_s, QK_NL, read_iq2_s, false>(
+    device const block_iq2_s *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq2_s_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq2_s, QK_NL, read_iq2_s, true>(
+    device const block_iq2_s *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq2_xs_f32")]]
+kernel void embedding_gather_block_impl<block_iq2_xs, QK_NL, read_iq2_xs, false>(
+    device const block_iq2_xs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq2_xs_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq2_xs, QK_NL, read_iq2_xs, true>(
+    device const block_iq2_xs *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq1_s_f32")]]
+kernel void embedding_gather_block_impl<block_iq1_s, QK_NL, read_iq1_s, false>(
+    device const block_iq1_s *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq1_s_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq1_s, QK_NL, read_iq1_s, true>(
+    device const block_iq1_s *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq1_m_f32")]]
+kernel void embedding_gather_block_impl<block_iq1_m, QK_NL, read_iq1_m, false>(
+    device const block_iq1_m *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq1_m_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq1_m, QK_NL, read_iq1_m, true>(
+    device const block_iq1_m *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq3_s_f32")]]
+kernel void embedding_gather_block_impl<block_iq3_s, QK_NL, read_iq3_s, false>(
+    device const block_iq3_s *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);
+template [[host_name("embedding_gather_iq3_s_f32_bf16_boundary")]]
+kernel void embedding_gather_block_impl<block_iq3_s, QK_NL, read_iq3_s, true>(
+    device const block_iq3_s *, device const uint *, device float *,
+    constant EmbeddingBlockParams &, uint2);

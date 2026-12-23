@@ -82,6 +82,7 @@ const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_F16: u32 = 1;
 const GGML_TYPE_Q4_0: u32 = 2;
 const GGML_TYPE_Q5_0: u32 = 6;
+const GGML_TYPE_Q4_1: u32 = 3;
 const GGML_TYPE_Q5_1: u32 = 7;
 const GGML_TYPE_Q8_0: u32 = 8;
 const GGML_TYPE_Q2_K: u32 = 10;
@@ -429,6 +430,7 @@ fn ggml_type_from_u32(id: u32) -> Result<GgmlType> {
         GGML_TYPE_F16 => Ok(GgmlType::F16),
         GGML_TYPE_Q4_0 => Ok(GgmlType::Q4_0),
         GGML_TYPE_Q5_0 => Ok(GgmlType::Q5_0),
+        GGML_TYPE_Q4_1 => Ok(GgmlType::Q4_1),
         GGML_TYPE_Q5_1 => Ok(GgmlType::Q5_1),
         GGML_TYPE_Q8_0 => Ok(GgmlType::Q8_0),
         GGML_TYPE_Q2_K => Ok(GgmlType::Q2_K),
@@ -1397,6 +1399,7 @@ fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Re
         GgmlType::Q5_K => dequantize_q5_k(data, output),
         GgmlType::I16 => dequantize_i16(data, output),
         GgmlType::I32 => dequantize_i32(data, output),
+        GgmlType::Q4_1 => iq::decode_q4_1(data, output),
         GgmlType::Q5_1 => dequantize_q5_1(data, output),
         GgmlType::IQ4_NL => dequantize_iq4_nl(data, output),
         GgmlType::IQ4_XS => dequantize_iq4_xs(data, output),
@@ -1774,6 +1777,7 @@ impl GgufFile {
             | GgmlType::Q5_K
             | GgmlType::Q6_K
             | GgmlType::I16
+            | GgmlType::Q4_1
             | GgmlType::Q5_1
             | GgmlType::IQ4_NL
             | GgmlType::MXFP4
@@ -2052,6 +2056,7 @@ fn raw_tensor_dtype(ggml_type: GgmlType) -> DType {
         | GgmlType::Q5_K
         | GgmlType::Q6_K
         | GgmlType::I16
+        | GgmlType::Q4_1
         | GgmlType::Q5_1
         | GgmlType::IQ4_NL
         | GgmlType::MXFP4
