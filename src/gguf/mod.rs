@@ -1587,8 +1587,12 @@ impl GgufFile {
                 info.name
             )));
         }
-        if self.is_packed_expert(info) {
-            let rows = self.inkling_expert_rows(name)?;
+        if self.is_packed_expert(info) || info.ggml_type == GgmlType::NVFP4 {
+            let rows = if self.is_packed_expert(info) {
+                self.inkling_expert_rows(name)?
+            } else {
+                self.nvfp4_rows(name)?
+            };
             let mut values = Vec::new();
             values.try_reserve_exact(total_elements)
                 .map_err(|_| MlxError::GgufParseError("expert output too large".into()))?;
@@ -1863,8 +1867,12 @@ impl GgufFile {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
 
-        if self.is_packed_expert(info) {
-            let rows = self.inkling_expert_rows(name)?;
+        if self.is_packed_expert(info) || info.ggml_type == GgmlType::NVFP4 {
+            let rows = if self.is_packed_expert(info) {
+                self.inkling_expert_rows(name)?
+            } else {
+                self.nvfp4_rows(name)?
+            };
             let bytes = info.shape.iter().try_fold(4usize, |size, dim| size.checked_mul(*dim))
                 .ok_or_else(|| MlxError::GgufParseError("expert F32 length overflow".into()))?;
             let mut buf = device.alloc_buffer(bytes, DType::F32, info.shape.clone())?;

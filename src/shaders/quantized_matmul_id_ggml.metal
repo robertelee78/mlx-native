@@ -183,6 +183,12 @@ constant int8_t mxfp4_doubled[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
+// GGML wire 40: four E4M3 scales, then 64 E2M1 codes (36 bytes).
+typedef struct {
+    uint8_t d[4];
+    uint8_t qs[32];
+} block_nvfp4;
+
 inline float mxfp4_half_scale(uint8_t e) {
     return as_type<float>(e < 2 ? (0x00200000u << e) : (uint(e - 1) << 23));
 }
@@ -2537,6 +2543,56 @@ kernel void kernel_mul_mv_id_mxfp4_f32(
         const float sum = simd_sum(sums[row]);
         if (tiisg == 0 && first_row + row < p.ne01)
             dst[output_row * p.ne0 + first_row + row] = sum;
+    }
+}
+
+// Read as half, E2M1 bits are the value * 2^-14 and E4M3 bits * 2^-8.
+inline float4 nvfp4_low(ushort4 q) {
+    return float4(as_type<half4>(((q & 7) << 9) | ((q & 8) << 12)));
+}
+
+// One lane takes a 16-value scale group; four rows per SIMD group.
+// outer: one F32 factor per expert.
+kernel void kernel_mul_mv_id_nvfp4_f32(
+    device const char * src0 [[buffer(0)]],
+    device const float * src1 [[buffer(1)]],
+    device float * dst [[buffer(2)]],
+    device const uint * ids [[buffer(3)]],
+    constant GgmlMatvecIdParams & p [[buffer(4)]],
+    device const float * outer [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]]
+) {
+    const int output_row = tgpig.y;
+    if (output_row >= p.ne1) return;
+    const uint expert_id = ids[output_row];
+    const int first_row = (tgpig.x * N_SIMDGROUP + sgitg) * N_DST;
+    if (poison_invalid_expert_id(
+            dst, p, expert_id, output_row, first_row, N_DST, tiisg == 0)) return;
+    const int nb = p.ne00 / 64;
+    device const block_nvfp4 * x = (device const block_nvfp4 *)(
+        src0 + expert_id * p.expert_stride);
+    device const float * y = src1 + (output_row / p.top_k) * p.ne10;
+    const int rows = min(int(N_DST), int(p.ne01) - first_row);
+    float sums[N_DST] = {0.f};
+    for (int group = tiisg; group < nb * 4; group += 32) {
+        device const packed_float4 * yb = (device const packed_float4 *)(y + group * 16);
+        const float4 y0 = yb[0], y1 = yb[1], y2 = yb[2], y3 = yb[3];
+        for (int row = 0; row < rows; ++row) {
+            device const block_nvfp4 * b = x + (first_row + row) * nb + group / 4;
+            device const packed_uchar4 * qs =
+                (device const packed_uchar4 *)(b->qs + (group & 3) * 8);
+            const ushort4 q0 = ushort4(uchar4(qs[0])), q1 = ushort4(uchar4(qs[1]));
+            const float d = float(as_type<half>(ushort(ushort(b->d[group & 3]) << 7)));
+            sums[row] += d * (dot(y0, nvfp4_low(q0)) + dot(y1, nvfp4_low(q1))
+                            + dot(y2, nvfp4_low(q0 >> 4)) + dot(y3, nvfp4_low(q1 >> 4)));
+        }
+    }
+    const float scale = outer[expert_id] * 0x1p22f;
+    for (int row = 0; row < rows; ++row) {
+        const float sum = simd_sum(sums[row]);
+        if (tiisg == 0) dst[output_row * p.ne0 + first_row + row] = sum * scale;
     }
 }
 
