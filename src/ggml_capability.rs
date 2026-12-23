@@ -289,6 +289,8 @@ pub enum GgmlKernelRoute {
     EmbeddingQ5K,
     EmbeddingQ6K,
     EmbeddingQ8_0,
+    /// Every other block type, read by the shared block readers.
+    EmbeddingBlock,
 }
 
 /// Stable reason why an exact GGUF request is not executable.
@@ -440,24 +442,20 @@ fn quantized_matmul_type(ggml_type: GgmlType) -> bool {
             | GgmlType::Q5_1
             | GgmlType::IQ4_NL
             | GgmlType::IQ4_XS
-    ) || expert_only_type(ggml_type)
-}
-
-/// Block types whose only native kernels are expert-routed (`mv_id`/`mm_id`).
-/// IQ grid formats and MXFP4 ship no dense mv or mm kernel.
-fn expert_only_type(ggml_type: GgmlType) -> bool {
-    matches!(
-        ggml_type,
-        GgmlType::IQ2_XXS
+            | GgmlType::Q4_1
+            | GgmlType::IQ2_XXS
             | GgmlType::IQ3_XXS
             | GgmlType::IQ2_S
             | GgmlType::IQ2_XS
             | GgmlType::IQ1_S
             | GgmlType::IQ1_M
-            | GgmlType::Q1_0
             | GgmlType::IQ3_S
-            | GgmlType::MXFP4
-    )
+    ) || expert_only_type(ggml_type)
+}
+
+/// Block types whose only native kernels are expert-routed (`mv_id`/`mm_id`).
+fn expert_only_type(ggml_type: GgmlType) -> bool {
+    matches!(ggml_type, GgmlType::Q1_0 | GgmlType::MXFP4)
 }
 
 fn dense_kernel_missing(request: &GgmlCapabilityRequest) -> Option<GgmlCapability> {
@@ -756,7 +754,7 @@ pub(crate) fn plan_dense_auto_route(
     if routing.dense_decode_mv_ext && mv_ext_width_supported && k >= 32 {
         return DenseAutoPlan::WidthMvExt;
     }
-    if m > MM_ROUTING_THRESHOLD && k >= 32 && ggml_type != GgmlType::IQ4_XS {
+    if m > MM_ROUTING_THRESHOLD && k >= 32 {
         DenseAutoPlan::Mm
     } else {
         DenseAutoPlan::Mv
@@ -904,11 +902,7 @@ fn dense_auto(request: &GgmlCapabilityRequest, bytes: u64) -> GgmlCapability {
                 GgmlScratchRequirement::None,
                 1,
                 0,
-                if request.ggml_type == GgmlType::IQ4_XS && m > MM_ROUTING_THRESHOLD {
-                    "IQ4_XS dense prompt falls back to matvec because no dense MM kernel exists"
-                } else {
-                    "GGUF dense matvec route"
-                },
+                "GGUF dense matvec route",
             )
         }
     }
@@ -918,6 +912,13 @@ fn batched_mv(request: &GgmlCapabilityRequest, batch: u32, bytes: u64) -> GgmlCa
     let (m, _, _) = request.invocation.dimensions();
     if let Some(rejection) = dense_kernel_missing(request) {
         return rejection;
+    }
+    if request.ggml_type.dense_mv_uses_expert_kernel() {
+        return GgmlCapability::unsupported(
+            request,
+            GgmlRejectionCode::UnsupportedType,
+            format!("{:?} has no batched dense mat-vec", request.ggml_type),
+        );
     }
     if batch == 0 || m > MM_ROUTING_THRESHOLD {
         return GgmlCapability::unsupported(
@@ -959,11 +960,11 @@ fn batched_mm(
     if let Some(rejection) = dense_kernel_missing(request) {
         return rejection;
     }
-    if batch == 0 || m <= MM_ROUTING_THRESHOLD || request.ggml_type == GgmlType::IQ4_XS {
+    if batch == 0 || m <= MM_ROUTING_THRESHOLD {
         return GgmlCapability::unsupported(
             request,
             GgmlRejectionCode::InvalidOperationContract,
-            "batched MM needs batch > 0, M > 8, and a type with a dense MM kernel",
+            "batched MM needs batch > 0 and M > 8",
         );
     }
     let Some(total_bytes) = bytes.checked_mul(u64::from(batch)) else {
@@ -1388,6 +1389,9 @@ fn embedding(request: &GgmlCapabilityRequest, bytes: u64) -> GgmlCapability {
         GgmlType::Q5_K => GgmlKernelRoute::EmbeddingQ5K,
         GgmlType::Q6_K => GgmlKernelRoute::EmbeddingQ6K,
         GgmlType::Q8_0 => GgmlKernelRoute::EmbeddingQ8_0,
+        other if crate::ops::embedding_kquant::block_kernels(other).is_some() => {
+            GgmlKernelRoute::EmbeddingBlock
+        }
         other => {
             return GgmlCapability::unsupported(
                 request,

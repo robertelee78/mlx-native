@@ -201,7 +201,8 @@ pub use ops::embedding_q4_0::{embedding_gather_q4_0, EmbeddingQ4_0Params};
 pub use ops::embedding_q5_0::{embedding_gather_q5_0, EmbeddingQ5_0Params};
 pub use ops::embedding_q4_k::{embedding_gather_q4_k, EmbeddingQ4KParams};
 pub use ops::embedding_kquant::{
-    embedding_gather_q5_k, embedding_gather_q6_k, EmbeddingQ5KParams, EmbeddingQ6KParams,
+    embedding_gather_block, embedding_gather_q5_k, embedding_gather_q6_k, EmbeddingBlockParams,
+    EmbeddingQ5KParams, EmbeddingQ6KParams,
 };
 pub use ops::embedding_q8_0::{embedding_gather_q8_0, EmbeddingQ8_0Params};
 pub use ops::q_gate_deinterleave::{dispatch_q_gate_deinterleave_f32, QGateDeinterleaveParams};
@@ -269,7 +270,8 @@ pub use ops::quantized_matmul_id_ggml::{
     quantized_matmul_id_ggml_prepared_fused_gate_up_silu_mm_q6_k,
     quantized_matmul_id_ggml_mv_grouped_geglu, quantized_matmul_id_ggml_mv_masked,
     quantized_matmul_id_ggml_mv_q4_k_nr2, quantized_matmul_id_ggml_mv_q4_k_nr2_masked,
-    quantized_matmul_id_ggml_mv_with_policy, quantized_matmul_id_swiglu_q4_0,
+    quantized_matmul_id_ggml_mv_with_policy, quantized_matmul_id_nvfp4,
+    quantized_matmul_id_nvfp4_pooled, quantized_matmul_id_swiglu_q4_0,
     GgmlIdMmDispatchParams, GgmlQuantizedMatmulIdParams, GroupedM8Epilogue, GroupedM8Input,
     IdMmScratch, MoeTilesBuffers, MoeTilesFusedBuffers, MoeTilesFusedMask, MoeTilesFusedParams,
     MoeTilesFusedStage, MoeTilesFusedWeights, MoeTilesParams, PreparedGroupedM8Experts,

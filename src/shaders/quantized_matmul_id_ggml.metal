@@ -183,6 +183,12 @@ constant int8_t mxfp4_doubled[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
+// GGML wire 40: four E4M3 scales, then 64 E2M1 codes (36 bytes).
+typedef struct {
+    uint8_t d[4];
+    uint8_t qs[32];
+} block_nvfp4;
+
 inline float mxfp4_half_scale(uint8_t e) {
     return as_type<float>(e < 2 ? (0x00200000u << e) : (uint(e - 1) << 23));
 }
@@ -258,6 +264,12 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
 static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+typedef struct {
+    half    d;
+    half    m;
+    uint8_t qs[16];
+} block_q4_1;
+static_assert(sizeof(block_q4_1) == 20, "Q4_1 block geometry");
 // The fp16 scale is spread over the top nibble of each scale word.
 inline float iq1_m_scale(device const block_iq1_m * xb) {
     device const uint16_t * sc = xb->scales;
@@ -2540,6 +2552,56 @@ kernel void kernel_mul_mv_id_mxfp4_f32(
     }
 }
 
+// Read as half, E2M1 bits are the value * 2^-14 and E4M3 bits * 2^-8.
+inline float4 nvfp4_low(ushort4 q) {
+    return float4(as_type<half4>(((q & 7) << 9) | ((q & 8) << 12)));
+}
+
+// One lane takes a 16-value scale group; four rows per SIMD group.
+// outer: one F32 factor per expert.
+kernel void kernel_mul_mv_id_nvfp4_f32(
+    device const char * src0 [[buffer(0)]],
+    device const float * src1 [[buffer(1)]],
+    device float * dst [[buffer(2)]],
+    device const uint * ids [[buffer(3)]],
+    constant GgmlMatvecIdParams & p [[buffer(4)]],
+    device const float * outer [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]]
+) {
+    const int output_row = tgpig.y;
+    if (output_row >= p.ne1) return;
+    const uint expert_id = ids[output_row];
+    const int first_row = (tgpig.x * N_SIMDGROUP + sgitg) * N_DST;
+    if (poison_invalid_expert_id(
+            dst, p, expert_id, output_row, first_row, N_DST, tiisg == 0)) return;
+    const int nb = p.ne00 / 64;
+    device const block_nvfp4 * x = (device const block_nvfp4 *)(
+        src0 + expert_id * p.expert_stride);
+    device const float * y = src1 + (output_row / p.top_k) * p.ne10;
+    const int rows = min(int(N_DST), int(p.ne01) - first_row);
+    float sums[N_DST] = {0.f};
+    for (int group = tiisg; group < nb * 4; group += 32) {
+        device const packed_float4 * yb = (device const packed_float4 *)(y + group * 16);
+        const float4 y0 = yb[0], y1 = yb[1], y2 = yb[2], y3 = yb[3];
+        for (int row = 0; row < rows; ++row) {
+            device const block_nvfp4 * b = x + (first_row + row) * nb + group / 4;
+            device const packed_uchar4 * qs =
+                (device const packed_uchar4 *)(b->qs + (group & 3) * 8);
+            const ushort4 q0 = ushort4(uchar4(qs[0])), q1 = ushort4(uchar4(qs[1]));
+            const float d = float(as_type<half>(ushort(ushort(b->d[group & 3]) << 7)));
+            sums[row] += d * (dot(y0, nvfp4_low(q0)) + dot(y1, nvfp4_low(q1))
+                            + dot(y2, nvfp4_low(q0 >> 4)) + dot(y3, nvfp4_low(q1 >> 4)));
+        }
+    }
+    const float scale = outer[expert_id] * 0x1p22f;
+    for (int row = 0; row < rows; ++row) {
+        const float sum = simd_sum(sums[row]);
+        if (tiisg == 0) dst[output_row * p.ne0 + first_row + row] = sum * scale;
+    }
+}
+
 // ====================================================================
 // Q5_K expert-indexed mat-vec kernel
 // ====================================================================
@@ -3600,6 +3662,18 @@ inline float dot_iq32(device const block_q1_0 * xb, int ib, thread const float *
     return float(xb->d) * (sum[0] + sum[1] + sum[2] + sum[3]);
 }
 
+// Q4_1 has 32 values per block, so one group: values 0..15 are the low nibbles.
+inline float dot_iq32(device const block_q4_1 * xb, int, thread const float * y) {
+    float2 sum = 0.f;
+    float total = 0.f;
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t q = xb->qs[i];
+        sum += float2(y[i], y[i + 16]) * float2(q & 15, q >> 4);
+        total += y[i] + y[i + 16];
+    }
+    return float(xb->d) * (sum[0] + sum[1]) + float(xb->m) * total;
+}
+
 // Two independent simdgroups, each reusing its input over four expert rows.
 template <typename block_q, int BLOCK_VALUES = QK_K>
 kernel void kernel_mul_mv_id_iq_f32_impl(
@@ -3654,6 +3728,11 @@ kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_s>(
 
 template [[host_name("kernel_mul_mv_id_iq1_m_f32")]]
 kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_m>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_q4_1_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_q4_1, 32>(
     device const char *, device const float *, device float *, device const uint *,
     constant GgmlMatvecIdParams &, uint3, uint, uint);
 

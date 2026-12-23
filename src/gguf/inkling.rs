@@ -13,6 +13,10 @@ fn invalid(message: &str) -> MlxError {
     MlxError::GgufParseError(format!("Inkling expert: {message}"))
 }
 
+fn nvfp4(tensor: &str, message: &str) -> MlxError {
+    MlxError::GgufParseError(format!("NVFP4 tensor '{tensor}' {message}"))
+}
+
 /// Only a checked pair can supply the NVFP4 outer factor. MXFP8 has no outer factor.
 #[derive(Clone, Copy, Debug)]
 pub struct ExpertCodec(Option<f32>);
@@ -213,7 +217,11 @@ impl ExpertRows<'_> {
         wire: &mut [u8],
         dst: &mut [f32],
     ) -> Result<()> {
-        let shape = &self.source.tensor_info().shape;
+        let shape = match self.source.tensor_info().shape[..] {
+            [rows, width] => [1, rows, width],
+            [experts, rows, width] => [experts, rows, width],
+            _ => return Err(invalid("expected [experts, rows, width]")),
+        };
         if expert >= shape[0]
             || row >= shape[1]
             || wire.len() != self.row_bytes
@@ -235,7 +243,8 @@ impl ExpertRows<'_> {
         let info = self.source.tensor_info();
         let block_bytes = info.ggml_type.block_bytes() as usize;
         let block_values = info.ggml_type.block_values() as usize;
-        let per_expert = output.len() / info.shape[0];
+        let experts = if info.shape.len() == 2 { 1 } else { info.shape[0] };
+        let per_expert = output.len() / experts;
         let blocks = (per_expert / block_values).min(256 * 1024 / block_bytes);
         let mut wire = vec![0; blocks * block_bytes];
         let mut offset = self.source.range().start;
@@ -258,6 +267,50 @@ impl GgufFile {
     pub(super) fn is_packed_expert(&self, info: &TensorInfo) -> bool {
         matches!(info.ggml_type, GgmlType::NVFP4 | GgmlType::MXFP8)
             && self.metadata.contains_key(ENCODING_KEY)
+    }
+
+    /// Outer factors of an ordinary NVFP4 weight, as public files store them:
+    /// `<base>.scale`, F32, one direct multiplier per expert of an
+    /// `[experts, rows, width]` bank, or one for a `[rows, width]` matrix.
+    /// A file quantized without outer factors has no such tensor; every
+    /// factor is then one.
+    pub fn nvfp4_scale(&self, name: &str) -> Result<Vec<f32>> {
+        let source = self.tensor_source(name)?;
+        let info = source.tensor_info();
+        let count = match info.shape[..] {
+            [experts, _, _] => experts,
+            [_, _] => 1,
+            _ => return Err(nvfp4(name, "is not a matrix or a bank of experts")),
+        };
+        if info.ggml_type != GgmlType::NVFP4 {
+            return Err(nvfp4(name, "is not NVFP4"));
+        }
+        let scale = match name.strip_suffix(".weight") {
+            Some(base) => format!("{base}.scale"),
+            None => return Err(nvfp4(name, "does not end in .weight")),
+        };
+        let Some(info) = self.tensor_info(&scale) else {
+            return Ok(vec![1.; count]);
+        };
+        if info.ggml_type != GgmlType::F32 || info.shape != [count] {
+            return Err(nvfp4(&scale, &format!("must be F32 [{count}]")));
+        }
+        let factors = self.read_tensor_f32_host(&scale)?;
+        if !factors.iter().all(|v| v.is_finite()) {
+            return Err(nvfp4(&scale, "holds a non-finite factor"));
+        }
+        Ok(factors)
+    }
+
+    /// Rows of an ordinary NVFP4 weight with [`Self::nvfp4_scale`] applied.
+    /// A `[rows, width]` matrix reads as expert zero.
+    pub fn nvfp4_rows(&self, name: &str) -> Result<ExpertRows<'_>> {
+        let factors = self.nvfp4_scale(name)?;
+        let source = self.tensor_source(name)?;
+        let info = source.tensor_info();
+        let width = *info.shape.last().unwrap_or(&1);
+        let row_bytes = info.byte_len / (info.shape.iter().product::<usize>() / width);
+        Ok(ExpertRows { source, factors, row_bytes })
     }
 
     /// Check every outer scale before reading the first expert payload byte.

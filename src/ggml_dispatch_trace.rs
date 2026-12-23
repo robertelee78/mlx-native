@@ -212,6 +212,20 @@ fn validate_dense_dispatches(
                 (GgmlType::Q8_0, true) => {
                     ("kernel_mul_mv_q8_0_f32_nr2", 2, [32, 4, 1], vec![(0, 256)])
                 }
+                (kind, false) if kind.dense_mv_uses_expert_kernel() => {
+                    let kernel = kind.id_kernel_name()?;
+                    let shared =
+                        crate::ops::quantized_matmul_id_ggml::mv_id_shared_bytes(kind);
+                    require_dispatch(
+                        dispatch,
+                        kernel,
+                        kernel,
+                        [div_ceil_u64(n, 8), u64::from(m), 1],
+                        [32, 2, 1],
+                        &shared.map(|bytes| (0, bytes)).into_iter().collect::<Vec<_>>(),
+                    )?;
+                    return Ok(GgmlResolvedKernelRoute::DenseMv);
+                }
                 (kind, false) => {
                     let (align, threads) = match kind {
                         GgmlType::Q4_0

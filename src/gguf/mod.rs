@@ -82,6 +82,7 @@ const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_F16: u32 = 1;
 const GGML_TYPE_Q4_0: u32 = 2;
 const GGML_TYPE_Q5_0: u32 = 6;
+const GGML_TYPE_Q4_1: u32 = 3;
 const GGML_TYPE_Q5_1: u32 = 7;
 const GGML_TYPE_Q8_0: u32 = 8;
 const GGML_TYPE_Q2_K: u32 = 10;
@@ -429,6 +430,7 @@ fn ggml_type_from_u32(id: u32) -> Result<GgmlType> {
         GGML_TYPE_F16 => Ok(GgmlType::F16),
         GGML_TYPE_Q4_0 => Ok(GgmlType::Q4_0),
         GGML_TYPE_Q5_0 => Ok(GgmlType::Q5_0),
+        GGML_TYPE_Q4_1 => Ok(GgmlType::Q4_1),
         GGML_TYPE_Q5_1 => Ok(GgmlType::Q5_1),
         GGML_TYPE_Q8_0 => Ok(GgmlType::Q8_0),
         GGML_TYPE_Q2_K => Ok(GgmlType::Q2_K),
@@ -1381,6 +1383,26 @@ pub fn test_only_compute_byte_len(shape: &[usize], ggml_type: GgmlType) -> Resul
     compute_byte_len(shape, ggml_type)
 }
 
+/// Decode whole blocks of one GGML type into F32 without allocating.
+///
+/// This is the decoder [`GgufFile::load_tensor_f32`] uses. `data` must be a
+/// non-zero number of complete blocks and `out` exactly their values, so any
+/// row or run of rows can be decoded on its own. NVFP4 also needs its outer
+/// factor and is refused here; read it with [`GgufFile::nvfp4_rows`].
+pub fn decode_ggml_to_f32(data: &[u8], kind: GgmlType, out: &mut [f32]) -> Result<()> {
+    let block_bytes = kind.block_bytes() as usize;
+    let values = (data.len() / block_bytes).checked_mul(kind.block_values() as usize);
+    if data.is_empty() || data.len() % block_bytes != 0 || values != Some(out.len()) {
+        return Err(MlxError::InvalidArgument(format!(
+            "{kind:?} decode needs complete {block_bytes}-byte blocks of {} values, got {} bytes for {} values",
+            kind.block_values(),
+            data.len(),
+            out.len()
+        )));
+    }
+    dequantize_to_f32(data, kind, out)
+}
+
 /// Dequantize raw GGML block data to f32.
 fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Result<()> {
     match ggml_type {
@@ -1397,6 +1419,7 @@ fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Re
         GgmlType::Q5_K => dequantize_q5_k(data, output),
         GgmlType::I16 => dequantize_i16(data, output),
         GgmlType::I32 => dequantize_i32(data, output),
+        GgmlType::Q4_1 => iq::decode_q4_1(data, output),
         GgmlType::Q5_1 => dequantize_q5_1(data, output),
         GgmlType::IQ4_NL => dequantize_iq4_nl(data, output),
         GgmlType::IQ4_XS => dequantize_iq4_xs(data, output),
@@ -1587,8 +1610,12 @@ impl GgufFile {
                 info.name
             )));
         }
-        if self.is_packed_expert(info) {
-            let rows = self.inkling_expert_rows(name)?;
+        if self.is_packed_expert(info) || info.ggml_type == GgmlType::NVFP4 {
+            let rows = if self.is_packed_expert(info) {
+                self.inkling_expert_rows(name)?
+            } else {
+                self.nvfp4_rows(name)?
+            };
             let mut values = Vec::new();
             values.try_reserve_exact(total_elements)
                 .map_err(|_| MlxError::GgufParseError("expert output too large".into()))?;
@@ -1774,6 +1801,7 @@ impl GgufFile {
             | GgmlType::Q5_K
             | GgmlType::Q6_K
             | GgmlType::I16
+            | GgmlType::Q4_1
             | GgmlType::Q5_1
             | GgmlType::IQ4_NL
             | GgmlType::MXFP4
@@ -1863,8 +1891,12 @@ impl GgufFile {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
 
-        if self.is_packed_expert(info) {
-            let rows = self.inkling_expert_rows(name)?;
+        if self.is_packed_expert(info) || info.ggml_type == GgmlType::NVFP4 {
+            let rows = if self.is_packed_expert(info) {
+                self.inkling_expert_rows(name)?
+            } else {
+                self.nvfp4_rows(name)?
+            };
             let bytes = info.shape.iter().try_fold(4usize, |size, dim| size.checked_mul(*dim))
                 .ok_or_else(|| MlxError::GgufParseError("expert F32 length overflow".into()))?;
             let mut buf = device.alloc_buffer(bytes, DType::F32, info.shape.clone())?;
@@ -2052,6 +2084,7 @@ fn raw_tensor_dtype(ggml_type: GgmlType) -> DType {
         | GgmlType::Q5_K
         | GgmlType::Q6_K
         | GgmlType::I16
+        | GgmlType::Q4_1
         | GgmlType::Q5_1
         | GgmlType::IQ4_NL
         | GgmlType::MXFP4

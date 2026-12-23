@@ -232,6 +232,12 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
 static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+typedef struct {
+    half    d;
+    half    m;
+    uint8_t qs[16];
+} block_q4_1;
+static_assert(sizeof(block_q4_1) == 20, "Q4_1 block geometry");
 // The fp16 scale is spread over the top nibble of each scale word.
 inline float iq1_m_scale(device const block_iq1_m * xb) {
     device const uint16_t * sc = xb->scales;
@@ -251,6 +257,22 @@ void dequantize_mxfp4(device const block_mxfp4 * xb, short il, thread type4x4 & 
     for (int i = 0; i < 16; ++i) {
         const uint q = (xb->qs[i] >> (4 * il)) & 15;
         reg[i / 4][i % 4] = d * float(mxfp4_doubled_mm[q]);
+    }
+}
+
+// GGML wire 40: four E4M3 scales, then 64 E2M1 codes (36 bytes). Every
+// code * scale is exact in half. The tensor's outer factor is applied to the
+// F32 product at write-back.
+typedef struct { uint8_t d[4]; uint8_t qs[32]; } block_nvfp4;
+
+template <typename type4x4>
+void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
+    // E4M3 bits read as half are the scale * 2^-8; doubled codes * 2^7.
+    const half d = as_type<half>(ushort(ushort(xb->d[il]) << 7)) * 128.0h;
+    device const uint8_t * qs = xb->qs + 8 * il;
+    for (int i = 0; i < 8; ++i) {
+        reg[i / 4][i % 4] = d * half(mxfp4_doubled_mm[qs[i] & 15]);
+        reg[2 + i / 4][i % 4] = d * half(mxfp4_doubled_mm[qs[i] >> 4]);
     }
 }
 
@@ -1762,6 +1784,14 @@ void dequantize_iq1_s(device const block_iq1_s * xb, short il, thread type4x4 & 
 }
 
 template <typename type4x4>
+void dequantize_q4_1(device const block_q4_1 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    const float m = xb->m;
+    for (int i = 0; i < 16; ++i)
+        reg[i / 4][i % 4] = d * float((xb->qs[i] >> (4 * il)) & 15) + m;
+}
+
+template <typename type4x4>
 void dequantize_iq1_m(device const block_iq1_m * xb, short il, thread type4x4 & reg) {
     const int group = il / 2;
     const uint8_t qh = xb->qh[il];
@@ -2255,7 +2285,7 @@ kernel void hf2q_mul_mm_id_map0c_impl<8>(
 // tiles and copy rows out.
 
 
-template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), bool COMPACT = false, bool PREPARED = false, bool Q6 = false>
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), bool COMPACT = false, bool PREPARED = false, bool Q6 = false, bool SCALED = false>
 inline void hf2q_mul_mm_id_core(
         constant GgmlMatmulIdMm_MmParams & args,
         device const char * src0,
@@ -2268,7 +2298,8 @@ inline void hf2q_mul_mm_id_core(
         uint3  tgpig,
         ushort tiitg,
         ushort tiisg,
-        ushort sgitg) {
+        ushort sgitg,
+        device const float * outer = nullptr) {
 
     threadgroup half  * sa = (threadgroup half  *)(shmem);
     threadgroup float * sb = (threadgroup float *)(shmem + 4096);
@@ -2503,6 +2534,7 @@ inline void hf2q_mul_mm_id_core(
     // Each simdgroup `sgitg` strides through the tile in steps of 4 rows.
     // For each owned row j (within the tile), look up its (token, slot)
     // via hids, compute the destination address in dst, and copy.
+    const float scale = SCALED ? outer[im] : 1.0f;
     for (short j = sgitg; j < nr1; j += 4) {
         const int id = ids_i32[list_base + j];
 
@@ -2532,12 +2564,12 @@ inline void hf2q_mul_mm_id_core(
 
         int i = tiisg;
         for (; i < nr0/4; i += 32) {
-            *(D4 + i) = *(C4 + i);
+            *(D4 + i) = SCALED ? *(C4 + i) * scale : *(C4 + i);
         }
 
         i = (4*(nr0/4)) + tiisg;
         for (; i < nr0; i += 32) {
-            *(D + i) = *(C + i);
+            *(D + i) = SCALED ? *(C + i) * scale : *(C + i);
         }
     }
 }
@@ -2558,6 +2590,37 @@ kernel void hf2q_mul_mm_id_impl(
     hf2q_mul_mm_id_core<block_q, nl, dequantize_func, COMPACT>(
         args, src0, src1, htpe, hids, dst, nullptr, shmem, tgpig, tiitg, tiisg, sgitg);
 }
+
+// The same tile kernel with one F32 factor per expert on the output.
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), bool COMPACT = false>
+kernel void hf2q_mul_mm_id_scaled_impl(
+        constant GgmlMatmulIdMm_MmParams & args [[buffer(0)]],
+        device const char * src0 [[buffer(1)]],
+        device const char * src1 [[buffer(2)]],
+        device const char * htpe [[buffer(3)]],
+        device const char * hids [[buffer(4)]],
+        device       char * dst  [[buffer(5)]],
+        device const float * outer [[buffer(6)]],
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    hf2q_mul_mm_id_core<block_q, nl, dequantize_func, COMPACT, false, false, true>(
+        args, src0, src1, htpe, hids, dst, nullptr, shmem, tgpig, tiitg, tiisg, sgitg, outer);
+}
+
+template [[host_name("kernel_mul_mm_id_nvfp4_f32")]]
+kernel void hf2q_mul_mm_id_scaled_impl<block_nvfp4, 4, dequantize_nvfp4>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, device const float *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_nvfp4_f32_c")]]
+kernel void hf2q_mul_mm_id_scaled_impl<block_nvfp4, 4, dequantize_nvfp4, true>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, device const float *, threadgroup char *, uint3, ushort, ushort, ushort);
 
 // Template instantiations for the three quant types our GGUF uses.
 
@@ -2679,6 +2742,12 @@ kernel void hf2q_mul_mm_id_impl<block_iq1_s, QK_NL, dequantize_iq1_s>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_q4_1_f32")]]
+kernel void hf2q_mul_mm_id_impl<block_q4_1, 2, dequantize_q4_1>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_iq1_m_f32")]]
 kernel void hf2q_mul_mm_id_impl<block_iq1_m, QK_NL, dequantize_iq1_m>(
     constant GgmlMatmulIdMm_MmParams &,
@@ -2796,6 +2865,12 @@ kernel void hf2q_mul_mm_id_impl<block_iq2_xs, QK_NL, dequantize_iq2_xs, true>(
 
 template [[host_name("kernel_mul_mm_id_iq1_s_f32_c")]]
 kernel void hf2q_mul_mm_id_impl<block_iq1_s, QK_NL, dequantize_iq1_s, true>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_q4_1_f32_c")]]
+kernel void hf2q_mul_mm_id_impl<block_q4_1, 2, dequantize_q4_1, true>(
     constant GgmlMatmulIdMm_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);

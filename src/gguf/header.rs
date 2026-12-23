@@ -200,8 +200,6 @@ pub(super) fn parse_with_encoding<R:Read+Seek>(inner:R,limits:Option<GgufHeaderL
                 } else {
                     GgmlType::F8_E4M3
                 }
-            } else if ggml_type_id == GGML_TYPE_NVFP4 && !packed {
-                return Err(bad("NVFP4 requires explicit companion encoding"));
             } else {
                 ggml_type_from_u32(ggml_type_id)
                     .map_err(|e| if reader.limits.is_some(){bad(&format!("bounded tensor type/shape: {e}"))}else{MlxError::GgufParseError(format!("tensor '{name}': {e}"))})?

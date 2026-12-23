@@ -304,33 +304,8 @@ fn short_prompt_is_valid_but_reports_width_route_as_fallback() {
 }
 
 #[test]
-fn iq4_xs_prompt_exposes_matvec_fallback() {
-    let mut request = dense_request(2_048, GgmlWorkloadClass::Prompt);
-    request.ggml_type = GgmlType::IQ4_XS;
-    let capability = ggml_capability(request);
-    assert!(capability.executable);
-    assert_eq!(capability.route, Some(GgmlKernelRoute::DenseMv));
-    assert!(!capability.specialized_for_workload);
-    assert!(capability.correctness_fallback);
-}
-
-#[test]
-fn iq2_xxs_is_expert_only() {
-    // Dense mv, dense mm, batched and fused dense routes have no kernel.
-    for (m, workload) in [
-        (1, GgmlWorkloadClass::DecodeSingle),
-        (4, GgmlWorkloadClass::ContinuousWidth),
-        (2_048, GgmlWorkloadClass::Prompt),
-    ] {
-        let mut request = dense_request(m, workload);
-        request.ggml_type = GgmlType::IQ2_XXS;
-        let capability = ggml_capability(request);
-        assert!(!capability.executable, "dense m={m}");
-        assert_eq!(
-            capability.rejection_code,
-            Some(GgmlRejectionCode::UnsupportedType)
-        );
-    }
+fn iq2_xxs_routes_are_exact() {
+    // No batched mat-vec and no fused gate/up kernel.
     let mut request = dense_request(1, GgmlWorkloadClass::DecodeSingle);
     request.ggml_type = GgmlType::IQ2_XXS;
     request.invocation = GgmlInvocation::DenseBatchedMv {
@@ -344,15 +319,6 @@ fn iq2_xxs_is_expert_only() {
         m: 1,
         n: 2_048,
         k: 4_096,
-    };
-    assert!(!ggml_capability(request).executable);
-    request.workload = GgmlWorkloadClass::Prompt;
-    request.invocation = GgmlInvocation::DenseBatchedMm {
-        batch: 2,
-        m: 64,
-        n: 2_048,
-        k: 4_096,
-        input_layout: GgmlBatchedInputLayout::Contiguous,
     };
     assert!(!ggml_capability(request).executable);
 
@@ -395,7 +361,7 @@ fn iq2_xxs_is_expert_only() {
 }
 
 #[test]
-fn iq_formats_admit_v41_experts_without_claiming_dense_kernels() {
+fn iq_formats_admit_v41_experts_and_only_q1_0_lacks_dense_kernels() {
     for ggml_type in [
         GgmlType::IQ3_XXS,
         GgmlType::IQ2_S,
@@ -416,8 +382,7 @@ fn iq_formats_admit_v41_experts_without_claiming_dense_kernels() {
                     GgmlWorkloadClass::Prompt
                 };
                 request.invocation = GgmlInvocation::DenseAuto { m: tokens, n, k };
-                assert_eq!(ggml_capability(request).rejection_code,
-                    Some(GgmlRejectionCode::UnsupportedType));
+                assert_eq!(ggml_capability(request).executable, ggml_type != GgmlType::Q1_0);
                 let shape = GgmlExpertShape {
                     n_tokens: tokens, n, k, top_k: 8, n_experts: 384,
                     expert_stride_bytes: matrix_bytes,
@@ -834,11 +799,16 @@ fn embedding_contract_is_exact() {
     assert_eq!(bf16.route, Some(GgmlKernelRoute::EmbeddingBF16));
     assert_eq!(bf16.minimum_weight_buffer_bytes, 151_936_u64 * 5_120 * 2);
     request.ggml_type = GgmlType::Q5_1;
+    assert_eq!(
+        ggml_capability(request).route,
+        Some(GgmlKernelRoute::EmbeddingBlock)
+    );
+    request.ggml_type = GgmlType::MXFP4;
     let unsupported = ggml_capability(request);
     assert!(!unsupported.executable);
     assert_eq!(
         unsupported.rejection_code,
-        Some(GgmlRejectionCode::UnsupportedType)
+        Some(GgmlRejectionCode::UnsupportedOperation)
     );
 }
 

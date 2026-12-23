@@ -36,6 +36,9 @@ use crate::ops::quantized_matmul_ggml::GgmlType;
 use crate::ops::tensor_kernels::{require_tensor_kernel_family, TensorKernelFamily};
 
 pub mod served_mxfp4;
+mod nvfp4;
+use nvfp4::validate_outer;
+pub use nvfp4::{quantized_matmul_id_nvfp4, quantized_matmul_id_nvfp4_pooled};
 mod moe_tiles;
 pub use moe_tiles::{
     moe_tiles_column_tile_exact, moe_tiles_down, moe_tiles_gate_up, moe_tiles_gather,
@@ -135,7 +138,7 @@ pub struct GgmlQuantizedMatmulIdParams {
 
 impl GgmlType {
     /// Metal kernel function name for the mat-vec `_id` variant.
-    fn id_kernel_name(self) -> Result<&'static str> {
+    pub(crate) fn id_kernel_name(self) -> Result<&'static str> {
         Ok(match self {
             GgmlType::Q4_0 => "kernel_mul_mv_id_q4_0_f32",
             GgmlType::Q5_0 => "kernel_mul_mv_id_q5_0_f32",
@@ -151,8 +154,9 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mv_id_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mv_id_iq4_nl_f32",
             GgmlType::MXFP4 => "kernel_mul_mv_id_mxfp4_f32",
+            GgmlType::NVFP4 => "kernel_mul_mv_id_nvfp4_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4 | GgmlType::Q2_0
+            | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mv" });
             }
@@ -168,6 +172,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mv_id_iq1_s_f32",
             GgmlType::IQ1_M => "kernel_mul_mv_id_iq1_m_f32",
             GgmlType::Q1_0 => "kernel_mul_mv_id_q1_0_f32",
+            GgmlType::Q4_1 => "kernel_mul_mv_id_q4_1_f32",
             GgmlType::IQ3_S => "kernel_mul_mv_id_iq3_s_f32",
         })
     }
@@ -191,8 +196,9 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_id_q5_1_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32",
+            GgmlType::NVFP4 => "kernel_mul_mm_id_nvfp4_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4 | GgmlType::Q2_0
+            | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mm" });
             }
@@ -208,6 +214,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_f32",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_f32",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_f32",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_f32",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32",
         })
     }
@@ -230,8 +237,9 @@ impl GgmlType {
             GgmlType::Q5_1 => "kernel_mul_mm_id_q5_1_tensor_f32",
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32",
+            GgmlType::NVFP4 => "kernel_mul_mm_id_nvfp4_tensor_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4 | GgmlType::Q2_0
+            | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_tensor_mm" });
             }
@@ -247,6 +255,7 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_tensor_f32",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_tensor_f32",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_tensor_f32",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_tensor_f32",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32",
         })
     }
@@ -272,10 +281,12 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_f32_c",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_f32_c",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_f32_c",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_f32_c",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32_c",
+            GgmlType::NVFP4 => "kernel_mul_mm_id_nvfp4_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4 | GgmlType::Q2_0
+            | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_mm" });
             }
@@ -303,10 +314,12 @@ impl GgmlType {
             GgmlType::IQ1_S => "kernel_mul_mm_id_iq1_s_tensor_f32_c",
             GgmlType::IQ1_M => "kernel_mul_mm_id_iq1_m_tensor_f32_c",
             GgmlType::Q1_0 => "kernel_mul_mm_id_q1_0_tensor_f32_c",
+            GgmlType::Q4_1 => "kernel_mul_mm_id_q4_1_tensor_f32_c",
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32_c",
+            GgmlType::NVFP4 => "kernel_mul_mm_id_nvfp4_tensor_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4 | GgmlType::Q2_0
+            | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_tensor_mm" });
             }
@@ -555,7 +568,7 @@ pub fn quantized_matmul_id_ggml_mv_masked(
     validate_id_call(input, weight, ids, output, params, params.n)?;
     let routing = ggml_routing_policy_for_registry(registry);
     dispatch_id_mv(
-        encoder, registry, device, input, weight, ids, output, params, &routing, true,
+        encoder, registry, device, input, weight, None, ids, output, params, &routing, true,
     )
 }
 
@@ -804,7 +817,7 @@ fn quantized_matmul_id_ggml_impl(
     }
 
     dispatch_id_mv(
-        encoder, registry, device, input, weight, ids, output, params, routing, false,
+        encoder, registry, device, input, weight, None, ids, output, params, routing, false,
     )
 }
 
@@ -950,6 +963,7 @@ pub fn quantized_matmul_id_ggml_pooled_with_policy(
         device,
         input,
         weight,
+        None,
         ids,
         output,
         scratch,
@@ -1210,6 +1224,7 @@ pub fn quantized_matmul_id_ggml_pooled_pair_with_policy(
         device,
         input,
         first_weight,
+        None,
         ids,
         first_output,
         scratch,
@@ -1224,6 +1239,7 @@ pub fn quantized_matmul_id_ggml_pooled_pair_with_policy(
         device,
         input,
         second_weight,
+        None,
         ids,
         second_output,
         scratch,
@@ -1284,6 +1300,7 @@ pub fn quantized_matmul_id_ggml_pooled_slotted_with_policy(
         device,
         input,
         weight,
+        None,
         ids,
         output,
         scratch,
@@ -1351,6 +1368,7 @@ pub fn quantized_matmul_id_ggml_pooled_slotted_reusing_schedule_with_policy(
         device,
         input,
         weight,
+        None,
         ids,
         output,
         scratch,
@@ -1374,6 +1392,7 @@ fn quantized_matmul_id_ggml_pooled_impl(
     device: &MlxDevice,
     input: &MlxBuffer,
     weight: &MlxBuffer,
+    outer: Option<&MlxBuffer>,
     ids: &MlxBuffer,
     output: &MlxBuffer,
     scratch: &mut IdMmScratch,
@@ -1520,6 +1539,7 @@ fn quantized_matmul_id_ggml_pooled_impl(
             device,
             input,
             weight,
+        outer,
             ids,
             output,
             scratch,
@@ -1538,7 +1558,7 @@ fn quantized_matmul_id_ggml_pooled_impl(
     }
 
     dispatch_id_mv(
-        encoder, registry, device, input, weight, ids, output, params, routing, false,
+        encoder, registry, device, input, weight, outer, ids, output, params, routing, false,
     )
 }
 
@@ -1603,6 +1623,70 @@ fn mv_id_gpu_params(
     }
 }
 
+/// Threadgroup memory the grid `_id` mat-vec kernels stage their tables in.
+pub(crate) fn mv_id_shared_bytes(ggml_type: GgmlType) -> Option<u64> {
+    match ggml_type {
+        GgmlType::IQ2_XXS => Some(IQ2_XXS_MV_ID_SHARED_BYTES),
+        GgmlType::IQ3_XXS => Some(IQ3_XXS_MV_ID_SHARED_BYTES),
+        _ => None,
+    }
+}
+
+/// Dense mat-vec for formats whose only mat-vec kernel is expert-routed: the
+/// weight is a bank of one expert and every input row selects it.
+pub(crate) fn dispatch_dense_mv_as_one_expert(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &super::quantized_matmul_ggml::GgmlQuantizedMatmulParams,
+) -> Result<()> {
+    let ids = vec![0u32; params.m as usize];
+    let ids: &[u8] = bytemuck::cast_slice(&ids);
+    // Inline Metal arguments hold at most 4 KiB.
+    if ids.len() > 4096 {
+        return Err(MlxError::InvalidArgument(format!(
+            "dense {:?} mat-vec takes at most 1024 rows, got {}",
+            params.ggml_type, params.m
+        )));
+    }
+    let gpu_params = mv_id_gpu_params(
+        &GgmlQuantizedMatmulIdParams {
+            n_tokens: params.m,
+            top_k: 1,
+            n: params.n,
+            k: params.k,
+            n_experts: 1,
+            expert_stride: 0,
+            ggml_type: params.ggml_type,
+        },
+        false,
+    );
+    let pipeline = registry.get_pipeline(params.ggml_type.id_kernel_name()?, device.metal_device())?;
+    let bindings = [
+        (0, KernelArg::Buffer(weight)),
+        (1, KernelArg::Buffer(input)),
+        (2, KernelArg::Buffer(output)),
+        (3, KernelArg::Bytes(ids)),
+        (4, KernelArg::Bytes(as_bytes(&gpu_params))),
+    ];
+    let threadgroups =
+        metal::MTLSize::new(div_ceil(params.n as usize, 8) as u64, u64::from(params.m), 1);
+    let threads = metal::MTLSize::new(32, 2, 1);
+    if let Some(bytes) = mv_id_shared_bytes(params.ggml_type) {
+        encoder.dispatch_tracked_threadgroups_with_args_and_shared(
+            pipeline, &bindings, &[(0, bytes)], &[weight, input], &[output], threadgroups, threads,
+        );
+    } else {
+        encoder.dispatch_tracked_threadgroups_with_args(
+            pipeline, &bindings, &[weight, input], &[output], threadgroups, threads,
+        );
+    }
+    Ok(())
+}
+
 /// Matrix-vector `_id` dispatch (decode path, unchanged from pre-Phase-3).
 #[allow(clippy::too_many_arguments)]
 fn dispatch_id_mv(
@@ -1611,12 +1695,14 @@ fn dispatch_id_mv(
     device: &MlxDevice,
     input: &MlxBuffer,
     weight: &MlxBuffer,
+    outer: Option<&MlxBuffer>,
     ids: &MlxBuffer,
     output: &MlxBuffer,
     params: &GgmlQuantizedMatmulIdParams,
     routing: &GgmlRoutingPolicy,
     zero_invalid_id: bool,
 ) -> Result<()> {
+    validate_outer(params.ggml_type, params.n_experts, outer, "expert_mv")?;
     let total_rows = (params.n_tokens as usize) * (params.top_k as usize);
 
     // ADR-028 —nr0=2 variant for q6_K _id mat-vec.  Mirrors
@@ -1666,7 +1752,7 @@ fn dispatch_id_mv(
         | GgmlType::IQ4_NL
         // ADR-033 §Pi Task #16 — IQ4_XS mv_id mirrors IQ4_NL's
         // (N_SIMDGROUP=2, N_DST=4, NWG=2) launch geometry.
-        | GgmlType::IQ4_XS | GgmlType::MXFP4 => (8u64, 8u64, 8usize),
+        | GgmlType::IQ4_XS | GgmlType::MXFP4 | GgmlType::NVFP4 => (8u64, 8u64, 8usize),
         GgmlType::Q2_K => (2u64, 32u64, 8usize),
         GgmlType::Q3_K => (2u64, 32u64, 4usize),
         // Q4_K, Q5_K, and Q6_K all use the 2-row-per-threadgroup (2, 32)
@@ -1675,14 +1761,14 @@ fn dispatch_id_mv(
         GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => (2u64, 32u64, 2usize),
         // ADR-066 N-IQ2XXS — two simdgroups of 32 lanes, four rows each.
         GgmlType::IQ2_XXS | GgmlType::IQ3_XXS | GgmlType::IQ2_S => (32u64, 2u64, 8usize),
-        GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ1_M | GgmlType::Q1_0 | GgmlType::IQ3_S => {
+        GgmlType::IQ2_XS | GgmlType::IQ1_S | GgmlType::IQ1_M | GgmlType::Q1_0 | GgmlType::Q4_1 | GgmlType::IQ3_S => {
             (32u64, 2u64, 8usize)
         }
         GgmlType::F32
         | GgmlType::F16
         | GgmlType::BF16
         | GgmlType::I16
-        | GgmlType::NVFP4 | GgmlType::Q2_0
+        | GgmlType::Q2_0
         | GgmlType::MXFP8
         | GgmlType::F8_E4M3
         | GgmlType::I32 => {
@@ -1717,12 +1803,7 @@ fn dispatch_id_mv(
     let threadgroups = metal::MTLSize::new(div_ceil(n, align) as u64, m as u64, 1);
     let threads_per_tg = metal::MTLSize::new(nth0, nth1, 1);
 
-    if matches!(params.ggml_type, GgmlType::IQ2_XXS | GgmlType::IQ3_XXS) {
-        let shared_bytes = if params.ggml_type == GgmlType::IQ3_XXS {
-            IQ3_XXS_MV_ID_SHARED_BYTES
-        } else {
-            IQ2_XXS_MV_ID_SHARED_BYTES
-        };
+    if let Some(shared_bytes) = mv_id_shared_bytes(params.ggml_type) {
         encoder.encode_threadgroups_with_args_and_shared(
             pipeline,
             &[
@@ -1754,15 +1835,17 @@ fn dispatch_id_mv(
             threads_per_tg,
         );
     } else {
+        let bindings = [
+            (0, KernelArg::Buffer(weight)),
+            (1, KernelArg::Buffer(input)),
+            (2, KernelArg::Buffer(output)),
+            (3, KernelArg::Buffer(ids)),
+            (4, KernelArg::Bytes(as_bytes(&gpu_params))),
+            (5, KernelArg::Buffer(outer.unwrap_or(weight))),
+        ];
         encoder.encode_threadgroups_with_args(
             pipeline,
-            &[
-                (0, KernelArg::Buffer(weight)),
-                (1, KernelArg::Buffer(input)),
-                (2, KernelArg::Buffer(output)),
-                (3, KernelArg::Buffer(ids)),
-                (4, KernelArg::Bytes(as_bytes(&gpu_params))),
-            ],
+            &bindings[..5 + usize::from(outer.is_some())],
             threadgroups,
             threads_per_tg,
         );
@@ -2561,6 +2644,7 @@ fn dispatch_id_mm_pooled(
         device,
         input,
         weight,
+        None,
         ids,
         output,
         scratch,
@@ -2578,6 +2662,7 @@ fn dispatch_id_mm_pooled_with_layout(
     device: &MlxDevice,
     input: &MlxBuffer,
     weight: &MlxBuffer,
+    outer: Option<&MlxBuffer>,
     ids: &MlxBuffer,
     output: &MlxBuffer,
     scratch: &mut IdMmScratch,
@@ -2592,6 +2677,7 @@ fn dispatch_id_mm_pooled_with_layout(
         device,
         input,
         weight,
+        outer,
         ids,
         output,
         scratch,
@@ -2610,6 +2696,7 @@ fn dispatch_id_mm_pooled_with_options(
     device: &MlxDevice,
     input: &MlxBuffer,
     weight: &MlxBuffer,
+    outer: Option<&MlxBuffer>,
     ids: &MlxBuffer,
     output: &MlxBuffer,
     scratch: &mut IdMmScratch,
@@ -2640,6 +2727,7 @@ fn dispatch_id_mm_pooled_with_options(
         device,
         input,
         weight,
+        outer,
         ids,
         &scratch.htpe,
         &scratch.hids,
@@ -2725,6 +2813,7 @@ pub fn dispatch_id_mm_pooled_with_options_for_test(
         device,
         input,
         weight,
+        None,
         ids,
         output,
         scratch,
@@ -2924,6 +3013,7 @@ pub fn dispatch_id_mm_for_test(
         device,
         input,
         weight,
+        None,
         ids,
         &*htpe,
         &*hids,
@@ -2972,6 +3062,7 @@ pub fn dispatch_id_mm_with_prepared_schedule_for_test(
         device,
         input,
         weight,
+        None,
         ids,
         htpe,
         hids,
@@ -3730,6 +3821,7 @@ fn dispatch_id_mm_with_layout(
     device: &MlxDevice,
     input: &MlxBuffer,
     weight: &MlxBuffer,
+    outer: Option<&MlxBuffer>,
     ids: &MlxBuffer,
     htpe: &MlxBuffer,
     hids: &MlxBuffer,
@@ -3741,6 +3833,7 @@ fn dispatch_id_mm_with_layout(
     options: IdMmScheduleOptions,
 ) -> Result<()> {
     validate_native_expert_dtypes("dispatch_id_mm", input, weight, ids, output)?;
+    validate_outer(params.ggml_type, params.n_experts, outer, "expert_mm")?;
     validate_id_mm_scratch_dtypes("dispatch_id_mm", htpe, hids)?;
     let qk = params.ggml_type.block_values();
 
@@ -3767,8 +3860,10 @@ fn dispatch_id_mm_with_layout(
         | GgmlType::IQ1_S
         | GgmlType::IQ1_M
         | GgmlType::Q1_0
+        | GgmlType::Q4_1
         | GgmlType::IQ3_S
-        | GgmlType::MXFP4 => {}
+        | GgmlType::MXFP4
+        | GgmlType::NVFP4 => {}
         other => {
             return Err(MlxError::UnsupportedGgmlOperation {
                 ggml_type: other,
@@ -4047,21 +4142,22 @@ fn dispatch_id_mm_with_layout(
                 (buffer.contents_ptr() as usize).saturating_add(buffer.byte_offset() as usize);
             (start, start.saturating_add(buffer.data_byte_len()))
         };
-        encoder.set_pending_buffer_ranges(
-            vec![range(weight), range(input), range(htpe), range(hids)],
-            vec![range(output)],
-        );
+        let mut reads = vec![range(weight), range(input), range(htpe), range(hids)];
+        reads.extend(outer.map(range));
+        encoder.set_pending_buffer_ranges(reads, vec![range(output)]);
     }
+    let bindings = [
+        (0, KernelArg::Bytes(as_bytes(&mm_params))),
+        (1, KernelArg::Buffer(weight)),
+        (2, KernelArg::Buffer(input)),
+        (3, KernelArg::Buffer(htpe)),
+        (4, KernelArg::Buffer(hids)),
+        (5, KernelArg::Buffer(output)),
+        (6, KernelArg::Buffer(outer.unwrap_or(weight))),
+    ];
     encoder.encode_threadgroups_with_args_and_shared(
         mm_pipeline,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&mm_params))),
-            (1, KernelArg::Buffer(weight)),
-            (2, KernelArg::Buffer(input)),
-            (3, KernelArg::Buffer(htpe)),
-            (4, KernelArg::Buffer(hids)),
-            (5, KernelArg::Buffer(output)),
-        ],
+        &bindings[..6 + usize::from(outer.is_some())],
         &[(0, MM_SHMEM_BYTES)],
         mm_threadgroups,
         mm_threads,

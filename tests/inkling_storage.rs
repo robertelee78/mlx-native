@@ -293,7 +293,16 @@ fn same_fd_decoding_uses_the_correct_expert_and_rejects_corrupt_companions() {
         let mut entries = fixture();
         entries[0].1 = 39;
         assert!(open(&entries, &marker, bounded).is_err());
-        assert!(open(&fixture(), &[], bounded).is_err());
+        // Without the marker the bank is an ordinary public one: `.scale` is
+        // the multiplier, and it is one where the file has none.
+        let mut entries = vec![fixture().remove(0), fixture().remove(3)];
+        let file = open(&entries, &[], bounded).unwrap();
+        assert!(file.inkling_expert_rows(WEIGHT).is_err());
+        assert_eq!(file.nvfp4_scale(WEIGHT).unwrap(), [3. / 7., 1. / 7.]);
+        assert_eq!(file.read_tensor_f32_host(WEIGHT).unwrap(), v);
+        entries.pop();
+        let file = open(&entries, &[], bounded).unwrap();
+        assert_eq!(file.read_tensor_f32_host(WEIGHT).unwrap()[128], 1.);
         assert!(open(&fixture(), &[(ENCODING_KEY, "nvfp4")], bounded).is_err());
         assert!(open(&fixture(), &[marker[0], marker[0]], bounded).is_err());
     }

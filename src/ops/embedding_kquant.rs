@@ -1,4 +1,5 @@
-//! Direct GGML Q5_K and Q6_K embedding lookup.
+//! Direct GGML embedding lookup for Q5_K, Q6_K and the block types without a
+//! gather of their own.
 
 use metal::foreign_types::ForeignType;
 use metal::MTLSize;
@@ -10,19 +11,61 @@ use crate::encoder::CommandEncoder;
 use crate::error::{MlxError, Result};
 use crate::kernel_registry::KernelRegistry;
 
+use super::quantized_matmul_ggml::GgmlType;
 use super::ActivationPrecision;
 use super::encode_helpers::{as_bytes, encode_with_args, KernelArg};
 
-const QK_K: usize = 256;
 const VALUES_PER_THREAD: usize = 16;
-const Q5_K_BLOCK_BYTES: usize = 176;
-const Q6_K_BLOCK_BYTES: usize = 210;
 const Q5_K_KERNEL: &str = "embedding_gather_q5_k_f32";
 const Q6_K_KERNEL: &str = "embedding_gather_q6_k_f32";
 
 pub static EMBEDDING_KQUANT_SHADER_SOURCE: &str = include_str!("../shaders/embedding_kquant.metal");
 
+/// Dense block matmul shader, which also holds [`embedding_gather_block`].
+pub(crate) static DENSE_BLOCK_SHADER_SOURCE: &str = concat!(
+    include_str!("../shaders/grid_block_readers.h"),
+    "\n",
+    include_str!("../shaders/quantized_matmul_mm.metal")
+);
+
+/// F32 and BF16-boundary kernels of the types [`embedding_gather_block`] reads.
+pub(crate) fn block_kernels(kind: GgmlType) -> Option<(&'static str, &'static str)> {
+    macro_rules! names {
+        ($name:literal) => {
+            (
+                concat!("embedding_gather_", $name, "_f32"),
+                concat!("embedding_gather_", $name, "_f32_bf16_boundary"),
+            )
+        };
+    }
+    Some(match kind {
+        GgmlType::Q3_K => names!("q3_k"),
+        GgmlType::Q4_1 => names!("q4_1"),
+        GgmlType::Q5_1 => names!("q5_1"),
+        GgmlType::IQ4_NL => names!("iq4_nl"),
+        GgmlType::IQ4_XS => names!("iq4_xs"),
+        GgmlType::IQ2_XXS => names!("iq2_xxs"),
+        GgmlType::IQ3_XXS => names!("iq3_xxs"),
+        GgmlType::IQ2_S => names!("iq2_s"),
+        GgmlType::IQ2_XS => names!("iq2_xs"),
+        GgmlType::IQ1_S => names!("iq1_s"),
+        GgmlType::IQ1_M => names!("iq1_m"),
+        GgmlType::IQ3_S => names!("iq3_s"),
+        _ => return None,
+    })
+}
+
 pub fn register(registry: &mut KernelRegistry) {
+    for kind in [
+        GgmlType::Q3_K, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::IQ4_NL, GgmlType::IQ4_XS,
+        GgmlType::IQ2_XXS, GgmlType::IQ3_XXS, GgmlType::IQ2_S, GgmlType::IQ2_XS,
+        GgmlType::IQ1_S, GgmlType::IQ1_M, GgmlType::IQ3_S,
+    ] {
+        if let Some((plain, boundary)) = block_kernels(kind) {
+            registry.register_source(plain, DENSE_BLOCK_SHADER_SOURCE);
+            registry.register_source(boundary, DENSE_BLOCK_SHADER_SOURCE);
+        }
+    }
     registry.register_source(Q5_K_KERNEL, EMBEDDING_KQUANT_SHADER_SOURCE);
     registry.register_source(Q6_K_KERNEL, EMBEDDING_KQUANT_SHADER_SOURCE);
 }
@@ -91,7 +134,7 @@ fn embedding_gather_kquant(
     vocab_size: usize,
     embed_dim: usize,
     n_tokens: usize,
-    block_bytes: usize,
+    kind: GgmlType,
     kernel: &'static str,
     operation: &'static str,
 ) -> Result<()> {
@@ -100,9 +143,11 @@ fn embedding_gather_kquant(
             "{operation}: all dimensions must be greater than zero"
         )));
     }
-    if embed_dim % QK_K != 0 {
+    let block_values = kind.block_values() as usize;
+    let block_bytes = kind.block_bytes() as usize;
+    if embed_dim % block_values != 0 {
         return Err(MlxError::InvalidArgument(format!(
-            "{operation}: embed_dim {embed_dim} must be divisible by {QK_K}"
+            "{operation}: embed_dim {embed_dim} must be divisible by {block_values}"
         )));
     }
     if weight.dtype() != DType::U8
@@ -117,7 +162,7 @@ fn embedding_gather_kquant(
         )));
     }
 
-    let blocks_per_row = embed_dim / QK_K;
+    let blocks_per_row = embed_dim / block_values;
     let weight_blocks = vocab_size.checked_mul(blocks_per_row).ok_or_else(|| {
         MlxError::InvalidArgument(format!("{operation}: weight block count overflow"))
     })?;
@@ -253,7 +298,7 @@ pub fn embedding_gather_q5_k_with_precision(
         params.vocab_size,
         params.embed_dim,
         params.n_tokens,
-        Q5_K_BLOCK_BYTES,
+        GgmlType::Q5_K,
         match precision {
             ActivationPrecision::F32 => Q5_K_KERNEL,
             ActivationPrecision::Bf16 => "embedding_gather_q5_k_f32_bf16_boundary",
@@ -300,11 +345,57 @@ pub fn embedding_gather_q6_k_with_precision(
         params.vocab_size,
         params.embed_dim,
         params.n_tokens,
-        Q6_K_BLOCK_BYTES,
+        GgmlType::Q6_K,
         match precision {
             ActivationPrecision::F32 => Q6_K_KERNEL,
             ActivationPrecision::Bf16 => "embedding_gather_q6_k_f32_bf16_boundary",
         },
         "embedding_q6_k",
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EmbeddingBlockParams {
+    pub vocab_size: usize,
+    pub embed_dim: usize,
+    pub n_tokens: usize,
+    pub ggml_type: GgmlType,
+}
+
+/// Gather and dequantize rows of a block type that has no gather of its own:
+/// Q3_K, Q4_1, Q5_1, IQ4_NL, IQ4_XS and the IQ1 to IQ3 grid formats.
+#[allow(clippy::too_many_arguments)]
+pub fn embedding_gather_block(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    weight: &MlxBuffer,
+    token_ids: &MlxBuffer,
+    output: &MlxBuffer,
+    params: &EmbeddingBlockParams,
+    precision: ActivationPrecision,
+) -> Result<()> {
+    let Some((plain, boundary)) = block_kernels(params.ggml_type) else {
+        return Err(MlxError::UnsupportedGgmlOperation {
+            ggml_type: params.ggml_type,
+            operation: "embedding_gather",
+        });
+    };
+    embedding_gather_kquant(
+        encoder,
+        registry,
+        device,
+        weight,
+        token_ids,
+        output,
+        params.vocab_size,
+        params.embed_dim,
+        params.n_tokens,
+        params.ggml_type,
+        match precision {
+            ActivationPrecision::F32 => plain,
+            ActivationPrecision::Bf16 => boundary,
+        },
+        "embedding_block",
     )
 }
