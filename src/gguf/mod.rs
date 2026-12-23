@@ -1383,6 +1383,26 @@ pub fn test_only_compute_byte_len(shape: &[usize], ggml_type: GgmlType) -> Resul
     compute_byte_len(shape, ggml_type)
 }
 
+/// Decode whole blocks of one GGML type into F32 without allocating.
+///
+/// This is the decoder [`GgufFile::load_tensor_f32`] uses. `data` must be a
+/// non-zero number of complete blocks and `out` exactly their values, so any
+/// row or run of rows can be decoded on its own. NVFP4 also needs its outer
+/// factor and is refused here; read it with [`GgufFile::nvfp4_rows`].
+pub fn decode_ggml_to_f32(data: &[u8], kind: GgmlType, out: &mut [f32]) -> Result<()> {
+    let block_bytes = kind.block_bytes() as usize;
+    let values = (data.len() / block_bytes).checked_mul(kind.block_values() as usize);
+    if data.is_empty() || data.len() % block_bytes != 0 || values != Some(out.len()) {
+        return Err(MlxError::InvalidArgument(format!(
+            "{kind:?} decode needs complete {block_bytes}-byte blocks of {} values, got {} bytes for {} values",
+            kind.block_values(),
+            data.len(),
+            out.len()
+        )));
+    }
+    dequantize_to_f32(data, kind, out)
+}
+
 /// Dequantize raw GGML block data to f32.
 fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, output: &mut [f32]) -> Result<()> {
     match ggml_type {

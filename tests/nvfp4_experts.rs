@@ -99,7 +99,7 @@ fn run(d: &MlxDevice, r: &mut KernelRegistry, bank: &Bank, rows: usize, route: &
         let (start, end) = e.commit_wait_with_gpu_time().unwrap();
         gpu.push((end - start) * 1e6);
     }
-    gpu.sort_by(f64::total_cmp);
+    let fastest = gpu.into_iter().fold(f64::INFINITY, f64::min);
     let (raw, x) = (bank.weight.as_slice::<u8>().unwrap(), input.as_slice::<f32>().unwrap());
     let (ids, outer) = (ids.as_slice::<u32>().unwrap(), bank.outer.as_slice::<f32>().unwrap());
     let (out, tail) = output.as_slice::<f32>().unwrap().split_at(rows * 8 * bank.n);
@@ -124,7 +124,7 @@ fn run(d: &MlxDevice, r: &mut KernelRegistry, bank: &Bank, rows: usize, route: &
             if magnitude > 0. { worst = worst.max(error / magnitude); }
         }
     }
-    println!("{route:6} n={} k={} rows={rows} worst={worst:.1e} gpu_us={:.1}", bank.n, bank.k, gpu[samples / 2]);
+    println!("{route:6} n={} k={} rows={rows} worst={worst:.1e} fastest_gpu_us={fastest:.1}", bank.n, bank.k);
 }
 
 #[test]
