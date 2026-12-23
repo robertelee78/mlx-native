@@ -247,6 +247,23 @@ typedef struct {
 static_assert(sizeof(block_iq3_s) == 110, "IQ3_S block geometry");
 static_assert(sizeof(block_iq2_xs) == 74, "IQ2_XS block geometry");
 static_assert(sizeof(block_iq1_s) == 50, "IQ1_S block geometry");
+typedef struct {
+    uint8_t qs[QK_K / 8];
+    uint8_t qh[QK_K / 16];
+    uint16_t scales[4];
+} block_iq1_m;
+typedef struct {
+    half d;
+    uint8_t qs[16];
+} block_q1_0;
+static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
+static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+// The fp16 scale is spread over the top nibble of each scale word.
+inline float iq1_m_scale(device const block_iq1_m * xb) {
+    device const uint16_t * sc = xb->scales;
+    return float(as_type<half>(uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0)
+        | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000))));
+}
 
 // BEGIN GENERATED iq_tables
 // Generated from src/quant/iq_tables.rs by tests/iq_tables.rs
@@ -3558,8 +3575,33 @@ inline float dot_iq32(device const block_iq1_s * xb, int ib, thread const float 
     return dl * (sum[0] + sum[1] + sum[2] + sum[3]);
 }
 
+inline float dot_iq32(device const block_iq1_m * xb, int ib, thread const float * y) {
+    const uint16_t sc = xb->scales[ib / 2] >> (6 * (ib % 2));
+    float2 sum = 0.f;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t high = xb->qh[2 * ib + l / 2] >> (4 * (l % 2));
+        const float delta = high & 8 ? -0.125f : 0.125f;
+        const int idx = xb->qs[4 * ib + l] | ((high & 7) << 8);
+        constant const int8_t * grid = (constant const int8_t *)(iq1s_grid + idx);
+        for (int j = 0; j < 8; ++j)
+            sum[l / 2] += y[8 * l + j] * (grid[j] + delta);
+    }
+    return iq1_m_scale(xb) * ((1 + 2 * (sc & 7)) * sum[0] + (1 + 2 * ((sc >> 3) & 7)) * sum[1]);
+}
+
+// Q1_0 has 128 values per block, so four 32-value groups.
+inline float dot_iq32(device const block_q1_0 * xb, int ib, thread const float * y) {
+    float4 sum = 0.f;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t bits = xb->qs[4 * ib + l];
+        for (int j = 0; j < 8; ++j)
+            sum[l] += (bits >> j) & 1 ? y[8 * l + j] : -y[8 * l + j];
+    }
+    return float(xb->d) * (sum[0] + sum[1] + sum[2] + sum[3]);
+}
+
 // Two independent simdgroups, each reusing its input over four expert rows.
-template <typename block_q>
+template <typename block_q, int BLOCK_VALUES = QK_K>
 kernel void kernel_mul_mv_id_iq_f32_impl(
     device const char * src0 [[buffer(0)]],
     device const float * src1 [[buffer(1)]],
@@ -3577,16 +3619,17 @@ kernel void kernel_mul_mv_id_iq_f32_impl(
     if (poison_invalid_expert_id(
             dst, p, expert_id, output_row, first_row, N_DST, tiisg == 0)) return;
 
-    const uint nb = uint(p.ne00 / QK_K);
+    const uint nb = uint(p.ne00 / BLOCK_VALUES);
+    const uint groups = BLOCK_VALUES / 32;
     device const block_q * x = (device const block_q *)(
         src0 + uint64_t(expert_id) * p.expert_stride) + uint64_t(first_row) * nb;
     device const float * y = src1 + (output_row / p.top_k) * p.ne10;
     float sumf[N_DST] = {0.f};
-    for (uint ib32 = tiisg; ib32 < nb * 8; ib32 += N_SIMDWIDTH) {
+    for (uint ib32 = tiisg; ib32 < nb * groups; ib32 += N_SIMDWIDTH) {
         float yl[32];
         for (int j = 0; j < 32; ++j) yl[j] = y[uint64_t(ib32) * 32 + j];
         for (int row = 0; row < N_DST && first_row + row < p.ne01; ++row)
-            sumf[row] += dot_iq32(x + row * nb + ib32 / 8, ib32 % 8, yl);
+            sumf[row] += dot_iq32(x + row * nb + ib32 / groups, ib32 % groups, yl);
     }
     for (int row = 0; row < N_DST && first_row + row < p.ne01; ++row) {
         const float total = simd_sum(sumf[row]);
@@ -3606,6 +3649,16 @@ kernel void kernel_mul_mv_id_iq_f32_impl<block_iq2_xs>(
 
 template [[host_name("kernel_mul_mv_id_iq1_s_f32")]]
 kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_s>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_iq1_m_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_iq1_m>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_q1_0_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_q1_0, 128>(
     device const char *, device const float *, device float *, device const uint *,
     constant GgmlMatvecIdParams &, uint3, uint, uint);
 

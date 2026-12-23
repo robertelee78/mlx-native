@@ -453,6 +453,8 @@ fn expert_only_type(ggml_type: GgmlType) -> bool {
             | GgmlType::IQ2_S
             | GgmlType::IQ2_XS
             | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::Q1_0
             | GgmlType::IQ3_S
             | GgmlType::MXFP4
     )

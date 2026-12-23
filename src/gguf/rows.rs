@@ -10,14 +10,14 @@ pub const ENGRAM_ROW_WIDTH: usize = 256;
 /// Caller-owned scratch, reusable across batches and formats. No table-sized
 /// allocation, mapping, sorting, or row cache is performed by this decoder.
 pub struct GgufRowWorkspace {
-    encoded: [u8; ENGRAM_ROW_WIDTH * 2],
+    encoded: [u8; ENGRAM_ROW_WIDTH * 4],
     decoded: [f32; ENGRAM_ROW_WIDTH],
 }
 
 impl Default for GgufRowWorkspace {
     fn default() -> Self {
         Self {
-            encoded: [0; ENGRAM_ROW_WIDTH * 2],
+            encoded: [0; ENGRAM_ROW_WIDTH * 4],
             decoded: [0.0; ENGRAM_ROW_WIDTH],
         }
     }
@@ -58,24 +58,12 @@ impl GgufRowDecoder {
         offset: u64,
         extent_bytes: u64,
     ) -> Result<Self> {
-        match kind {
-            GgmlType::MXFP8
-            | GgmlType::F8_E4M3
-            | GgmlType::Q8_0
-            | GgmlType::Q6_K
-            | GgmlType::Q5_K
-            | GgmlType::IQ4_NL
-            | GgmlType::IQ3_XXS
-            | GgmlType::IQ2_S
-            | GgmlType::IQ2_XS
-            | GgmlType::IQ1_S
-            | GgmlType::IQ3_S
-            | GgmlType::BF16 => {}
-            _ => {
-                return Err(MlxError::UnsupportedDtype(format!(
-                    "{kind:?} is not supported for Engram row decoding"
-                )))
-            }
+        // Every type the F32 decoder reads. Integers are not weights, and NVFP4
+        // needs outer factors that a table row does not carry.
+        if matches!(kind, GgmlType::I16 | GgmlType::I32 | GgmlType::NVFP4) {
+            return Err(MlxError::UnsupportedDtype(format!(
+                "{kind:?} is not supported for Engram row decoding"
+            )));
         }
         if rows == 0 {
             return Err(malformed("Engram table row count must be non-zero"));

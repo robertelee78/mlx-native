@@ -110,6 +110,8 @@ pub(super) fn wire_type_id(kind: GgmlType) -> u32 {
         GgmlType::IQ2_XS => super::GGML_TYPE_IQ2_XS,
         GgmlType::IQ3_XXS => 18,
         GgmlType::IQ1_S => super::GGML_TYPE_IQ1_S,
+        GgmlType::IQ1_M => super::GGML_TYPE_IQ1_M,
+        GgmlType::Q1_0 => super::GGML_TYPE_Q1_0,
         GgmlType::IQ3_S => super::GGML_TYPE_IQ3_S,
         GgmlType::IQ2_S => 22,
         GgmlType::IQ4_NL => 20,

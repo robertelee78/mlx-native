@@ -5,14 +5,13 @@ use crate::quant::iq_tables::{
 };
 use crate::{GgmlType, MlxError, Result};
 
-const BLOCK_VALUES: usize = 256;
-
 fn blocks<'a>(
     data: &'a [u8],
     output: &'a mut [f32],
     kind: GgmlType,
 ) -> Result<impl Iterator<Item = (&'a [u8], &'a mut [f32])>> {
     let block_bytes = kind.block_bytes() as usize;
+    let block_values = kind.block_values() as usize;
     if data.len() % block_bytes != 0 {
         return Err(MlxError::GgufParseError(format!(
             "{kind:?} data length {} not divisible by block size {block_bytes}",
@@ -20,14 +19,14 @@ fn blocks<'a>(
         )));
     }
     // Division avoids overflowing when expanding a valid byte count to F32 values.
-    if data.len() / block_bytes > output.len() / BLOCK_VALUES {
+    if data.len() / block_bytes > output.len() / block_values {
         return Err(MlxError::GgufParseError(format!(
             "{kind:?} output buffer too small"
         )));
     }
     Ok(data
         .chunks_exact(block_bytes)
-        .zip(output.chunks_exact_mut(BLOCK_VALUES)))
+        .zip(output.chunks_exact_mut(block_values)))
 }
 
 fn write_signed_grid<const N: usize>(out: &mut [f32], db: f32, grid: [u8; N], signs: u8) {
@@ -145,6 +144,44 @@ pub(super) fn decode_iq1_s(data: &[u8], output: &mut [f32]) -> Result<()> {
                 for j in 0..8 {
                     y[j] = db * (grid[j] as i8 as f32 + delta);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 56-byte blocks: 32 low indices, 16 index-high/delta bytes, 4 scale words.
+/// The top nibble of each scale word holds one nibble of the fp16 block scale.
+pub(super) fn decode_iq1_m(data: &[u8], output: &mut [f32]) -> Result<()> {
+    for (block, out) in blocks(data, output, GgmlType::IQ1_M)? {
+        let qs = &block[..32];
+        let qh = &block[32..48];
+        let sc: [u16; 4] = std::array::from_fn(|i| u16::from_le_bytes([block[48 + 2 * i], block[49 + 2 * i]]));
+        let bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        let d = f16_from_le_bytes(bits.to_le_bytes());
+        for (l, y) in out.chunks_exact_mut(8).enumerate() {
+            // Two grids share a scale; four share one 32-value group.
+            let shift = 6 * ((l / 4) % 2) + 3 * ((l / 2) % 2);
+            let db = d * (2 * ((sc[l / 8] >> shift) & 7) + 1) as f32;
+            let high = qh[l / 2] >> (4 * (l % 2));
+            let index = qs[l] as usize | ((high & 7) as usize) << 8;
+            let delta = if high & 8 != 0 { -0.125 } else { 0.125 };
+            let grid = IQ1S_GRID[index].to_le_bytes();
+            for j in 0..8 {
+                y[j] = db * (grid[j] as i8 as f32 + delta);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 18-byte blocks: fp16 d and 128 sign bits, set for plus d.
+pub(super) fn decode_q1_0(data: &[u8], output: &mut [f32]) -> Result<()> {
+    for (block, out) in blocks(data, output, GgmlType::Q1_0)? {
+        let d = f16_from_le_bytes([block[0], block[1]]);
+        for (y, &bits) in out.chunks_exact_mut(8).zip(&block[2..]) {
+            for (j, value) in y.iter_mut().enumerate() {
+                *value = if (bits >> j) & 1 != 0 { d } else { -d };
             }
         }
     }

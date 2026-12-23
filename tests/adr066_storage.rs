@@ -95,6 +95,8 @@ fn wire_id_geometry_and_serde_contracts_are_distinct() {
         (GgmlType::IQ2_XS, "iq2_xs", 256, 74),
         (GgmlType::IQ1_S, "iq1_s", 256, 50),
         (GgmlType::IQ3_S, "iq3_s", 256, 110),
+        (GgmlType::IQ1_M, "iq1_m", 256, 56),
+        (GgmlType::Q1_0, "q1_0", 128, 18),
     ] {
         assert_eq!(kind.block_values(), values);
         assert_eq!(kind.block_bytes(), bytes);
@@ -116,7 +118,9 @@ fn wire_id_geometry_and_serde_contracts_are_distinct() {
     );
     assert_eq!(test_only_ggml_type_from_u32(25).unwrap(), GgmlType::I16);
     assert_eq!(test_only_ggml_type_from_u32(26).unwrap(), GgmlType::I32);
-    assert!(test_only_ggml_type_from_u32(29).is_err());
+    assert_eq!(test_only_ggml_type_from_u32(29).unwrap(), GgmlType::IQ1_M);
+    assert_eq!(test_only_ggml_type_from_u32(41).unwrap(), GgmlType::Q1_0);
+    assert!(test_only_ggml_type_from_u32(42).is_err());
     assert_eq!(
         test_only_compute_byte_len(&[768_022_850, 256], GgmlType::MXFP8).unwrap(),
         202_758_032_400

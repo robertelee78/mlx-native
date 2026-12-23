@@ -314,13 +314,7 @@ fn assert_parse_error<T: std::fmt::Debug>(result: mlx_native::Result<T>, message
 
 #[test]
 fn unsupported_types_malformed_extents_and_u64_overflows_are_precise() {
-    for kind in [
-        GgmlType::F32,
-        GgmlType::F16,
-        GgmlType::MXFP4,
-        GgmlType::IQ2_XXS,
-        GgmlType::I32,
-    ] {
+    for kind in [GgmlType::I16, GgmlType::I32, GgmlType::NVFP4] {
         assert!(matches!(
             GgufRowDecoder::new(kind, 1, 0, 512),
             Err(MlxError::UnsupportedDtype(_))
