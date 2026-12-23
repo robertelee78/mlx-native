@@ -426,13 +426,16 @@ impl GgufFile {
     /// The row width and the element count must not change, so neither the
     /// order, byte length nor storage of the elements does.
     pub fn with_tensor_shape(mut self, name: &str, shape: &[usize]) -> Result<Self> {
+        let packed = inkling::marked(&self.metadata, false)?;
         let info = self.tensors.get_mut(name).ok_or_else(|| {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
         let elements =
             |shape: &[usize]| shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
-        // NVFP4 pairs each outer row with a factor stored elsewhere.
-        if info.ggml_type == GgmlType::NVFP4
+        // Packed experts keep their scales by [expert, row], so their rank is
+        // part of the storage.
+        if packed
+            || info.ggml_type == GgmlType::NVFP4
             || shape.last() != info.shape.last()
             || elements(shape).is_none()
             || elements(shape) != elements(&info.shape)
