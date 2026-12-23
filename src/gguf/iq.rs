@@ -187,3 +187,16 @@ pub(super) fn decode_q1_0(data: &[u8], output: &mut [f32]) -> Result<()> {
     }
     Ok(())
 }
+
+/// 18-byte blocks: fp16 d and 64 two-bit codes for -1, 0, 1 and 2 times d.
+pub(super) fn decode_q2_0(data: &[u8], output: &mut [f32]) -> Result<()> {
+    for (block, out) in blocks(data, output, GgmlType::Q2_0)? {
+        let d = f16_from_le_bytes([block[0], block[1]]);
+        for (y, &codes) in out.chunks_exact_mut(4).zip(&block[2..]) {
+            for (j, value) in y.iter_mut().enumerate() {
+                *value = (((codes >> (2 * j)) & 3) as i32 - 1) as f32 * d;
+            }
+        }
+    }
+    Ok(())
+}

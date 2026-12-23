@@ -4,7 +4,7 @@
 // ggml-quants.c SHA256: dcaf2b907467d7a156b6bd4404cfff2a81a7ad1b59ce00cead1aaa7673a6715d
 // Build ggml-quants.c and this file exactly as gen_iq_n3_dequant.c describes, then:
 //   "$R/gen_iq1m_q1_dequant" tests/fixtures/iq1m_q1_dequant_v1.bin
-// Format (LE): IQ1_M then Q1_0; each is wire:u32, block_bytes:u32, block_values:u32,
+// Format (LE): IQ1_M, Q1_0 then Q2_0; each is wire:u32, block_bytes:u32, block_values:u32,
 // block_count:u32, packed blocks, block_count*block_values F32 values.
 #include "ggml-quants.h"
 #include <stdio.h>
@@ -35,8 +35,10 @@ static void section(FILE * f, uint32_t wire, const void * blocks, uint32_t bytes
 int main(int argc, char ** argv) {
     static block_iq1_m m[BLOCKS];
     static block_q1_0 q[BLOCKS];
+    static block_q2_0 t[BLOCKS];
     static float expected[BLOCKS * QK_K];
-    _Static_assert(sizeof(block_iq1_m) == 56 && sizeof(block_q1_0) == 18, "layout");
+    _Static_assert(sizeof(block_iq1_m) == 56 && sizeof(block_q1_0) == 18
+        && sizeof(block_q2_0) == 18, "layout");
     if (argc != 2) return 2;
     for (int n = 0; n < BLOCKS; ++n) {
         uint16_t d = 0x3401;
@@ -55,11 +57,14 @@ int main(int argc, char ** argv) {
             m[n].qh[l / 2] |= high << (4 * (l % 2));
         }
     }
+    for (int n = 0; n < BLOCKS; ++n) memcpy(&t[n], &q[n], sizeof(t[n]));
     FILE * f = fopen(argv[1], "wb");
     if (!f) return 1;
     dequantize_row_iq1_m(m, expected, BLOCKS * QK_K);
     section(f, GGML_TYPE_IQ1_M, m, sizeof(*m), QK_K, expected);
     dequantize_row_q1_0(q, expected, BLOCKS * QK1_0);
     section(f, GGML_TYPE_Q1_0, q, sizeof(*q), QK1_0, expected);
+    dequantize_row_q2_0(t, expected, BLOCKS * QK2_0);
+    section(f, GGML_TYPE_Q2_0, t, sizeof(*t), QK2_0, expected);
     return fclose(f) != 0;
 }

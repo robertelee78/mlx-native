@@ -152,7 +152,7 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mv_id_iq4_nl_f32",
             GgmlType::MXFP4 => "kernel_mul_mv_id_mxfp4_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4
+            | GgmlType::NVFP4 | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mv" });
             }
@@ -192,7 +192,7 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_f32",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4
+            | GgmlType::NVFP4 | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_mm" });
             }
@@ -231,7 +231,7 @@ impl GgmlType {
             GgmlType::IQ4_NL => "kernel_mul_mm_id_iq4_nl_tensor_f32",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4
+            | GgmlType::NVFP4 | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_tensor_mm" });
             }
@@ -275,7 +275,7 @@ impl GgmlType {
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4
+            | GgmlType::NVFP4 | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_mm" });
             }
@@ -306,7 +306,7 @@ impl GgmlType {
             GgmlType::IQ3_S => "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             GgmlType::MXFP4 => "kernel_mul_mm_id_mxfp4_tensor_f32_c",
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32
-            | GgmlType::NVFP4
+            | GgmlType::NVFP4 | GgmlType::Q2_0
             | GgmlType::MXFP8 | GgmlType::F8_E4M3 => {
                 return Err(MlxError::UnsupportedGgmlOperation { ggml_type: self, operation: "expert_compact_tensor_mm" });
             }
@@ -1682,7 +1682,7 @@ fn dispatch_id_mv(
         | GgmlType::F16
         | GgmlType::BF16
         | GgmlType::I16
-        | GgmlType::NVFP4
+        | GgmlType::NVFP4 | GgmlType::Q2_0
         | GgmlType::MXFP8
         | GgmlType::F8_E4M3
         | GgmlType::I32 => {
