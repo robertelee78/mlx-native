@@ -40,7 +40,8 @@ fn kernel_name(ggml_type: GgmlType) -> Result<String> {
 }
 
 /// Whether a call runs in tall tiles. The kernels place their operands by the
-/// lane layout of the M5 family's tensor units.
+/// lane layout of the M5 family's tensor units. Growing the F16 copy drops the
+/// old one, which a command buffer must then retain by itself.
 pub(super) fn fits(
     registry: &mut KernelRegistry,
     device: &MlxDevice,
@@ -56,6 +57,7 @@ pub(super) fn fits(
             routing.q5_0_tensor_mm,
         )
         || !device.metal_device().name().starts_with("Apple M5")
+        || crate::encoder::command_buffer_uses_unretained_references()
         || !probe_tensor_mm_id(registry, device)?
     {
         return Ok(false);
@@ -82,6 +84,27 @@ pub(super) fn dispatch(
     reuse_schedule: bool,
 ) -> Result<()> {
     scratch.check_capacity(params.n_experts, params.n_tokens, params.top_k)?;
+    let (htpe_bytes, hids_bytes) = id_mm_scratch_bytes(
+        ExpertMmSchedule::CompactTiles,
+        params.n_experts,
+        params.n_tokens,
+        params.top_k,
+    )?;
+    if scratch.htpe.data_byte_len() < htpe_bytes || scratch.hids.data_byte_len() < hids_bytes {
+        return Err(MlxError::InvalidArgument(format!(
+            "tall expert tiles: schedule buffers need {htpe_bytes} and {hids_bytes} bytes, got {} and {}",
+            scratch.htpe.data_byte_len(),
+            scratch.hids.data_byte_len(),
+        )));
+    }
+    if [params.k, params.n, params.n_experts]
+        .iter()
+        .any(|&value| value > i32::MAX as u32)
+    {
+        return Err(MlxError::InvalidArgument(
+            "tall expert tiles: K, N or n_experts exceeds the signed Metal ABI".into(),
+        ));
+    }
     for product in products {
         validate_outer(
             params.ggml_type,
@@ -113,6 +136,8 @@ pub(super) fn dispatch(
         (start, start.saturating_add(buffer.data_byte_len()))
     };
 
+    // An earlier product of this encoder may still read the scratch.
+    encoder.memory_barrier();
     let copy = registry.get_pipeline("kernel_mul_mm_id_rows_half", metal)?;
     let half = scratch.rows_half.as_ref().expect("allocated above");
     if encoder.is_capturing() {

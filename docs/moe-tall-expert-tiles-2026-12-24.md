@@ -6,13 +6,16 @@ Expert products (`quantized_matmul_id_ggml_pooled*`, the gate/up pair, the
 slotted down product and the NVFP4 forms) run in tiles of up to 128 routed rows
 by 64 columns when all of these hold:
 
-- the compact route schedule and the tensor kernels are selected,
+- the routing policy selects the compact route schedule and the tensor kernels
+  (for Q5_0 only by its opt-in), and command buffers retain their buffers (the
+  default),
 - the GPU is of the M5 family, whose lane layout the kernels use to load their
   operands,
 - the window has at least 16 routed rows per expert on average.
 
-Every other call keeps the 32-row tiles. No caller changes anything, and
-`HF2Q_DISABLE_TENSOR_MM_ID` still turns all tensor expert kernels off.
+Every other call keeps the 32-row tiles, and no caller changes anything. A
+routing policy without tensor kernels (from the environment:
+`HF2Q_DISABLE_TENSOR_MM_ID`) has no tall tiles either.
 
 ## What it does
 

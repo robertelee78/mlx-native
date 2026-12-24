@@ -2516,7 +2516,7 @@ kernel void hf2q_mul_mm_id_tensor_tall_impl(
     float sums[2][16] = {};
 
     for (int k = 0; k < p.k; k += TALL_STEP) {
-        half4x4 decoded[2];
+        half4x4 decoded[2] = {half4x4(0.0h), half4x4(0.0h)};
 #pragma unroll
         for (short i = 0; i < 2; ++i) {
             const int at = k / 16 + piece + i;
