@@ -437,7 +437,9 @@ fn padded_expert_entrypoints_reject_short_logical_views() {
         &policy,
     )
     .expect("exact padded pooled MM");
-    assert_eq!(encoder.take_capture().expect("pooled graph").len(), 3);
+    // Barrier, route map, barrier, product; tall tiles copy the input first.
+    let nodes = encoder.take_capture().expect("pooled graph").len();
+    assert!([4, 5].contains(&nodes), "{nodes} nodes");
 
     let mut encoder = device.command_encoder().expect("short pooled encoder");
     assert!(quantized_matmul_id_ggml_pooled_with_policy(
@@ -471,7 +473,8 @@ fn padded_expert_entrypoints_reject_short_logical_views() {
         &policy,
     )
     .expect("exact padded pair");
-    assert_eq!(encoder.take_capture().expect("pair graph").len(), 4);
+    let nodes = encoder.take_capture().expect("pair graph").len();
+    assert!([5, 6].contains(&nodes), "{nodes} nodes");
 
     let mut encoder = device.command_encoder().expect("short pair encoder");
     assert!(quantized_matmul_id_ggml_pooled_pair_with_policy(

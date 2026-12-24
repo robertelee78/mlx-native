@@ -314,8 +314,13 @@ pub fn execute(
         } = node
         {
             let name = pipeline.label();
-            names.push(name.to_owned());
+            // Windows with many rows per expert run in tall tiles on the M5
+            // family: an F16 copy of the input, then the tall kernel.
+            if name == "kernel_mul_mm_id_rows_half" {
+                continue;
+            }
             assert_origin(registry, name);
+            names.push(name.replace("_tensor_f32_tall", "_tensor_f32_c"));
             assert_eq!(*dispatch_kind, DispatchKind::ThreadGroups);
             let threads = [
                 threads_per_threadgroup.width,
@@ -325,6 +330,8 @@ pub fn execute(
             if name == "kernel_mul_mv_id_mxfp4_f32" {
                 assert_eq!(threads, [8, 8, 1]);
                 assert!(threadgroup_memory.is_empty());
+            } else if name == "kernel_mul_mm_id_mxfp4_tensor_f32_tall" {
+                assert_eq!(threads, [256, 1, 1]);
             } else if name.starts_with("kernel_mul_mm_id_mxfp4") {
                 assert_eq!(threads, [128, 1, 1]);
                 assert_eq!(threadgroup_memory.as_slice(), [(0, 8192)]);

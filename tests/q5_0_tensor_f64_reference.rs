@@ -876,7 +876,8 @@ fn r3_moe_down_mm_id_against_f64_reference() {
             };
             let output = run(&mut registry);
             assert!(
-                registry.is_cached(arm.kernel()),
+                registry.is_cached(arm.kernel())
+                    || registry.is_cached(&arm.kernel().replace("_f32_c", "_f32_tall")),
                 "{arm:?}: {} did not run",
                 arm.kernel()
             );
