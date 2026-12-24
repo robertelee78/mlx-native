@@ -2884,16 +2884,8 @@ pub fn dispatch_id_mm_pooled_with_options_for_test(
             "dispatch_id_mm_pooled_with_options_for_test requires the mm_id route".into(),
         ));
     }
-    if reuse_schedule {
-        scratch.validate_schedule_reuse(
-            encoder,
-            ids,
-            params.n_tokens,
-            params.top_k,
-            params.n_experts,
-            options.schedule,
-        )?;
-    }
+    let reuse_schedule =
+        reuse_schedule && scratch.reuse_schedule(encoder, ids, params, options.schedule, 32)?;
     dispatch_id_mm_pooled_with_options(
         encoder,
         registry,
@@ -3659,16 +3651,9 @@ fn quantized_matmul_id_ggml_grouped_m8_impl(
         u64::from(params.n_tokens) * u64::from(params.top_k),
         u64::from(params.n_experts),
     );
-    if reuse_schedule {
-        scratch.validate_schedule_reuse(
-            encoder,
-            ids,
-            params.n_tokens,
-            params.top_k,
-            params.n_experts,
-            ExpertMmSchedule::CompactTiles,
-        )?;
-    } else {
+    if !reuse_schedule
+        || !scratch.reuse_schedule(encoder, ids, params, ExpertMmSchedule::CompactTiles, 32)?
+    {
         scratch.invalidate_schedule();
         if let Err(error) = encode_compact_map0(
             encoder,
