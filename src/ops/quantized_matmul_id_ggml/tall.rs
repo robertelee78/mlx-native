@@ -13,6 +13,9 @@ const TILE_COLUMNS: u64 = 64;
 const THREADS: u64 = 256;
 /// Rows per expert, on average, from which these tiles are not slower.
 const MIN_ROWS_PER_EXPERT: u32 = 16;
+/// `map0c` needs three words of the 32 KiB threadgroup memory per expert. Larger
+/// counts keep the 32-row path, which reports what does not fit.
+const MAX_EXPERTS: u32 = 2_048;
 
 /// Matches `TallTileParams` in quantized_matmul_id_mm_tensor.metal.
 #[repr(C)]
@@ -51,6 +54,7 @@ pub(super) fn fits(
     let rows = u64::from(params.n_tokens) * u64::from(params.top_k);
     if routing.expert_mm_schedule != ExpertMmSchedule::CompactTiles
         || rows < u64::from(MIN_ROWS_PER_EXPERT) * u64::from(params.n_experts)
+        || params.n_experts > MAX_EXPERTS
         || !tensor_mm_auto_selected(
             params.ggml_type,
             routing.expert_tensor_mm,
