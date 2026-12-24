@@ -129,8 +129,7 @@ pub(super) fn dispatch_pooled(
         return Err(invalid("requires the naturally selected mm_id route"));
     }
     if reuse_schedule {
-        scratch.validate_schedule_reuse(encoder, ids, params.n_tokens, params.top_k,
-            params.n_experts, options.schedule)?;
+        scratch.reuse_schedule(encoder, registry, device, ids, params, options.schedule, 32)?;
     }
     scratch.check_capacity(params.n_experts, params.n_tokens, params.top_k)?;
     let result = plan(
