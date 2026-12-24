@@ -118,6 +118,8 @@ fn split_name(name: &str) -> Option<SplitName<'_>> {
         || count.len() != 5
         || !entry.bytes().all(|c| c.is_ascii_digit())
         || !count.bytes().all(|c| c.is_ascii_digit())
+        // "-00001-of-00001" is one whole file, with or without split keys.
+        || count == "00001"
     {
         return None;
     }
