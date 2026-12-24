@@ -77,13 +77,7 @@ fn device(mode: ResidencyMode) -> MlxDevice {
         // Explicit per-device configuration: do not mutate process-global env
         // flags (which are cached and could race other native tests).
         ResidencyMode::Disabled => {
-            let device = metal::Device::system_default().expect("Metal device");
-            let queue = device.new_command_queue();
-            MlxDevice {
-                device,
-                queue,
-                residency_set: None,
-            }
+            MlxDevice::without_residency_for_test()
         }
     }
 }
