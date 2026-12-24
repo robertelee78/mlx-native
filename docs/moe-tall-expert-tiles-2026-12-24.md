@@ -13,7 +13,8 @@ by 64 columns when all of these hold:
   operands,
 - the window has at least 16 routed rows per expert on average, and at most 2,048
   experts,
-- rows times width is below 2^34, which the 32-bit grid of the input copy covers.
+- K and N are at most 2^31 - 129 and routed rows times K is below 2^34, so that
+  the 32-bit counters of the kernels cover them.
 
 Every other call keeps the 32-row tiles, and no caller changes anything. A
 routing policy without tensor kernels (from the environment:
