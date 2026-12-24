@@ -107,6 +107,8 @@ inline void project_tile(device const uint *tags,device const uint4 *body,device
     Product op;
     auto a=tensor(x,dextents<int,2>(2048,rows),array<int,2>({1,2048}));
     auto sum=op.template get_destination_cooperative_tensor<decltype(a),decltype(a),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     for(uint j=0;j<64;j+=2) {
         uint t=group*64+j;
         auto r0=restore(body,lane,tags[t]);
@@ -153,6 +155,8 @@ kernel void grouped_delta_exact_gate_split(device const uint4 *body [[buffer(0)]
     Product op;
     auto a=tensor(x,dextents<int,2>(2048,1),array<int,2>({1,2048}));
     auto g=op.template get_destination_cooperative_tensor<decltype(a),decltype(a),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < g.get_capacity(); ++i) g[i] = 0.0f;
     for(uint j=0;j<64;j+=2) {
         auto r0=restore(body,lane,tags[base+j]);
         auto r1=restore(body,lane,tags[base+j+1]);

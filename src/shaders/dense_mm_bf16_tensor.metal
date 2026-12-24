@@ -136,6 +136,8 @@ kernel void hf2q_dense_mm_bf16_f32_tensor(
         execution_simdgroups<4>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // Full-tile fast path when the entire NK=32 K-block fits inside
@@ -371,6 +373,8 @@ kernel void hf2q_dense_mm_bf16_f32_tensor_v2(
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
         // PHASE 1: stage A tile — bfloat → bfloat direct copy (no dequantize).

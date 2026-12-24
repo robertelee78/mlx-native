@@ -217,6 +217,8 @@ kernel void hf2q_repacked_mm_impl(
     matmul2d<matmul2d_descriptor(ROWS,COLS,STEP,false,true,false,
         matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> mm;
     auto sum=mm.get_destination_cooperative_tensor<decltype(xt),decltype(wt0),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     const bool fold=Serial&&a.splits>1;
 
     const uint weight_row=output_origin+lane;
@@ -328,6 +330,8 @@ kernel void hf2q_repacked_mm_bf16_input_impl(
         matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> mm;
     auto sum=mm.get_destination_cooperative_tensor<
         decltype(xt.template slice<STEP,ROWS>(0,0)),decltype(wt0.template slice<STEP,COLS>(0,0)),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     const bool fold=Serial&&a.splits>1;
 
     const uint weight_row=output_origin+lane;

@@ -452,6 +452,8 @@ kernel void hf2q_mul_mm_tensor_impl(
         execution_simdgroups<4>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // ---- Stage A tile (block_q -> half, via dequantize_func).
@@ -671,6 +673,8 @@ kernel void hf2q_mul_mm_tensor_v2_impl(
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
         // PHASE 1: dequantize A tile into sa.
@@ -793,6 +797,8 @@ kernel void hf2q_mul_mm_tensor_v2_f16_impl(
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
@@ -1154,6 +1160,8 @@ kernel void hf2q_mul_mm_tensor_perm021_impl(
         execution_simdgroups<4>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // ---- Stage A tile (block_q -> half, unchanged from f32 variant) ----
@@ -1375,6 +1383,8 @@ kernel void hf2q_mul_mm_tensor_perm021_f16_impl(
         execution_simdgroups<4>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // ---- Stage A tile: 16 halves directly from F16 weight at

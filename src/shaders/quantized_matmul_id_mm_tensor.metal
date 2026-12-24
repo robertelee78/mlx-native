@@ -1795,6 +1795,8 @@ inline void hf2q_mul_mm_id_tensor_tile(
         execution_simdgroups<4>> mm;
 
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // Stage A.

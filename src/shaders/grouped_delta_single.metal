@@ -13,6 +13,8 @@ static inline void project(device bfloat *w, device bfloat *x, device bfloat *ou
     matmul2d<matmul2d_descriptor(16,16,32,false,true,true,
         matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> op;
     auto sum = op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     for (int base = 0; base < k; base += 32) {
         auto left = a.slice(base,0);
         auto right = b.slice(base,col);
@@ -144,6 +146,8 @@ static inline void panel_product(device bfloat *w,device bfloat *x,device bfloat
     matmul2d<matmul2d_descriptor(16,16,32,false,true,true,
         matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> op;
     auto sum=op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     for(int base=0;base<k;base+=32){
         auto left=a.slice(base,0);
         auto right=b.slice(base%64,(base/64)*16);
@@ -190,6 +194,8 @@ inline void ahead_product(device bfloat *w,device bfloat *x,device bfloat *dst,i
     matmul2d<matmul2d_descriptor(16,16,32,false,true,true,
         matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> op;
     auto sum=op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     for(int base=0;base<k;base+=32*Depth){
         // Cooperative storage is opaque; Metal cannot form an array of it.
         auto load=[&](int j){
@@ -272,6 +278,8 @@ inline void full_input_tile(device bfloat *w,device bfloat *x,device bfloat *out
     matmul2d<matmul2d_descriptor(16,16,32,false,true,true,
         matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> op;
     auto sum=op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
     for(int base=0;base<K;base+=32){
         auto left=a.slice<32,16>(base,0);
         auto right=b.slice<32,16>(base%64,(base/64)*16);
@@ -312,6 +320,8 @@ kernel void grouped_delta_fused_writer(
         matmul2d<matmul2d_descriptor(16,16,32,false,true,true,
             matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<1>> op;
         auto sum=op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
         for(int base=0;base<512;base+=128){
             auto load=[&](int j){
                 auto strip=op.template get_right_input_cooperative_tensor<bfloat,bfloat,float>();
