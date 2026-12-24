@@ -38,11 +38,12 @@ a width of 512. The capability report does not count it.
 ## Result bits
 
 They are the same as with 32-row tiles: both round weights and input to F16 and
-the tensor units add the products in the same order. Checked bitwise for all 22
-block types at row counts, widths and column counts that are not multiples of a
-tile, for shared and slotted input, and with 128-row and 32-row schedules.
+the tensor units add the products in the same order.
 `test_mm_id_compact_schedule` compares the public entry points with the uniform
-grid.
+grid for 12 types. A stand-alone program that is not in this repository compared
+the kernels for all 22 block types, also at row counts, widths and column counts
+that are not multiples of a tile, for shared and slotted input, and with 128-row
+and 32-row schedules (136 cases, all equal).
 
 ## Speed
 

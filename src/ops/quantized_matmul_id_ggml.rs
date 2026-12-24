@@ -4129,6 +4129,8 @@ fn dispatch_id_mm_with_layout(
     // and re-reads each expert's weights once per (seq_len*top_k) row —
     // ~50% of prefill time wasted on weight re-reads.
     if !schedule_prepared {
+        // An earlier product of this encoder may still read the scratch.
+        encoder.memory_barrier();
         if compact {
             encode_compact_map0(
                 encoder, registry, device, ids, htpe, hids, params, max_tiles, false,
