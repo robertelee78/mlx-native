@@ -185,6 +185,11 @@ pub(super) fn parse_with_encoding<R:Read+Seek>(inner:R,limits:Option<GgufHeaderL
             for _ in 0..n_dims {
                 shape.push(usize::try_from(read_u64(&mut reader)?).map_err(|_|bad("tensor dimension exceeds usize"))?);
             }
+            // The reference writer pads every shape to four dimensions with ones.
+            // Older writers did not, and loaders compare the unpadded shape.
+            if n_dims == 4 {
+                while shape.len() > 1 && shape.last() == Some(&1) { shape.pop(); }
+            }
             // GGUF stores dimensions innermost-first (column-major order).
             // Reverse to match the [rows, cols] convention used by candle
             // and by the rest of hf2q's weight loading code.

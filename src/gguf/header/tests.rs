@@ -35,3 +35,9 @@ fn fixed(tensors:u64,metadata:u64)->Vec<u8>{let mut b=Vec::new();b.extend(GGUF_M
  assert_eq!((&parsed.sources[0].file).stream_position().unwrap(),24);
  drop(parsed);std::fs::remove_file(path).unwrap();
 }
+#[test]fn shapes_padded_to_four_dimensions_read_like_unpadded_ones(){
+ let file=|dims:&[&[u64]]|{let mut b=fixed(dims.len() as u64,0);let mut at=0u64;for(i,d)in dims.iter().enumerate(){b.extend(1u64.to_le_bytes());b.push(b'a'+i as u8);b.extend((d.len() as u32).to_le_bytes());for n in *d{b.extend(n.to_le_bytes());}b.extend(GGML_TYPE_F32.to_le_bytes());b.extend(at.to_le_bytes());at+=(d.iter().product::<u64>()*4).next_multiple_of(32);}b};
+ let parsed=parse(Cursor::new(file(&[&[8,3,1,1],&[8,1,1,1],&[1,1,1,1],&[8,1,3,1],&[2,2,3,8],&[8,1]])),None).unwrap();
+ for(name,shape)in[("a",&[3,8][..]),("b",&[8]),("c",&[1]),("d",&[3,1,8]),("e",&[8,3,2,2]),("f",&[1,8])]{assert_eq!(parsed.tensors[name].shape,shape,"{name}");}
+ assert!(parse(Cursor::new(file(&[&[8,0,1,1]])),None).is_err());
+}
