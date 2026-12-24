@@ -12,7 +12,8 @@ by 64 columns when all of these hold:
 - the GPU is of the M5 family, whose lane layout the kernels use to load their
   operands,
 - the window has at least 16 routed rows per expert on average, and at most 2,048
-  experts.
+  experts,
+- rows times width is below 2^34, which the 32-bit grid of the input copy covers.
 
 Every other call keeps the 32-row tiles, and no caller changes anything. A
 routing policy without tensor kernels (from the environment:

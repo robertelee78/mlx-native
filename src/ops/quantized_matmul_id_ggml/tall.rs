@@ -16,6 +16,9 @@ const MIN_ROWS_PER_EXPERT: u32 = 16;
 /// `map0c` needs three words of the 32 KiB threadgroup memory per expert. Larger
 /// counts keep the 32-row path, which reports what does not fit.
 const MAX_EXPERTS: u32 = 2_048;
+/// The kernels count in signed 32-bit steps of up to 128 weights. The copy takes
+/// four values per 32-bit grid position, which bounds the input as well.
+const MAX_WIDTH: u32 = i32::MAX as u32 - 128;
 
 /// Matches `TallTileParams` in quantized_matmul_id_mm_tensor.metal.
 #[repr(C)]
@@ -55,6 +58,8 @@ pub(super) fn fits(
     if routing.expert_mm_schedule != ExpertMmSchedule::CompactTiles
         || rows < u64::from(MIN_ROWS_PER_EXPERT) * u64::from(params.n_experts)
         || params.n_experts > MAX_EXPERTS
+        || [params.k, params.n].iter().any(|&value| value > MAX_WIDTH)
+        || rows.saturating_mul(u64::from(params.k)) / 4 > u64::from(u32::MAX)
         || !tensor_mm_auto_selected(
             params.ggml_type,
             routing.expert_tensor_mm,
@@ -117,18 +122,7 @@ pub(super) fn dispatch(
     } else {
         u64::from(params.n_tokens)
     };
-    let elements = input_rows.saturating_mul(u64::from(params.k));
-    // The kernels count in signed 32-bit steps of up to 128 weights and copy
-    // four values per 32-bit grid position.
-    if [params.k, params.n, params.n_experts]
-        .iter()
-        .any(|&value| value > i32::MAX as u32 - 128)
-        || elements / 4 > u64::from(u32::MAX)
-    {
-        return Err(MlxError::InvalidArgument(
-            "tall expert tiles: K, N, n_experts or the input exceeds the Metal ABI".into(),
-        ));
-    }
+    let elements = input_rows * u64::from(params.k);
     let bytes = elements as usize * DType::F16.size_of();
     if scratch
         .rows_half
