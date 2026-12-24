@@ -97,18 +97,6 @@ pub(super) fn dispatch(
             scratch.hids.data_byte_len(),
         )));
     }
-    // The kernels count in signed 32-bit steps of up to 128 weights and copy
-    // four values per 32-bit grid position.
-    let input_values = rows.saturating_mul(u64::from(params.k));
-    if [params.k, params.n, params.n_experts]
-        .iter()
-        .any(|&value| value > i32::MAX as u32 - 128)
-        || input_values / 4 > u64::from(u32::MAX)
-    {
-        return Err(MlxError::InvalidArgument(
-            "tall expert tiles: K, N, n_experts or the input exceeds the Metal ABI".into(),
-        ));
-    }
     for product in products {
         validate_outer(
             params.ggml_type,
@@ -125,7 +113,18 @@ pub(super) fn dispatch(
     } else {
         u64::from(params.n_tokens)
     };
-    let elements = input_rows * u64::from(params.k);
+    let elements = input_rows.saturating_mul(u64::from(params.k));
+    // The kernels count in signed 32-bit steps of up to 128 weights and copy
+    // four values per 32-bit grid position.
+    if [params.k, params.n, params.n_experts]
+        .iter()
+        .any(|&value| value > i32::MAX as u32 - 128)
+        || elements / 4 > u64::from(u32::MAX)
+    {
+        return Err(MlxError::InvalidArgument(
+            "tall expert tiles: K, N, n_experts or the input exceeds the Metal ABI".into(),
+        ));
+    }
     let bytes = elements as usize * DType::F16.size_of();
     if scratch
         .rows_half

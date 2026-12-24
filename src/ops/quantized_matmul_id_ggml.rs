@@ -1542,17 +1542,14 @@ fn quantized_matmul_id_ggml_pooled_impl(
             );
         }
         let tall = tall::fits(registry, device, params, routing)?;
-        if reuse_schedule {
-            scratch.reuse_schedule(
+        let reuse_schedule = reuse_schedule
+            && scratch.reuse_schedule(
                 encoder,
-                registry,
-                device,
                 ids,
                 params,
                 routing.expert_mm_schedule,
                 if tall { tall::TILE_ROWS } else { 32 },
             )?;
-        }
         if tall {
             return tall::dispatch(
                 encoder,
@@ -2664,19 +2661,17 @@ impl IdMmScratch {
     }
 
     /// Validate the reuse of a schedule by a call whose tiles hold at most
-    /// `max_rows` rows. A schedule of taller tiles (its first product ran in
-    /// [`tall`], this one cannot) is encoded again at 32 rows.
+    /// `max_rows` rows. Returns false for a schedule of taller tiles (its first
+    /// product ran in [`tall`], this one cannot): the call encodes a fresh one.
     #[allow(clippy::too_many_arguments)]
     fn reuse_schedule(
         &mut self,
-        encoder: &mut CommandEncoder,
-        registry: &mut KernelRegistry,
-        device: &MlxDevice,
+        encoder: &CommandEncoder,
         ids: &MlxBuffer,
         params: &GgmlQuantizedMatmulIdParams,
         schedule: ExpertMmSchedule,
         max_rows: u32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let recorded = self.schedule_key;
         let tile_rows = recorded.map_or(32, |key| key.tile_rows);
         self.schedule_key = recorded.map(|key| IdMmScheduleKey { tile_rows: 32, ..key });
@@ -2690,35 +2685,7 @@ impl IdMmScratch {
         );
         self.schedule_key = recorded;
         valid?;
-        if tile_rows > max_rows {
-            self.invalidate_schedule();
-            // The product that used the tall tiles may still read them.
-            encoder.memory_barrier();
-            encode_compact_map0(
-                encoder,
-                registry,
-                device,
-                ids,
-                &self.htpe,
-                &self.hids,
-                &GgmlIdMmDispatchParams {
-                    n_tokens: params.n_tokens,
-                    top_k: params.top_k,
-                    n: params.n,
-                    k: params.k,
-                    n_experts: params.n_experts,
-                    expert_stride: params.expert_stride,
-                    ggml_type: params.ggml_type,
-                },
-                compact_max_tiles(
-                    u64::from(params.n_tokens) * u64::from(params.top_k),
-                    u64::from(params.n_experts),
-                ),
-                false,
-            )?;
-            self.record_schedule(encoder, ids, params, 32);
-        }
-        Ok(())
+        Ok(tile_rows <= max_rows)
     }
 
     fn validate_schedule_reuse(
@@ -3318,6 +3285,8 @@ fn encode_legacy_map0(
     let map0_threadgroups = metal::MTLSize::new(1, 1, 1);
     let map0_threads = metal::MTLSize::new(params.n_experts as u64, 1, 1);
 
+    // An earlier product of this encoder may still read these buffers.
+    encoder.memory_barrier();
     if encoder.is_capturing() {
         let range = |buffer: &MlxBuffer| {
             let start =
@@ -3826,7 +3795,8 @@ struct GgmlIdMmMap0cGpuParams {
 }
 
 /// Encode the compact `kernel_mul_mm_id_map0c_ne20_<top_k>` stage (ADR-063
-/// P2) plus the barrier that orders it before the consuming `mm_id` kernel.
+/// P2) between the barriers that order it after earlier readers of its buffers
+/// and before the consuming `mm_id` kernel.
 #[allow(clippy::too_many_arguments)]
 fn encode_compact_map0(
     encoder: &mut CommandEncoder,
@@ -3839,6 +3809,8 @@ fn encode_compact_map0(
     max_tiles: u64,
     skip_masked: bool,
 ) -> Result<()> {
+    // An earlier product of this encoder may still read these buffers.
+    encoder.memory_barrier();
     encode_compact_map0_tiled(
         encoder, registry, device, ids, htpe, hids, params, max_tiles, skip_masked, 32,
     )
@@ -4129,8 +4101,6 @@ fn dispatch_id_mm_with_layout(
     // and re-reads each expert's weights once per (seq_len*top_k) row —
     // ~50% of prefill time wasted on weight re-reads.
     if !schedule_prepared {
-        // An earlier product of this encoder may still read the scratch.
-        encoder.memory_barrier();
         if compact {
             encode_compact_map0(
                 encoder, registry, device, ids, htpe, hids, params, max_tiles, false,
