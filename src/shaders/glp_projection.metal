@@ -1,6 +1,33 @@
 #include <metal_stdlib>
 using namespace metal;
 struct GlpProjection { uint rows, width, streams, rank, relu; };
+// One thread's part of mean(streams) . probe. It asks for N of its values before
+// it adds the first: reading them one by one waits for memory each time. The
+// order of the sums does not depend on N.
+template<typename T, uint S, uint N>
+static inline float glp_dot(device const T *x, device const float *probe, uint width, uint tid) {
+    float dot = 0.0f;
+    for (ulong first = tid; first < width; first += N * 256) {
+        float v[N][S], d[N];
+#pragma unroll
+        for (uint k = 0; k < N; ++k) {
+            const ulong col = first + k * 256;
+            const bool used = col < width;
+#pragma unroll
+            for (uint s = 0; s < S; ++s) v[k][s] = used ? float(x[ulong(s)*width+col]) : 0.0f;
+            d[k] = used ? probe[col] : 0.0f;
+        }
+#pragma unroll
+        for (uint k = 0; k < N; ++k) {
+            float mean = 0.0f;
+#pragma unroll
+            for (uint s = 0; s < S; ++s) mean += v[k][s];
+            mean /= float(S);
+            if (first + k * 256 < width) dot = fma(mean, d[k], dot);
+        }
+    }
+    return dot;
+}
 template<typename T>
 kernel void glp_coeff(constant GlpProjection &p [[buffer(0)]],
     device const T *state [[buffer(1)]], device const float *probes [[buffer(2)]],
@@ -11,13 +38,10 @@ kernel void glp_coeff(constant GlpProjection &p [[buffer(0)]],
     const uint j = group.x, row = group.y;
     const float dose = strength[j];
     if (dose == 0.0f) { if (tid == 0) coeff[ulong(row)*p.rank+j] = 0.0f; return; }
-    float dot = 0.0f;
-    for (ulong col = tid; col < p.width; col += 256) {
-        float mean = 0.0f;
-        for (uint s = 0; s < p.streams; ++s) mean += float(state[(ulong(row)*p.streams+s)*p.width+col]);
-        mean /= float(p.streams);
-        dot = fma(mean, probes[ulong(j)*p.width+col], dot);
-    }
+    device const T *x = state + ulong(row)*p.streams*p.width;
+    device const float *probe = probes + ulong(j)*p.width;
+    float dot = p.streams == 4 ? glp_dot<T, 4, 8>(x, probe, p.width, tid)
+                               : glp_dot<T, 1, 32>(x, probe, p.width, tid);
     threadgroup float partial[8];
     dot = simd_sum(dot);
     if (lane == 0) partial[sg] = dot;

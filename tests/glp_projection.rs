@@ -132,7 +132,8 @@ fn public_projection_matches_independent_oracle_and_reuses_scratch() {
     let mut registry = KernelRegistry::new();
     for dtype in [DType::F32, DType::BF16] {
         for streams in [1usize, 4] {
-            for width in [1usize, 33, 259] {
+            // A thread reads 32 values at once, or 8 of each of four streams.
+            for width in [1usize, 33, 259, 2049, 8193] {
                 for relu in [false, true] {
                     for rank in [1usize, 3] {
                         let rows = 3usize;
@@ -225,6 +226,64 @@ fn public_projection_matches_independent_oracle_and_reuses_scratch() {
                 KernelPipelineOrigin::PrecompiledMetallib
             }
         );
+    }
+}
+// 2^24 + 1 rounds to 2^24, so another order of the sums gives 1. `first` is the
+// first column after a full batch of 32 or 8 blocks. Once it takes the 2^24
+// away again. Once it and the block after it each add a 1, and the next thread
+// takes the 2^24 away: a subtotal per batch would keep the 2.
+#[test]
+fn coefficient_sums_blocks_in_order_across_batches() {
+    let device = MlxDevice::new().unwrap();
+    let executor = GraphExecutor::new(device.clone());
+    let mut registry = KernelRegistry::new();
+    for dtype in [DType::F32, DType::BF16] {
+        for (streams, first, ones, minus) in [
+            (1usize, 8192usize, vec![256usize], 8192usize),
+            (4, 2048, vec![256], 2048),
+            (1, 8192, vec![8192, 8448], 8193),
+            (4, 2048, vec![2048, 2304], 2049),
+        ] {
+            let width = first + 257;
+            let mut input = vec![0f32; streams * width];
+            for s in 0..streams {
+                input[s * width] = 16_777_216.;
+                for &one in &ones {
+                    input[s * width + one] = 1.;
+                }
+                input[s * width + minus] = -16_777_216.;
+            }
+            let state = upload(&device, dtype, vec![], &input, true);
+            let direction = upload(&device, DType::F32, vec![1, width], &vec![0.; width], false);
+            let probe = upload(&device, DType::F32, vec![1, width], &vec![1.; width], false);
+            let bias = upload(&device, DType::F32, vec![1], &[0.], false);
+            let strength = upload(&device, DType::F32, vec![1], &[1.], false);
+            let scratch = upload(&device, DType::F32, vec![], &[f32::NAN], true);
+            let mut session = executor.begin().unwrap();
+            dispatch_glp_projection(
+                &mut session,
+                &mut registry,
+                &device,
+                &state,
+                &direction,
+                &probe,
+                &bias,
+                &strength,
+                &scratch,
+                1,
+                width as u32,
+                streams as u32,
+                1,
+                false,
+            )
+            .unwrap();
+            session.finish().unwrap();
+            assert_eq!(
+                read(&scratch)[0],
+                0.,
+                "{dtype:?}, {streams} streams, {ones:?}"
+            );
+        }
     }
 }
 #[test]
