@@ -1807,6 +1807,17 @@ pub fn dispatch_mm_v2_f16(
             DenseMmBackend::FallbackRequired,
         );
     }
+    for (label, buffer, rows, width) in [
+        ("weight", f16_weight, n, k),
+        ("input", input, m, k),
+        ("output", output, m, n),
+    ] {
+        let bytes = checked_byte_extent(
+            label,
+            &[rows as usize, width as usize, buffer.dtype().size_of()],
+        )?;
+        validate_required_buffer_range("dispatch_mm_v2_f16", label, buffer, bytes)?;
+    }
     // F16 weight row stride (per-row bytes) = 2K.
     let nb01 = (k as u64) * (DType::F16.size_of() as u64);
     let nb11 = (k as u64) * (DType::F32.size_of() as u64);
@@ -3284,20 +3295,20 @@ pub fn quantized_matmul_mm_tensor_perm021_f16(
     let n_heads = params.k / params.head_dim;
     let expected_input_bytes =
         (n_heads as usize) * (params.m as usize) * (params.head_dim as usize) * 2;
-    if input_bf16.byte_len() < expected_input_bytes {
+    if input_bf16.data_byte_len() < expected_input_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "quantized_matmul_mm_tensor_perm021_f16: input_bf16 buffer too small \
              (have {}, need {})",
-            input_bf16.byte_len(),
+            input_bf16.data_byte_len(),
             expected_input_bytes
         )));
     }
     let expected_weight_bytes = (params.n as usize) * (params.k as usize) * 2;
-    if weight_f16.byte_len() < expected_weight_bytes {
+    if weight_f16.data_byte_len() < expected_weight_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "quantized_matmul_mm_tensor_perm021_f16: weight_f16 buffer too small \
              (have {}, need {} bytes for [n={}, k={}] half)",
-            weight_f16.byte_len(),
+            weight_f16.data_byte_len(),
             expected_weight_bytes,
             params.n,
             params.k
