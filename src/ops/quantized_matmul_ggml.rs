@@ -1807,15 +1807,13 @@ pub fn dispatch_mm_v2_f16(
             DenseMmBackend::FallbackRequired,
         );
     }
-    for (label, buffer, rows, width) in [
-        ("weight", f16_weight, n, k),
-        ("input", input, m, k),
-        ("output", output, m, n),
+    for (label, buffer, rows, width, element) in [
+        ("weight", f16_weight, n, k, DType::F16),
+        ("input", input, m, k, DType::F32),
+        ("output", output, m, n, DType::F32),
     ] {
-        let bytes = checked_byte_extent(
-            label,
-            &[rows as usize, width as usize, buffer.dtype().size_of()],
-        )?;
+        let bytes =
+            checked_byte_extent(label, &[rows as usize, width as usize, element.size_of()])?;
         validate_required_buffer_range("dispatch_mm_v2_f16", label, buffer, bytes)?;
     }
     // F16 weight row stride (per-row bytes) = 2K.
@@ -3314,6 +3312,17 @@ pub fn quantized_matmul_mm_tensor_perm021_f16(
             params.k
         )));
     }
+
+    let output_bytes = checked_byte_extent(
+        "perm021 output",
+        &[params.m as usize, params.n as usize, DType::F32.size_of()],
+    )?;
+    validate_required_buffer_range(
+        "quantized_matmul_mm_tensor_perm021_f16",
+        "output",
+        output,
+        output_bytes,
+    )?;
 
     require_tensor_kernel_family(registry, device, TensorKernelFamily::MmPerm021)?;
     let pipeline = registry.get_pipeline_with_constants(
