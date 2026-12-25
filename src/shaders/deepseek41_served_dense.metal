@@ -80,7 +80,7 @@ template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_de
 // Compact inputs are wide, single-partition BF16 products. Pair consecutive
 // K16 fragments in registers, but keep the original F32 accumulation order.
 // Every SIMD reaches the K256 rendezvous, including the last partial row tile.
-template <typename T, uint Interval = 64, uint Groups = 2, uint Stripe = 1, bool Split = false>
+template <typename T, uint Interval = 64, uint Groups = 2, uint Stripe = 1>
 kernel void served_dense_compact(
     constant ServedDense &p [[buffer(0)]], device const packed_bfloat4 *x [[buffer(1)]],
     device const packed_bfloat4 *w [[buffer(2)]], device T *y [[buffer(3)]],
@@ -108,50 +108,35 @@ kernel void served_dense_compact(
     x += (ulong(min(first + r, p.m - 1)) * p.groups + tile.z) * stride + pack;
     const uint last = p.m - 1 - min(first + r, p.m - 1);
     w += ulong(col + r) * stride + pack;
-    // Short suffixes can require two or four independent K sums. The host
-    // guarantees whole K32 pairs per partition on that path. Never fold a
-    // partial into the next matrix multiply, even for BF16 output.
-    const uint span = Split ? p.span : stride;
-    float total[32] = {};
-    for (uint start = 0; start < paired; start += span) {
-        const uint end = Split ? start + span : paired;
 #pragma clang loop unroll(disable)
-        for (uint base = start; base < end; base += Interval) {
-            threadgroup_barrier(mem_flags::mem_none);
+    for (uint base = 0; base < paired; base += Interval) {
+        threadgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(disable)
-            for (uint k = base; k < min(base + Interval, end); k += 8) {
-                bfloat left[2][16], right[2][16];
+        for (uint k = base; k < min(base + Interval, paired); k += 8) {
+            bfloat left[2][16], right[2][16];
 #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-#pragma unroll
-                    for (uint t = 0; t < 2; ++t) {
-                        const uint step = k + t * 4;
-                        const bfloat4 vx = x[min(j * 8, last) * p.groups * stride + step];
-                        const bfloat4 vw = w[j * 8 * stride + step];
-                        for (uint i = 0; i < 4; ++i) {
-                            left[t][j * 4 + i] = vx[i];
-                            right[t][j * 4 + i] = vw[i];
-                        }
-                    }
-                }
+            for (uint j = 0; j < 4; ++j) {
 #pragma unroll
                 for (uint t = 0; t < 2; ++t) {
-#pragma unroll
-                    for (uint i = 0; i < 16; ++i) {
-                        a[i] = left[t][i];
-                        b[i] = right[t][i];
+                    const uint step = k + t * 4;
+                    const bfloat4 vx = x[min(j * 8, last) * p.groups * stride + step];
+                    const bfloat4 vw = w[j * 8 * stride + step];
+                    for (uint i = 0; i < 4; ++i) {
+                        left[t][j * 4 + i] = vx[i];
+                        right[t][j * 4 + i] = vw[i];
                     }
-                    for (uint i = 0; i < 32; ++i) acc[i] = sums[i];
-                    op.run(a, b, acc);
-                    for (uint i = 0; i < 32; ++i) sums[i] = acc[i];
                 }
             }
-        }
-        if constexpr (Split) {
 #pragma unroll
-            for (uint i = 0; i < 32; ++i) {
-                total[i] += sums[i];
-                sums[i] = 0.0f;
+            for (uint t = 0; t < 2; ++t) {
+#pragma unroll
+                for (uint i = 0; i < 16; ++i) {
+                    a[i] = left[t][i];
+                    b[i] = right[t][i];
+                }
+                for (uint i = 0; i < 32; ++i) acc[i] = sums[i];
+                op.run(a, b, acc);
+                for (uint i = 0; i < 32; ++i) sums[i] = acc[i];
             }
         }
     }
@@ -174,13 +159,11 @@ kernel void served_dense_compact(
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         const auto pos = acc.get_multidimensional_index(i);
         const uint row = first + pos[1];
-        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(Split ? total[i] : sums[i]));
+        if (row < p.m) y[ulong(row) * p.groups * p.n + col + pos[0]] = T(bfloat(sums[i]));
     }
 }
 
 template [[host_name("deepseek41_served_dense_compact")]] kernel decltype(served_dense_compact<float>) served_dense_compact<float>;
-template [[host_name("deepseek41_served_dense_compact_split")]]
-kernel decltype(served_dense_compact<float, 64, 2, 1, true>) served_dense_compact<float, 64, 2, 1, true>;
 template [[host_name("deepseek41_served_dense_compact_bf16")]] kernel decltype(served_dense_compact<bfloat>) served_dense_compact<bfloat>;
 template [[host_name("deepseek41_served_dense_ultra_output_b")]]
 kernel decltype(served_dense_compact<float, 128, 2, 1>) served_dense_compact<float, 128, 2, 1>;
@@ -188,6 +171,63 @@ template [[host_name("deepseek41_served_dense_ultra_shared")]]
 kernel decltype(served_dense_compact<float, 128, 4, 1>) served_dense_compact<float, 128, 4, 1>;
 template [[host_name("deepseek41_served_dense_ultra_query_a")]]
 kernel decltype(served_dense_compact<float, 128, 4, 4>) served_dense_compact<float, 128, 4, 4>;
+
+// The sections of K side by side: one SIMD group each, for the same 32x32
+// tile. Their sums are added in the order of K, as the kernels above do it.
+template <uint Sections, typename X>
+kernel void served_dense_sections(
+    constant ServedDense &p [[buffer(0)]], device const X *x [[buffer(1)]],
+    device const packed_bfloat4 *w [[buffer(2)]], device float *y [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]], uint section [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr auto desc = matmul2d_descriptor(32, 32, 16, false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+                                                    remove_addrspace_t<decltype(b)>, float>();
+    for (uint i = 0; i < 32; ++i) acc[i] = 0.0f;
+    const uint first = tile.y * 32, col = tile.x * 32;
+    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint pack = (lane & 1) | ((lane >> 2) & 2);
+    const uint stride = p.k / 4;
+    // Tail lanes may read the final valid row; stores stay masked.
+    const uint row0 = min(first + r, p.m - 1), last = p.m - 1 - row0;
+    x += ulong(row0) * stride + pack;
+    w += ulong(col + r) * stride + pack;
+    const uint end = min((section + 1) * p.span, stride);
+    for (uint k = section * p.span; k < end; k += 4) {
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const bfloat4 vx = bfloat4(x[min(j * 8, last) * stride + k]);
+            const bfloat4 vw = w[j * 8 * stride + k];
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                a[j * 4 + i] = vx[i];
+                b[j * 4 + i] = vw[i];
+            }
+        }
+        op.run(a, b, acc);
+    }
+    threadgroup float sums[Sections][1024];
+    for (ushort i = 0; i < 32; ++i) sums[section][i * 32 + lane] = acc[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (section) return;
+#pragma unroll
+    for (ushort i = 0; i < 32; ++i) {
+        const auto pos = acc.get_multidimensional_index(i);
+        const uint row = first + pos[1];
+        float total = 0.0f;
+        for (uint s = 0; s < Sections; ++s) total += sums[s][i * 32 + lane];
+        if (row < p.m) y[ulong(row) * p.n + col + pos[0]] = p.narrow ? float(bfloat(total)) : total;
+    }
+}
+template [[host_name("deepseek41_served_dense_sections2_float")]] kernel decltype(served_dense_sections<2, packed_float4>) served_dense_sections<2, packed_float4>;
+template [[host_name("deepseek41_served_dense_sections2_bfloat")]] kernel decltype(served_dense_sections<2, packed_bfloat4>) served_dense_sections<2, packed_bfloat4>;
+template [[host_name("deepseek41_served_dense_sections3_float")]] kernel decltype(served_dense_sections<3, packed_float4>) served_dense_sections<3, packed_float4>;
+template [[host_name("deepseek41_served_dense_sections4_float")]] kernel decltype(served_dense_sections<4, packed_float4>) served_dense_sections<4, packed_float4>;
+template [[host_name("deepseek41_served_dense_sections4_bfloat")]] kernel decltype(served_dense_sections<4, packed_bfloat4>) served_dense_sections<4, packed_bfloat4>;
 
 // Short quantized products distribute successive 128-channel stripes to
 // eight SIMD groups. Each K16 fragment gathers four channels from each
