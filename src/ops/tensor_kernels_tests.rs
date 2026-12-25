@@ -404,6 +404,8 @@ fn a_changed_source_is_asked_again() {
 
 /// One `dispatch_mm_v2_f16` of `m` rows: the kernel it encoded and its
 /// output. The output starts as NaN, so an unwritten element fails a bound.
+/// The input lies inside its buffer with NaN before and behind it, so a read
+/// outside the rows does too.
 fn f16_matmul(
     device: &MlxDevice,
     registry: &mut KernelRegistry,
@@ -411,11 +413,12 @@ fn f16_matmul(
     rows: &[f32],
     (m, n, k): (usize, usize, usize),
 ) -> (String, Vec<f32>) {
-    let mut input = buffer(device, m * k, DType::F32);
-    input
-        .as_mut_slice::<f32>()
-        .expect("input")
-        .copy_from_slice(&rows[..m * k]);
+    const AROUND: usize = 64;
+    let mut whole = buffer(device, m * k + 2 * AROUND, DType::F32);
+    let values = whole.as_mut_slice::<f32>().expect("input");
+    values.fill(f32::NAN);
+    values[AROUND..][..m * k].copy_from_slice(&rows[..m * k]);
+    let input = whole.slice_view((AROUND * DType::F32.size_of()) as u64, m * k);
     let mut output = buffer(device, m * n, DType::F32);
     output.as_mut_slice::<f32>().expect("output").fill(f32::NAN);
     let label = format!("M={m} N={n} K={k}");
@@ -463,7 +466,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 ///   batch are the leading rows of a longer one, across the 32-row tile
 ///   (130, 64, 33, 32, 9, 8, 2, 1 rows);
 /// * K that is not a multiple of the 32-wide K tile, and K below one tile,
-///   are served.
+///   are served, and nothing outside the input's rows is read.
 ///
 /// On a device with the tensor API the tensor kernel is held to the same
 /// F64 bound and the distance between the two routes is reported.
@@ -478,13 +481,15 @@ fn f16_matmul_without_the_tensor_api_is_the_portable_kernel_within_its_class() {
     const ACCUMULATION: f64 = 1.0 / 16_777_216.0;
     const ROWS: [usize; 8] = [130, 64, 33, 32, 9, 8, 2, 1];
     // Whole tiles, partial N and K tiles, production-sized K, K below a tile.
-    const SHAPES: [(usize, usize); 7] = [
+    const SHAPES: [(usize, usize); 9] = [
         (64, 64),
         (70, 96),
         (256, 2048),
         (128, 1000),
         (64, 704),
+        (64, 63),
         (64, 40),
+        (64, 33),
         (64, 16),
     ];
 
@@ -574,11 +579,12 @@ fn f16_matmul_without_the_tensor_api_is_the_portable_kernel_within_its_class() {
             }
 
             // The unmodified registry: the portable kernel's bits where
-            // this device has no tensor API, the tensor kernel within the
-            // same F64 bound where it has.
+            // this device has no tensor API or K is below the tensor
+            // kernel's tile, elsewhere the tensor kernel within the same F64
+            // bound.
             let label = format!("this device, M={m} N={n} K={k}");
             let (kernel, here) = f16_matmul(&device, &mut auto, &weight, &rows, (m, n, k));
-            if tensor_here {
+            if tensor_here && k >= 32 {
                 assert_eq!(kernel, TENSOR, "{label}");
                 worst.1 = worst.1.max(error(&here, m, &label));
                 let (mut difference, mut scale) = (0.0f64, 0.0f64);

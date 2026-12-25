@@ -1753,7 +1753,8 @@ pub fn quantized_matmul_q2_k_batched_mv(
 /// 2K bytes).  `input` is F32 [m, k].  `output` is F32 [m, n].
 ///
 /// Where the tensor kernel is unavailable
-/// (`TensorKernelFamily::MmV2F16`) the product runs on the portable F16
+/// (`TensorKernelFamily::MmV2F16`), and for `K < 32`, which is shorter than
+/// the tile it reads in place, the product runs on the portable F16
 /// matmul (`hf2q_dense_mm_f16_f32_fallback`) instead. The two routes are
 /// Class B to each other, not bitwise: the portable kernel stages the
 /// activation as half and accumulates in a different order. Each is within
@@ -1786,8 +1787,9 @@ pub fn dispatch_mm_v2_f16(
             "dispatch_mm_v2_f16: M, K, N must all be > 0".into(),
         ));
     }
-    if !tensor_kernel_family_available(registry, device, TensorKernelFamily::MmV2F16)? {
-        // No tensor API: the portable F16 x F32 matmul computes this product.
+    if k < 32 || !tensor_kernel_family_available(registry, device, TensorKernelFamily::MmV2F16)? {
+        // No tensor API, or rows shorter than the tile the tensor kernel reads
+        // in place: the portable F16 x F32 matmul computes this product.
         return dense_matmul_f16_f32_with_backend(
             encoder,
             registry,

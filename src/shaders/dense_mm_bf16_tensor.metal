@@ -376,12 +376,16 @@ kernel void hf2q_dense_mm_bf16_f32_tensor_v2(
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
+    // The product reads a whole tile of B and does not stop at K. The last tile
+    // of a K that is no multiple of 32 therefore starts at K - 32, and the
+    // weights that an earlier tile has used count as zero. K is at least 32.
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
+        const int tile_k = min(loop_k, K - N_MM_NK_TOTAL);
         // PHASE 1: stage A tile — bfloat → bfloat direct copy (no dequantize).
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
             const int row     = work / N_MM_NK;
             const int k_chunk = work % N_MM_NK;
-            const int k_pos   = loop_k + k_chunk * 16;
+            const int k_pos   = tile_k + k_chunk * 16;
             const short k_base = k_chunk * 16;
 
             if (ra + row < M_peer) {
@@ -390,7 +394,7 @@ kernel void hf2q_dense_mm_bf16_f32_tensor_v2(
                 #pragma clang loop unroll(full)
                 for (short i = 0; i < 16; i++) {
                     sa[row * N_MM_NK_TOTAL + (k_base + i)] =
-                        (k_pos + i < K) ? row_ptr[k_pos + i] : (bfloat)0;
+                        (k_pos + i >= loop_k) ? row_ptr[k_pos + i] : (bfloat)0;
                 }
             } else {
                 #pragma clang loop unroll(full)
@@ -404,7 +408,7 @@ kernel void hf2q_dense_mm_bf16_f32_tensor_v2(
 
         // PHASE 2: tensor matmul.
         auto mA = tA.slice(0, 0);
-        auto mB = tB.slice(loop_k, rb);
+        auto mB = tB.slice(tile_k, rb);
         mm.run(mB, mA, cT);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
