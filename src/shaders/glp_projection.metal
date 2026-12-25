@@ -7,11 +7,11 @@ struct GlpProjection { uint rows, width, streams, rank, relu; };
 template<typename T, uint S, uint N>
 static inline float glp_dot(device const T *x, device const float *probe, uint width, uint tid) {
     float dot = 0.0f;
-    for (uint first = tid; first < width; first += N * 256) {
+    for (ulong first = tid; first < width; first += N * 256) {
         float v[N][S], d[N];
 #pragma unroll
         for (uint k = 0; k < N; ++k) {
-            const uint col = first + k * 256;
+            const ulong col = first + k * 256;
             const bool used = col < width;
 #pragma unroll
             for (uint s = 0; s < S; ++s) v[k][s] = used ? float(x[ulong(s)*width+col]) : 0.0f;

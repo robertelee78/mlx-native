@@ -228,6 +228,50 @@ fn public_projection_matches_independent_oracle_and_reuses_scratch() {
         );
     }
 }
+// 2^24 + 1 rounds to 2^24, so any other order of the sums gives 1. The last
+// value is the first one after a full batch of 32 or 8 blocks.
+#[test]
+fn coefficient_sums_blocks_in_order_across_batches() {
+    let device = MlxDevice::new().unwrap();
+    let executor = GraphExecutor::new(device.clone());
+    let mut registry = KernelRegistry::new();
+    for dtype in [DType::F32, DType::BF16] {
+        for (streams, width) in [(1usize, 8193usize), (4, 2049)] {
+            let mut input = vec![0f32; streams * width];
+            for s in 0..streams {
+                input[s * width] = 16_777_216.;
+                input[s * width + 256] = 1.;
+                input[s * width + width - 1] = -16_777_216.;
+            }
+            let state = upload(&device, dtype, vec![], &input, true);
+            let direction = upload(&device, DType::F32, vec![1, width], &vec![0.; width], false);
+            let probe = upload(&device, DType::F32, vec![1, width], &vec![1.; width], false);
+            let bias = upload(&device, DType::F32, vec![1], &[0.], false);
+            let strength = upload(&device, DType::F32, vec![1], &[1.], false);
+            let scratch = upload(&device, DType::F32, vec![], &[f32::NAN], true);
+            let mut session = executor.begin().unwrap();
+            dispatch_glp_projection(
+                &mut session,
+                &mut registry,
+                &device,
+                &state,
+                &direction,
+                &probe,
+                &bias,
+                &strength,
+                &scratch,
+                1,
+                width as u32,
+                streams as u32,
+                1,
+                false,
+            )
+            .unwrap();
+            session.finish().unwrap();
+            assert_eq!(read(&scratch)[0], 0., "{dtype:?}, {streams} streams");
+        }
+    }
+}
 #[test]
 fn zero_strength_identity_alias_and_clamp_boundary() {
     let device = MlxDevice::new().unwrap();
