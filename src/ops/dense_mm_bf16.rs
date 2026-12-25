@@ -43,6 +43,9 @@ pub struct DenseMmBf16F32Params {
 pub(crate) enum DenseMmBf16TensorTile {
     Environment,
     V1,
+    /// The kernel that `HF2Q_LARGE_TILE_MM` turns on.
+    #[cfg(test)]
+    V2,
 }
 
 /// GPU-side params struct; matches `DenseMmBf16F32TensorParams` in
@@ -157,6 +160,8 @@ pub(crate) fn dense_matmul_bf16_f32_with_tile(
                 )
             }
             DenseMmBf16TensorTile::V1 => false,
+            #[cfg(test)]
+            DenseMmBf16TensorTile::V2 => true,
         };
     let tensor_kernel_name = if use_v2_large_tile {
         "hf2q_dense_mm_bf16_f32_tensor_v2"

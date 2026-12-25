@@ -149,7 +149,7 @@ pub(super) fn dense_matmul_f32_f32_with_backend(
 
     let expected_src0_bytes =
         (params.src0_batch as usize) * (params.n as usize) * (params.k as usize) * f32_sz;
-    if src0.byte_len() < expected_src0_bytes {
+    if src0.data_byte_len() < expected_src0_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "dense_matmul_f32_f32_tensor: src0 too small: expected {} bytes for \
              [{}x{}x{}] f32, got {}",
@@ -157,12 +157,12 @@ pub(super) fn dense_matmul_f32_f32_with_backend(
             params.src0_batch,
             params.n,
             params.k,
-            src0.byte_len()
+            src0.data_byte_len()
         )));
     }
     let expected_src1_bytes =
         (params.src1_batch as usize) * (params.m as usize) * (params.k as usize) * f32_sz;
-    if src1.byte_len() < expected_src1_bytes {
+    if src1.data_byte_len() < expected_src1_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "dense_matmul_f32_f32_tensor: src1 too small: expected {} bytes for \
              [{}x{}x{}] f32, got {}",
@@ -170,12 +170,12 @@ pub(super) fn dense_matmul_f32_f32_with_backend(
             params.src1_batch,
             params.m,
             params.k,
-            src1.byte_len()
+            src1.data_byte_len()
         )));
     }
     let expected_dst_bytes =
         (params.src1_batch as usize) * (params.m as usize) * (params.n as usize) * f32_sz;
-    if dst.byte_len() < expected_dst_bytes {
+    if dst.data_byte_len() < expected_dst_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "dense_matmul_f32_f32_tensor: dst too small: expected {} bytes for \
              [{}x{}x{}] f32, got {}",
@@ -183,7 +183,7 @@ pub(super) fn dense_matmul_f32_f32_with_backend(
             params.src1_batch,
             params.m,
             params.n,
-            dst.byte_len()
+            dst.data_byte_len()
         )));
     }
 

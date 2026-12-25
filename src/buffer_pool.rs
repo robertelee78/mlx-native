@@ -796,32 +796,13 @@ mod tests {
     }
 
     #[test]
-    fn test_register_existing_no_residency_env_is_noop() {
-        // With HF2Q_NO_RESIDENCY=1 the device boots without a residency set,
-        // so register_existing has no set to register against and must
-        // return Ok(()) as a no-op without touching anything.
-        //
-        // This test runs serially with other residency-env tests via the
-        // shared TEST_LOCK in tests/test_residency_set.rs — but unit tests
-        // here run in the same process and could race with that integration
-        // test if both are running. We mitigate by:
-        //   1. Reading + restoring the original env value.
-        //   2. Resetting the residency env-cache flag before AND after.
-        //
-        // The unit-test name is uniquely keyed; cargo test by default
-        // single-threads tests within the same binary only when --test-threads=1
-        // is set. We accept that this test could flake under -j > 1 with
-        // the integration tests; in practice cargo test schedules unit and
-        // integration test binaries separately.
-        let prev = std::env::var("HF2Q_NO_RESIDENCY").ok();
-        crate::residency::reset_residency_env_cache_for_test();
-        std::env::set_var("HF2Q_NO_RESIDENCY", "1");
-
-        let device = MlxDevice::new().expect("device");
-        assert!(
-            !device.residency_sets_enabled(),
-            "device should boot without residency under HF2Q_NO_RESIDENCY=1",
-        );
+    fn test_register_existing_without_residency_is_noop() {
+        // Without a residency set there is nothing to register against, so
+        // register_existing must return Ok(()) without touching anything. The
+        // device is built that way here: setting HF2Q_NO_RESIDENCY would take
+        // the sets from every device that parallel tests open meanwhile.
+        let device = MlxDevice::without_residency_for_test();
+        assert!(!device.residency_sets_enabled());
 
         let mut pool = MlxBufferPool::new();
         let external = device
@@ -830,18 +811,11 @@ mod tests {
 
         // register_existing must succeed as a no-op.
         pool.register_existing(&device, &external)
-            .expect("register_existing under HF2Q_NO_RESIDENCY=1 should succeed");
+            .expect("register_existing without a residency set should succeed");
 
         // Pool's internal residency_set must remain None.
         assert!(pool.residency_set.is_none());
         assert!(pool.resident_buffers.is_empty());
-
-        // Cleanup env.
-        match prev {
-            Some(v) => std::env::set_var("HF2Q_NO_RESIDENCY", v),
-            None => std::env::remove_var("HF2Q_NO_RESIDENCY"),
-        }
-        crate::residency::reset_residency_env_cache_for_test();
     }
 
     #[test]

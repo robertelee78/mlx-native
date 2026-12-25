@@ -61,16 +61,17 @@ fn mm_id_capture_annotates_both_dispatches() {
     .unwrap();
 
     let captured = encoder.take_capture().unwrap();
-    assert_eq!(captured.len(), 3);
-    match &captured[0] {
+    assert_eq!(captured.len(), 4);
+    assert!(matches!(captured[0], CapturedNode::Barrier));
+    match &captured[1] {
         CapturedNode::Dispatch { reads, writes, .. } => {
             assert_eq!(reads.len(), 1);
             assert_eq!(writes.len(), 2);
         }
         CapturedNode::Barrier => panic!("expected map dispatch"),
     }
-    assert!(matches!(captured[1], CapturedNode::Barrier));
-    match &captured[2] {
+    assert!(matches!(captured[2], CapturedNode::Barrier));
+    match &captured[3] {
         CapturedNode::Dispatch { reads, writes, .. } => {
             assert_eq!(reads.len(), 4);
             assert_eq!(writes.len(), 1);

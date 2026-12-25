@@ -1795,6 +1795,8 @@ inline void hf2q_mul_mm_id_tensor_tile(
         execution_simdgroups<4>> mm;
 
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // Stage A.
@@ -2424,3 +2426,188 @@ kernel void hf2q_mul_mm_id_prepared_tensor_impl<true, true>(
     constant GgmlMatmulIdMmTensor_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, constant PreparedF16TilesParams &, threadgroup char *, uint3, ushort, ushort, ushort);
+
+// Tall tiles: up to 128 routed rows by 64 columns, for windows with many rows
+// per expert (host side: quantized_matmul_id_ggml/tall.rs). The results have
+// the same bits as those of `hf2q_mul_mm_id_tensor_core`.
+//
+// Per 128 weights of a row, the 256 threads decode 64 x 128 weights to half
+// into thread-group memory once, and each of the eight SIMD groups multiplies
+// its 16 rows by all 64 columns. So a step has two barriers for 128 x 64 x 128
+// products, where the tiles above have three for 32 x 64 x 32. The input was
+// converted to half beforehand (`kernel_mul_mm_id_rows_half`) and is read in
+// place, once per tile. Sums stay in registers and go straight to `dst`.
+//
+// Each lane loads its own elements of the tensor operands. Their places are
+// those of the M5 family (four columns from `column` on, of row `lane_row` and
+// of the eighth row after it); the host keeps other devices on the tiles above.
+constant constexpr short TALL_COLS = 64, TALL_STEP = 128;
+constant constexpr short TALL_PITCH = TALL_STEP + 8;
+
+struct TallTileParams {
+    int32_t  k, n, top_k, tokens;
+    uint64_t row_stride;     // bytes per weight row
+    uint64_t expert_stride;  // bytes per expert
+    int32_t  slotted;        // input row per route, not per token
+    int32_t  _pad;
+};
+
+kernel void kernel_mul_mm_id_rows_half(
+        device const packed_float4 * x [[buffer(0)]],
+        device half4 * y [[buffer(1)]],
+        uint i [[thread_position_in_grid]]) {
+    y[i] = half4(float4(x[i]));
+}
+
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), bool SCALED = false>
+kernel void hf2q_mul_mm_id_tensor_tall_impl(
+        constant TallTileParams & p [[buffer(0)]],
+        device const char * weights [[buffer(1)]],
+        device const half4 * input [[buffer(2)]],
+        device const uint32_t * schedule [[buffer(3)]],
+        device const int32_t * routes [[buffer(4)]],
+        device float * dst [[buffer(5)]],
+        device const float * outer [[buffer(6)]],
+        uint2  tile [[threadgroup_position_in_grid]],
+        ushort thread_index [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort group [[simdgroup_index_in_threadgroup]]) {
+    constexpr short THREADS = 256;
+    if ((schedule[0] & 0x80000000u) != 0u) {
+        // An invalid route table: see map0c.
+        if (tile.x == 0 && tile.y == 0) {
+            const uint64_t total = uint64_t(p.tokens) * uint64_t(p.top_k) * uint64_t(p.n);
+            for (uint64_t i = thread_index; i < total; i += THREADS) dst[i] = NAN;
+        }
+        return;
+    }
+    if (tile.x >= schedule[0]) return;
+    device const uint32_t * own = schedule + 1 + 3 * tile.x;
+    const uint expert = own[0];
+    device const int32_t * list = routes + own[1];
+    const short rows = short(own[2]);
+    const int first_col = int(tile.y) * TALL_COLS;
+
+    // This thread decodes 32 weights of one row: two fragments of 16.
+    const short stage_row = thread_index / 4, piece = (thread_index % 4) * 2;
+    device const block_q * blocks = (device const block_q *)(weights
+        + p.expert_stride * uint64_t(expert)
+        + p.row_stride * uint64_t(min(first_col + stage_row, p.n - 1)));
+    threadgroup half stage[TALL_COLS * TALL_PITCH];
+
+    // This SIMD group multiplies the rows from `first_row` on.
+    const short first_row = group * 16;
+    const bool live = first_row < rows;
+    const short column = (((lane >> 2) & 2) | (lane & 1)) * 4;
+    const short lane_row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    device const half4 * x[2];
+#pragma unroll
+    for (short j = 0; j < 2; ++j) {
+        const int route = list[min(first_row + lane_row + 8 * j, rows - 1)];
+        const int row = p.slotted ? route : route / p.top_k;
+        x[j] = input + (uint64_t(row) * uint64_t(p.k) + column) / 4;
+    }
+
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> mm;
+    auto a = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto b = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto c = mm.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    float sums[2][16] = {};
+
+    for (int k = 0; k < p.k; k += TALL_STEP) {
+        half4x4 decoded[2] = {half4x4(0.0h), half4x4(0.0h)};
+#pragma unroll
+        for (short i = 0; i < 2; ++i) {
+            const int at = k / 16 + piece + i;
+            if (at * 16 < p.k) dequantize_func(blocks + at / nl, at % nl, decoded[i]);
+        }
+        // Every reader of the last step is done before the stage changes.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup half4 * to = (threadgroup half4 *)(stage + stage_row * TALL_PITCH + piece * 16);
+#pragma unroll
+        for (short i = 0; i < 8; ++i) to[i] = decoded[i / 4][i % 4];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!live) continue;
+        for (short s = 0; s < TALL_STEP && k + s < p.k; s += 32) {
+            half lhs[2][8];
+#pragma unroll
+            for (short q = 0; q < 2; ++q)
+#pragma unroll
+                for (short j = 0; j < 2; ++j) {
+                    const half4 v = x[j][(k + s) / 4 + 4 * q];
+#pragma unroll
+                    for (short t = 0; t < 4; ++t) lhs[q][4 * j + t] = v[t];
+                }
+#pragma unroll
+            for (short half_tile = 0; half_tile < 2; ++half_tile) {
+                half rhs[2][16];
+#pragma unroll
+                for (short q = 0; q < 2; ++q)
+#pragma unroll
+                    for (short j = 0; j < 4; ++j) {
+                        const half4 v = *(threadgroup const half4 *)(stage
+                            + (32 * half_tile + lane_row + 8 * j) * TALL_PITCH + s + 16 * q + column);
+#pragma unroll
+                        for (short t = 0; t < 4; ++t) rhs[q][4 * j + t] = v[t];
+                    }
+#pragma unroll
+                for (short i = 0; i < 16; ++i) c[i] = sums[half_tile][i];
+#pragma unroll
+                for (short q = 0; q < 2; ++q) {
+#pragma unroll
+                    for (short i = 0; i < 8; ++i) a[i] = lhs[q][i];
+#pragma unroll
+                    for (short i = 0; i < 16; ++i) b[i] = rhs[q][i];
+                    mm.run(a, b, c);
+                }
+#pragma unroll
+                for (short i = 0; i < 16; ++i) sums[half_tile][i] = c[i];
+            }
+        }
+    }
+    if (!live) return;
+    const float scale = SCALED ? outer[expert] : 1.0f;
+#pragma unroll
+    for (short j = 0; j < 2; ++j) {
+        const short row = first_row + 8 * j + lane_row;
+        if (row >= rows) continue;
+        device float * out = dst + uint64_t(list[row]) * uint64_t(p.n) + first_col + column;
+#pragma unroll
+        for (short q = 0; q < 4; ++q)
+#pragma unroll
+            for (short t = 0; t < 4; ++t)
+                if (first_col + column + 16 * q + t < p.n) {
+                    const float v = sums[q / 2][8 * (q % 2) + 4 * j + t];
+                    out[16 * q + t] = SCALED ? v * scale : v;
+                }
+    }
+}
+
+#define HF2Q_TALL_TILES(name, ...) \
+    template [[host_name("kernel_mul_mm_id_" name "_tensor_f32_tall")]] \
+    kernel decltype(hf2q_mul_mm_id_tensor_tall_impl<__VA_ARGS__>) hf2q_mul_mm_id_tensor_tall_impl<__VA_ARGS__>;
+HF2Q_TALL_TILES("nvfp4", block_nvfp4, 4, dq_nvfp4_id, true)
+HF2Q_TALL_TILES("mxfp4", block_mxfp4, 2, dq_mxfp4_id)
+HF2Q_TALL_TILES("q4_0", block_q4_0, 2, dq_q4_0_id)
+HF2Q_TALL_TILES("q5_0", block_q5_0, 2, dq_q5_0_id)
+HF2Q_TALL_TILES("q8_0", block_q8_0, 2, dq_q8_0_id)
+HF2Q_TALL_TILES("q2_K", block_q2_K, QK_NL, dq_q2_K_id)
+HF2Q_TALL_TILES("q3_K", block_q3_K, QK_NL, dq_q3_K_id)
+HF2Q_TALL_TILES("q4_K", block_q4_K, QK_NL, dq_q4_K_id)
+HF2Q_TALL_TILES("q5_K", block_q5_K, QK_NL, dq_q5_K_id)
+HF2Q_TALL_TILES("q6_K", block_q6_K, QK_NL, dq_q6_K_id)
+HF2Q_TALL_TILES("q5_1", block_q5_1, 2, dq_q5_1_id)
+HF2Q_TALL_TILES("iq4_nl", block_iq4_nl, 2, dq_iq4_nl_id)
+HF2Q_TALL_TILES("iq4_xs", block_iq4_xs, QK_NL, dq_iq4_xs_id)
+HF2Q_TALL_TILES("iq2_xxs", block_iq2_xxs, QK_NL, dq_iq2_xxs_id)
+HF2Q_TALL_TILES("iq3_xxs", block_iq3_xxs, QK_NL, dq_iq3_xxs_id)
+HF2Q_TALL_TILES("iq2_s", block_iq2_s, QK_NL, dq_iq2_s_id)
+HF2Q_TALL_TILES("iq3_s", block_iq3_s, QK_NL, dq_iq3_s_id)
+HF2Q_TALL_TILES("iq2_xs", block_iq2_xs, QK_NL, dq_iq2_xs_id)
+HF2Q_TALL_TILES("iq1_s", block_iq1_s, QK_NL, dq_iq1_s_id)
+HF2Q_TALL_TILES("q4_1", block_q4_1, 2, dq_q4_1_id)
+HF2Q_TALL_TILES("iq1_m", block_iq1_m, QK_NL, dq_iq1_m_id)
+HF2Q_TALL_TILES("q1_0", block_q1_0, 8, dq_q1_0_id)

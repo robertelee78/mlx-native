@@ -1753,7 +1753,8 @@ pub fn quantized_matmul_q2_k_batched_mv(
 /// 2K bytes).  `input` is F32 [m, k].  `output` is F32 [m, n].
 ///
 /// Where the tensor kernel is unavailable
-/// (`TensorKernelFamily::MmV2F16`) the product runs on the portable F16
+/// (`TensorKernelFamily::MmV2F16`), and for `K < 32`, which is shorter than
+/// the tile it reads in place, the product runs on the portable F16
 /// matmul (`hf2q_dense_mm_f16_f32_fallback`) instead. The two routes are
 /// Class B to each other, not bitwise: the portable kernel stages the
 /// activation as half and accumulates in a different order. Each is within
@@ -1786,8 +1787,9 @@ pub fn dispatch_mm_v2_f16(
             "dispatch_mm_v2_f16: M, K, N must all be > 0".into(),
         ));
     }
-    if !tensor_kernel_family_available(registry, device, TensorKernelFamily::MmV2F16)? {
-        // No tensor API: the portable F16 x F32 matmul computes this product.
+    if k < 32 || !tensor_kernel_family_available(registry, device, TensorKernelFamily::MmV2F16)? {
+        // No tensor API, or rows shorter than the tile the tensor kernel reads
+        // in place: the portable F16 x F32 matmul computes this product.
         return dense_matmul_f16_f32_with_backend(
             encoder,
             registry,
@@ -1804,6 +1806,15 @@ pub fn dispatch_mm_v2_f16(
             },
             DenseMmBackend::FallbackRequired,
         );
+    }
+    for (label, buffer, rows, width, element) in [
+        ("weight", f16_weight, n, k, DType::F16),
+        ("input", input, m, k, DType::F32),
+        ("output", output, m, n, DType::F32),
+    ] {
+        let bytes =
+            checked_byte_extent(label, &[rows as usize, width as usize, element.size_of()])?;
+        validate_required_buffer_range("dispatch_mm_v2_f16", label, buffer, bytes)?;
     }
     // F16 weight row stride (per-row bytes) = 2K.
     let nb01 = (k as u64) * (DType::F16.size_of() as u64);
@@ -3282,25 +3293,36 @@ pub fn quantized_matmul_mm_tensor_perm021_f16(
     let n_heads = params.k / params.head_dim;
     let expected_input_bytes =
         (n_heads as usize) * (params.m as usize) * (params.head_dim as usize) * 2;
-    if input_bf16.byte_len() < expected_input_bytes {
+    if input_bf16.data_byte_len() < expected_input_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "quantized_matmul_mm_tensor_perm021_f16: input_bf16 buffer too small \
              (have {}, need {})",
-            input_bf16.byte_len(),
+            input_bf16.data_byte_len(),
             expected_input_bytes
         )));
     }
     let expected_weight_bytes = (params.n as usize) * (params.k as usize) * 2;
-    if weight_f16.byte_len() < expected_weight_bytes {
+    if weight_f16.data_byte_len() < expected_weight_bytes {
         return Err(MlxError::InvalidArgument(format!(
             "quantized_matmul_mm_tensor_perm021_f16: weight_f16 buffer too small \
              (have {}, need {} bytes for [n={}, k={}] half)",
-            weight_f16.byte_len(),
+            weight_f16.data_byte_len(),
             expected_weight_bytes,
             params.n,
             params.k
         )));
     }
+
+    let output_bytes = checked_byte_extent(
+        "perm021 output",
+        &[params.m as usize, params.n as usize, DType::F32.size_of()],
+    )?;
+    validate_required_buffer_range(
+        "quantized_matmul_mm_tensor_perm021_f16",
+        "output",
+        output,
+        output_bytes,
+    )?;
 
     require_tensor_kernel_family(registry, device, TensorKernelFamily::MmPerm021)?;
     let pipeline = registry.get_pipeline_with_constants(

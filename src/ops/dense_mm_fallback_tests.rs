@@ -2,7 +2,10 @@
 
 use half::{bf16, f16};
 
-use super::dense_mm_bf16::{dense_matmul_bf16_f32_with_backend, DenseMmBf16F32Params};
+use super::dense_mm_bf16::{
+    dense_matmul_bf16_f32_with_backend, dense_matmul_bf16_f32_with_tile, DenseMmBf16F32Params,
+    DenseMmBf16TensorTile,
+};
 use super::dense_mm_capability::{is_unavailable_tensor_api, DenseMmBackend};
 use super::dense_mm_f16::{dense_matmul_f16_f32_with_backend, DenseMmF16F32Params};
 use super::dense_mm_f32_f32::{dense_matmul_f32_f32_with_backend, DenseMmF32F32Params};
@@ -40,7 +43,14 @@ fn assert_close(label: &str, tensor: &[f32], fallback: &[f32], tolerance: f32) {
     );
 }
 
-fn assert_short_bf16_backend_matches_cpu(k: u32, backend: DenseMmBackend) {
+/// Each element is within `(2^-8 + K * 2^-24) * sum(|w * x|)` of the F64
+/// product: the kernel rounds the input to BF16, and each of the K terms adds an
+/// FP32 rounding. NaN behind the input fails a kernel that reads past it.
+fn assert_short_bf16_backend_matches_cpu(
+    k: u32,
+    backend: DenseMmBackend,
+    tile: DenseMmBf16TensorTile,
+) {
     let device = MlxDevice::new().expect("device");
     let m = 5u32;
     let n = 17u32;
@@ -50,18 +60,6 @@ fn assert_short_bf16_backend_matches_cpu(k: u32, backend: DenseMmBackend) {
         .map(|&value| bf16::from_f32(value).to_bits())
         .collect();
     let input = values(0xB170 + u64::from(k), (m * k) as usize);
-    let mut expected = vec![0.0f32; (m * n) as usize];
-    for row in 0..m as usize {
-        for output in 0..n as usize {
-            let mut sum = 0.0f32;
-            for depth in 0..k as usize {
-                sum += bf16::from_bits(weights[output * k as usize + depth]).to_f32()
-                    * input[row * k as usize + depth];
-            }
-            expected[row * n as usize + output] = sum;
-        }
-    }
-
     let mut weight_buffer = device
         .alloc_buffer(
             weights.len() * 2,
@@ -74,15 +72,14 @@ fn assert_short_bf16_backend_matches_cpu(k: u32, backend: DenseMmBackend) {
         .expect("weight slice")
         .copy_from_slice(&weights);
     let mut input_buffer = device
-        .alloc_buffer(input.len() * 4, DType::F32, vec![1, m as usize, k as usize])
+        .alloc_buffer((input.len() + 32) * 4, DType::F32, vec![input.len() + 32])
         .expect("input buffer");
-    input_buffer
-        .as_mut_slice::<f32>()
-        .expect("input slice")
-        .copy_from_slice(&input);
+    let slots = input_buffer.as_mut_slice::<f32>().expect("input slice");
+    slots.fill(f32::NAN);
+    slots[..input.len()].copy_from_slice(&input);
     let output_buffer = device
         .alloc_buffer(
-            expected.len() * 4,
+            (m * n) as usize * 4,
             DType::F32,
             vec![1, m as usize, n as usize],
         )
@@ -96,7 +93,7 @@ fn assert_short_bf16_backend_matches_cpu(k: u32, backend: DenseMmBackend) {
     };
     let mut registry = KernelRegistry::new();
     let mut encoder = device.command_encoder().expect("encoder");
-    if let Err(error) = dense_matmul_bf16_f32_with_backend(
+    if let Err(error) = dense_matmul_bf16_f32_with_tile(
         &mut encoder,
         &mut registry,
         &device,
@@ -105,6 +102,7 @@ fn assert_short_bf16_backend_matches_cpu(k: u32, backend: DenseMmBackend) {
         &output_buffer,
         &params,
         backend,
+        tile,
     ) {
         assert!(
             backend == DenseMmBackend::TensorRequired && is_unavailable_tensor_api(&device, &error),
@@ -114,24 +112,41 @@ fn assert_short_bf16_backend_matches_cpu(k: u32, backend: DenseMmBackend) {
     }
     encoder.commit_and_wait().expect("completion");
     let actual = output_buffer.as_slice::<f32>().expect("output slice");
-    let max_abs = actual
-        .iter()
-        .zip(&expected)
-        .map(|(&left, &right)| (left - right).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_abs <= 5e-2,
-        "short-K {backend:?} K={k} max_abs {max_abs} exceeds 0.05"
-    );
+    let limit = 1.0 / 256.0 + f64::from(k) / 16_777_216.0;
+    for row in 0..m as usize {
+        for output in 0..n as usize {
+            let (mut exact, mut magnitude) = (0.0f64, 0.0f64);
+            for depth in 0..k as usize {
+                let weight = bf16::from_bits(weights[output * k as usize + depth]);
+                let term = weight.to_f64() * f64::from(input[row * k as usize + depth]);
+                exact += term;
+                magnitude += term.abs();
+            }
+            let value = f64::from(actual[row * n as usize + output]);
+            let relative = (value - exact).abs() / magnitude;
+            assert!(
+                relative <= limit,
+                "short-K {backend:?} {tile:?} K={k} row {row} column {output}: {value}, exact \
+                 {exact}, {relative:e} of sum|w*x| exceeds {limit:e}"
+            );
+        }
+    }
 }
 
 #[test]
 fn bf16_short_reductions_are_correct_on_forced_backends() {
+    use DenseMmBf16TensorTile::{V1, V2};
     for k in [1, 2, 3, 4, 8, 16] {
-        assert_short_bf16_backend_matches_cpu(k, DenseMmBackend::FallbackRequired);
+        assert_short_bf16_backend_matches_cpu(k, DenseMmBackend::FallbackRequired, V1);
     }
     for k in [4, 8, 16] {
-        assert_short_bf16_backend_matches_cpu(k, DenseMmBackend::TensorRequired);
+        assert_short_bf16_backend_matches_cpu(k, DenseMmBackend::TensorRequired, V1);
+    }
+    // Both tiles: K that is no multiple of the 32-wide step, then whole steps.
+    for k in [36, 60, 64, 1000] {
+        for tile in [V1, V2] {
+            assert_short_bf16_backend_matches_cpu(k, DenseMmBackend::TensorRequired, tile);
+        }
     }
 }
 

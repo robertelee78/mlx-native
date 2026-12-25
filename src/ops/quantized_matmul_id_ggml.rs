@@ -37,6 +37,7 @@ use crate::ops::tensor_kernels::{require_tensor_kernel_family, TensorKernelFamil
 
 pub mod served_mxfp4;
 mod nvfp4;
+mod tall;
 use nvfp4::validate_outer;
 pub use nvfp4::{quantized_matmul_id_nvfp4, quantized_matmul_id_nvfp4_pooled};
 mod moe_tiles;
@@ -1218,6 +1219,23 @@ pub fn quantized_matmul_id_ggml_pooled_pair_with_policy(
         }
     }
 
+    if tall::fits(registry, device, params, routing)? {
+        return tall::dispatch(
+            encoder,
+            registry,
+            device,
+            input,
+            ids,
+            &[
+                tall::Product { weight: first_weight, outer: None, output: first_output },
+                tall::Product { weight: second_weight, outer: None, output: second_output },
+            ],
+            scratch,
+            params,
+            IdMmInputLayout::SharedPerToken,
+            false,
+        );
+    }
     dispatch_id_mm_pooled_with_layout(
         encoder,
         registry,
@@ -1523,15 +1541,28 @@ fn quantized_matmul_id_ggml_pooled_impl(
                 params.n_experts,
             );
         }
-        if reuse_schedule {
-            scratch.validate_schedule_reuse(
+        let tall = tall::fits(registry, device, params, routing)?;
+        let reuse_schedule = reuse_schedule
+            && scratch.reuse_schedule(
                 encoder,
                 ids,
-                params.n_tokens,
-                params.top_k,
-                params.n_experts,
+                params,
                 routing.expert_mm_schedule,
+                if tall { tall::TILE_ROWS } else { 32 },
             )?;
+        if tall {
+            return tall::dispatch(
+                encoder,
+                registry,
+                device,
+                input,
+                ids,
+                &[tall::Product { weight, outer, output }],
+                scratch,
+                params,
+                input_layout,
+                reuse_schedule,
+            );
         }
         return dispatch_id_mm_pooled_with_layout(
             encoder,
@@ -2415,6 +2446,8 @@ struct IdMmScheduleKey {
     top_k: u32,
     n_experts: u32,
     schedule: ExpertMmSchedule,
+    /// Most routed rows in one tile.
+    tile_rows: u32,
     encoder: u64,
     encode_serial: u64,
 }
@@ -2449,6 +2482,8 @@ pub struct IdMmScratch {
     rows_cap: u32,
     encode_serial: u64,
     schedule_key: Option<IdMmScheduleKey>,
+    /// F16 copy of the input for [`tall`]; allocated when first needed.
+    rows_half: Option<MlxBuffer>,
 }
 
 impl IdMmScratch {
@@ -2501,6 +2536,7 @@ impl IdMmScratch {
             rows_cap,
             encode_serial: 0,
             schedule_key: None,
+            rows_half: None,
         })
     }
 
@@ -2596,9 +2632,60 @@ impl IdMmScratch {
             top_k,
             n_experts,
             schedule,
+            tile_rows: 32,
             encoder: encoder.instance_id(),
             encode_serial: self.encode_serial,
         }
+    }
+
+    /// Record a compact schedule just encoded for `params`.
+    fn record_schedule(
+        &mut self,
+        encoder: &CommandEncoder,
+        ids: &MlxBuffer,
+        params: &GgmlQuantizedMatmulIdParams,
+        tile_rows: u32,
+    ) {
+        self.encode_serial = self.encode_serial.wrapping_add(1);
+        self.schedule_key = Some(IdMmScheduleKey {
+            tile_rows,
+            ..self.schedule_key_for(
+                encoder,
+                ids,
+                params.n_tokens,
+                params.top_k,
+                params.n_experts,
+                ExpertMmSchedule::CompactTiles,
+            )
+        });
+    }
+
+    /// Validate the reuse of a schedule by a call whose tiles hold at most
+    /// `max_rows` rows. Returns false for a schedule of taller tiles (its first
+    /// product ran in [`tall`], this one cannot): the call encodes a fresh one.
+    #[allow(clippy::too_many_arguments)]
+    fn reuse_schedule(
+        &mut self,
+        encoder: &CommandEncoder,
+        ids: &MlxBuffer,
+        params: &GgmlQuantizedMatmulIdParams,
+        schedule: ExpertMmSchedule,
+        max_rows: u32,
+    ) -> Result<bool> {
+        let recorded = self.schedule_key;
+        let tile_rows = recorded.map_or(32, |key| key.tile_rows);
+        self.schedule_key = recorded.map(|key| IdMmScheduleKey { tile_rows: 32, ..key });
+        let valid = self.validate_schedule_reuse(
+            encoder,
+            ids,
+            params.n_tokens,
+            params.top_k,
+            params.n_experts,
+            schedule,
+        );
+        self.schedule_key = recorded;
+        valid?;
+        Ok(tile_rows <= max_rows)
     }
 
     fn validate_schedule_reuse(
@@ -2797,16 +2884,8 @@ pub fn dispatch_id_mm_pooled_with_options_for_test(
             "dispatch_id_mm_pooled_with_options_for_test requires the mm_id route".into(),
         ));
     }
-    if reuse_schedule {
-        scratch.validate_schedule_reuse(
-            encoder,
-            ids,
-            params.n_tokens,
-            params.top_k,
-            params.n_experts,
-            options.schedule,
-        )?;
-    }
+    let reuse_schedule =
+        reuse_schedule && scratch.reuse_schedule(encoder, ids, params, options.schedule, 32)?;
     dispatch_id_mm_pooled_with_options(
         encoder,
         registry,
@@ -3198,6 +3277,8 @@ fn encode_legacy_map0(
     let map0_threadgroups = metal::MTLSize::new(1, 1, 1);
     let map0_threads = metal::MTLSize::new(params.n_experts as u64, 1, 1);
 
+    // An earlier product of this encoder may still read these buffers.
+    encoder.memory_barrier();
     if encoder.is_capturing() {
         let range = |buffer: &MlxBuffer| {
             let start =
@@ -3570,16 +3651,9 @@ fn quantized_matmul_id_ggml_grouped_m8_impl(
         u64::from(params.n_tokens) * u64::from(params.top_k),
         u64::from(params.n_experts),
     );
-    if reuse_schedule {
-        scratch.validate_schedule_reuse(
-            encoder,
-            ids,
-            params.n_tokens,
-            params.top_k,
-            params.n_experts,
-            ExpertMmSchedule::CompactTiles,
-        )?;
-    } else {
+    if !reuse_schedule
+        || !scratch.reuse_schedule(encoder, ids, params, ExpertMmSchedule::CompactTiles, 32)?
+    {
         scratch.invalidate_schedule();
         if let Err(error) = encode_compact_map0(
             encoder,
@@ -3706,7 +3780,8 @@ struct GgmlIdMmMap0cGpuParams {
 }
 
 /// Encode the compact `kernel_mul_mm_id_map0c_ne20_<top_k>` stage (ADR-063
-/// P2) plus the barrier that orders it before the consuming `mm_id` kernel.
+/// P2) between the barriers that order it after earlier readers of its buffers
+/// and before the consuming `mm_id` kernel.
 #[allow(clippy::too_many_arguments)]
 fn encode_compact_map0(
     encoder: &mut CommandEncoder,
@@ -3719,6 +3794,8 @@ fn encode_compact_map0(
     max_tiles: u64,
     skip_masked: bool,
 ) -> Result<()> {
+    // An earlier product of this encoder may still read these buffers.
+    encoder.memory_barrier();
     encode_compact_map0_tiled(
         encoder, registry, device, ids, htpe, hids, params, max_tiles, skip_masked, 32,
     )

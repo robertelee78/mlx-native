@@ -397,6 +397,18 @@ impl MlxDevice {
         self.residency_set.as_ref()
     }
 
+    /// A device as it is where residency sets are off.
+    #[cfg(test)]
+    pub(crate) fn without_residency_for_test() -> Self {
+        let device = Device::system_default().expect("Metal device");
+        let queue = device.new_command_queue();
+        Self {
+            device,
+            queue,
+            residency_set: None,
+        }
+    }
+
     /// Return whether this device has an active Metal residency set.
     #[inline]
     pub fn residency_sets_enabled(&self) -> bool {
