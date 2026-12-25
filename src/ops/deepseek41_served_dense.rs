@@ -13,8 +13,14 @@ const ROWS_BF16: &str = "deepseek41_served_dense_rows_bf16";
 const ROWS_F32: &str = "deepseek41_served_dense_rows_f32";
 const THIN: &str = "deepseek41_served_dense_thin";
 const COMPACT: &str = "deepseek41_served_dense_compact";
-const COMPACT_SPLIT: &str = "deepseek41_served_dense_compact_split";
 const COMPACT_BF16: &str = "deepseek41_served_dense_compact_bf16";
+/// Two, three and four sections of K, by input: F32, then BF16.
+const SECTIONS: [[&str; 2]; 3] = [
+    ["deepseek41_served_dense_sections2_float", "deepseek41_served_dense_sections2_bfloat"],
+    // Only the F32 control projections split K in three.
+    ["deepseek41_served_dense_sections3_float", ""],
+    ["deepseek41_served_dense_sections4_float", "deepseek41_served_dense_sections4_bfloat"],
+];
 const OUTPUT_B: &str = "deepseek41_served_dense_ultra_output_b";
 const SHARED: &str = "deepseek41_served_dense_ultra_shared";
 const QUERY_A: &str = "deepseek41_served_dense_ultra_query_a";
@@ -23,7 +29,9 @@ const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
     registry.register_source(COMPACT, SOURCE);
-    registry.register_source(COMPACT_SPLIT, SOURCE);
+    for name in SECTIONS.into_iter().flatten().filter(|name| !name.is_empty()) {
+        registry.register_source(name, SOURCE);
+    }
     registry.register_source(COMPACT_BF16, SOURCE);
     registry.register_source(OUTPUT_B, SOURCE);
     registry.register_source(SHARED, SOURCE);
@@ -269,11 +277,7 @@ fn dispatch(
                 && tile == 64
                 && matches!(product, Product::Dense | Product::Slice(_)) =>
         {
-            if parts == 1 {
-                COMPACT
-            } else {
-                COMPACT_SPLIT
-            }
+            COMPACT
         }
         DType::BF16 if striped => ROWS_BF16,
         DType::F32 if striped => ROWS_F32,
@@ -282,7 +286,7 @@ fn dispatch(
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
         _ => return Err(err("invalid matrix type")),
     };
-    let storage = if name == COMPACT || name == COMPACT_SPLIT || compact_output {
+    let storage = if name == COMPACT || compact_output {
         DType::BF16
     } else {
         DType::F32
@@ -312,13 +316,6 @@ fn dispatch(
     } else {
         (name, tile, 1)
     };
-    let threads = if striped { 256 } else { (tile * cols / 32) as u64 };
-    let pipeline = registry.get_pipeline(name, metal)?;
-    if pipeline.thread_execution_width() != 32
-        || pipeline.max_total_threads_per_threadgroup() < threads
-    {
-        return Err(err("unsupported SIMD width"));
-    }
     let (span, narrow) = match product {
         // Compressor projections operate on logical 256-row spans, not
         // the whole prefill. Only the router crosses over to a single K pass.
@@ -361,6 +358,28 @@ fn dispatch(
         Product::Compact => (k, true),
         Product::Dense | Product::Slice(_) => (k / parts, true),
     };
+    // One SIMD group per section of K, next to each other, for the same tile.
+    let sections = k.div_ceil(span);
+    let beside = groups == 1
+        && !striped
+        && (2..=4).contains(&sections)
+        && (name == COMPACT || name == DEEPSEEK41_SERVED_DENSE_KERNELS[1]);
+    let (name, tile, cols) = if beside {
+        (SECTIONS[sections - 2][usize::from(storage == DType::BF16)], 32, 32)
+    } else {
+        (name, tile, cols)
+    };
+    let threads = match () {
+        _ if striped => 256,
+        _ if beside => 32 * sections as u64,
+        _ => (tile * cols / 32) as u64,
+    };
+    let pipeline = registry.get_pipeline(name, metal)?;
+    if pipeline.thread_execution_width() != 32
+        || pipeline.max_total_threads_per_threadgroup() < threads
+    {
+        return Err(err("unsupported SIMD width"));
+    }
     let params = [
         m as u32,
         n as u32,
