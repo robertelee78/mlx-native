@@ -132,7 +132,8 @@ fn public_projection_matches_independent_oracle_and_reuses_scratch() {
     let mut registry = KernelRegistry::new();
     for dtype in [DType::F32, DType::BF16] {
         for streams in [1usize, 4] {
-            for width in [1usize, 33, 259] {
+            // A thread reads 32 values at once, or 8 of each of four streams.
+            for width in [1usize, 33, 259, 2049, 8193] {
                 for relu in [false, true] {
                     for rank in [1usize, 3] {
                         let rows = 3usize;
