@@ -211,7 +211,11 @@ fn public_projection_matches_independent_oracle_and_reuses_scratch() {
             }
         }
     }
-    for name in GLP_PROJECTION_KERNELS {
+    // `glp_projection_keep_norm.rs` runs the two that restore the length.
+    for name in GLP_PROJECTION_KERNELS
+        .into_iter()
+        .filter(|name| !name.contains("_norm_"))
+    {
         let identity = registry.pipeline_identity(name).unwrap();
         assert!(identity.precise_fp32_math);
         let runtime = matches!(

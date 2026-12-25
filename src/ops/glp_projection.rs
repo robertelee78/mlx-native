@@ -3,11 +3,13 @@ use crate::encoder::{as_bytes, CapturedOpKind, KernelArg};
 use crate::{DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result};
 use metal::MTLSize;
 
-pub const GLP_PROJECTION_KERNELS: [&str; 4] = [
+pub const GLP_PROJECTION_KERNELS: [&str; 6] = [
     "glp_projection_coeff_f32",
     "glp_projection_coeff_bf16",
     "glp_projection_apply_f32",
     "glp_projection_apply_bf16",
+    "glp_projection_apply_norm_f32",
+    "glp_projection_apply_norm_bf16",
 ];
 pub const GLP_PROJECTION_SHADER_SOURCE: &str = include_str!("../shaders/glp_projection.metal");
 pub fn register(registry: &mut KernelRegistry) {
@@ -86,6 +88,82 @@ pub fn dispatch_glp_projection(
     rank: u32,
     relu: bool,
 ) -> Result<()> {
+    encode(
+        session,
+        registry,
+        device,
+        state,
+        directions,
+        probes,
+        biases,
+        strengths,
+        coefficients,
+        rows,
+        width,
+        streams,
+        rank,
+        relu,
+        false,
+    )
+}
+
+/// The same projection, then every changed row of each stream is scaled back
+/// to the length it had (GLP `preserve_norm`). For the `concat` convention pass
+/// the joined streams as one stream of their total width.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_glp_projection_keep_norm(
+    session: &mut GraphSession<'_>,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    state: &MlxBuffer,
+    directions: &MlxBuffer,
+    probes: &MlxBuffer,
+    biases: &MlxBuffer,
+    strengths: &MlxBuffer,
+    coefficients: &MlxBuffer,
+    rows: u32,
+    width: u32,
+    streams: u32,
+    rank: u32,
+    relu: bool,
+) -> Result<()> {
+    encode(
+        session,
+        registry,
+        device,
+        state,
+        directions,
+        probes,
+        biases,
+        strengths,
+        coefficients,
+        rows,
+        width,
+        streams,
+        rank,
+        relu,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    session: &mut GraphSession<'_>,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    state: &MlxBuffer,
+    directions: &MlxBuffer,
+    probes: &MlxBuffer,
+    biases: &MlxBuffer,
+    strengths: &MlxBuffer,
+    coefficients: &MlxBuffer,
+    rows: u32,
+    width: u32,
+    streams: u32,
+    rank: u32,
+    relu: bool,
+    keep_norm: bool,
+) -> Result<()> {
     if rows == 0 || width == 0 || rank == 0 || !matches!(streams, 1 | 4) {
         return Err(invalid(
             "positive rows/width/rank and one or four streams required",
@@ -119,11 +197,9 @@ pub fn dispatch_glp_projection(
         }
     }
     let dtype_index = usize::from(state.dtype() == DType::BF16);
+    let apply = GLP_PROJECTION_KERNELS[if keep_norm { 4 } else { 2 } + dtype_index];
     // Resolve both pipelines before encoding any work.
-    for name in [
-        GLP_PROJECTION_KERNELS[dtype_index],
-        GLP_PROJECTION_KERNELS[2 + dtype_index],
-    ] {
+    for name in [GLP_PROJECTION_KERNELS[dtype_index], apply] {
         let p = registry.get_pipeline(name, device.metal_device())?;
         if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 256 {
             return Err(invalid("unsupported threadgroup geometry"));
@@ -151,10 +227,21 @@ pub fn dispatch_glp_projection(
     session.barrier_between(&[coefficients, directions, strengths, state], &[state]);
     let encoder = session.encoder_mut();
     encoder.set_op_kind(CapturedOpKind::Other);
-    let pipeline = registry.get_pipeline(
-        GLP_PROJECTION_KERNELS[2 + dtype_index],
-        device.metal_device(),
-    )?;
+    let pipeline = registry.get_pipeline(apply, device.metal_device())?;
+    if keep_norm {
+        encoder.encode_threadgroups_with_args(
+            pipeline,
+            &[
+                (0, KernelArg::Bytes(as_bytes(&params))),
+                (1, KernelArg::Buffer(state)),
+                (2, KernelArg::Buffer(directions)),
+                (3, KernelArg::Buffer(coefficients)),
+            ],
+            MTLSize::new(streams.into(), rows.into(), 1),
+            MTLSize::new(256, 1, 1),
+        );
+        return Ok(());
+    }
     encoder.encode_threadgroups_with_args(
         pipeline,
         &[
