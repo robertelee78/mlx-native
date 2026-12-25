@@ -228,20 +228,30 @@ fn public_projection_matches_independent_oracle_and_reuses_scratch() {
         );
     }
 }
-// 2^24 + 1 rounds to 2^24, so any other order of the sums gives 1. The last
-// value is the first one after a full batch of 32 or 8 blocks.
+// 2^24 + 1 rounds to 2^24, so another order of the sums gives 1. `first` is the
+// first column after a full batch of 32 or 8 blocks. Once it takes the 2^24
+// away again. Once it and the block after it each add a 1, and the next thread
+// takes the 2^24 away: a subtotal per batch would keep the 2.
 #[test]
 fn coefficient_sums_blocks_in_order_across_batches() {
     let device = MlxDevice::new().unwrap();
     let executor = GraphExecutor::new(device.clone());
     let mut registry = KernelRegistry::new();
     for dtype in [DType::F32, DType::BF16] {
-        for (streams, width) in [(1usize, 8193usize), (4, 2049)] {
+        for (streams, first, ones, minus) in [
+            (1usize, 8192usize, vec![256usize], 8192usize),
+            (4, 2048, vec![256], 2048),
+            (1, 8192, vec![8192, 8448], 8193),
+            (4, 2048, vec![2048, 2304], 2049),
+        ] {
+            let width = first + 257;
             let mut input = vec![0f32; streams * width];
             for s in 0..streams {
                 input[s * width] = 16_777_216.;
-                input[s * width + 256] = 1.;
-                input[s * width + width - 1] = -16_777_216.;
+                for &one in &ones {
+                    input[s * width + one] = 1.;
+                }
+                input[s * width + minus] = -16_777_216.;
             }
             let state = upload(&device, dtype, vec![], &input, true);
             let direction = upload(&device, DType::F32, vec![1, width], &vec![0.; width], false);
@@ -268,7 +278,11 @@ fn coefficient_sums_blocks_in_order_across_batches() {
             )
             .unwrap();
             session.finish().unwrap();
-            assert_eq!(read(&scratch)[0], 0., "{dtype:?}, {streams} streams");
+            assert_eq!(
+                read(&scratch)[0],
+                0.,
+                "{dtype:?}, {streams} streams, {ones:?}"
+            );
         }
     }
 }
