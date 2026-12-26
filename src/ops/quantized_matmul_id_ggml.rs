@@ -38,6 +38,7 @@ use crate::ops::tensor_kernels::{require_tensor_kernel_family, TensorKernelFamil
 pub mod served_mxfp4;
 mod nvfp4;
 mod tall;
+pub use tall::{quantized_matmul_id_ggml_half, quantized_matmul_id_ggml_takes_half};
 use nvfp4::validate_outer;
 pub use nvfp4::{quantized_matmul_id_nvfp4, quantized_matmul_id_nvfp4_pooled};
 mod moe_tiles;

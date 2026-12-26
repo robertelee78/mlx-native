@@ -5,6 +5,9 @@
 //! same way, once per tile), `map0c` lists the routes in 128-row tiles, and
 //! `kernel_mul_mm_id_<type>_tensor_f32_tall` multiplies. Every result has the
 //! same bits as with 32-row tiles, so the choice is only about speed.
+//!
+//! [`quantized_matmul_id_ggml_half`] is for callers that keep the rows between
+//! two products in F16: it reads them without the copy and can write F16.
 use super::*;
 
 /// Routed rows of one tile.
@@ -41,8 +44,108 @@ pub(super) struct Product<'a> {
     pub output: &'a MlxBuffer,
 }
 
-fn kernel_name(ggml_type: GgmlType) -> Result<String> {
-    Ok(format!("{}_tall", ggml_type.id_mm_tensor_kernel_name()?))
+fn kernel_name(ggml_type: GgmlType, output: DType) -> Result<String> {
+    let name = ggml_type.id_mm_tensor_kernel_name()?;
+    Ok(match output {
+        DType::F16 => name.replace("_tensor_f32", "_tensor_f16_tall"),
+        _ => format!("{name}_tall"),
+    })
+}
+
+/// Whether [`quantized_matmul_id_ggml_half`] runs such a product.
+pub fn quantized_matmul_id_ggml_takes_half(
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    params: &GgmlQuantizedMatmulIdParams,
+) -> Result<bool> {
+    let routing = ggml_routing_policy_for_registry(registry);
+    let plan = plan_expert_auto_route(params.n_tokens, params.top_k, params.k, false, &routing);
+    Ok(plan == ExpertAutoPlan::Mm && fits(registry, device, params, &routing)?)
+}
+
+/// Routed products of F16 rows (`slotted`: one per route, not per token) with
+/// each weight of `products`, into its F32 or F16 buffer. F16 results are the
+/// F32 ones rounded to the nearest; one past 65,504 becomes infinite, which the
+/// caller has to look for. `reuse`: `scratch` holds the routes of `ids`.
+/// Only where [`quantized_matmul_id_ggml_takes_half`] says so.
+#[allow(clippy::too_many_arguments)]
+pub fn quantized_matmul_id_ggml_half(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    ids: &MlxBuffer,
+    products: &[(&MlxBuffer, &MlxBuffer)],
+    scratch: &mut IdMmScratch,
+    params: &GgmlQuantizedMatmulIdParams,
+    slotted: bool,
+    reuse: bool,
+) -> Result<()> {
+    let invalid =
+        |what: &str| MlxError::InvalidArgument(format!("quantized_matmul_id_ggml_half: {what}"));
+    let p = params;
+    if [p.n_tokens, p.top_k, p.n, p.k, p.n_experts].contains(&0)
+        || p.top_k > p.n_experts
+        || p.k % p.ggml_type.block_values() != 0
+    {
+        return Err(invalid("shape"));
+    }
+    if !quantized_matmul_id_ggml_takes_half(registry, device, params)? {
+        return Err(invalid("no such tiles for this GPU or shape"));
+    }
+    let rows = p.n_tokens as usize * p.top_k as usize;
+    let input_rows = if slotted { rows } else { p.n_tokens as usize };
+    let (n, k) = (p.n as usize, p.k as usize);
+    let holds = |b: &MlxBuffer, ty: DType, factors: [usize; 2]| -> Result<bool> {
+        let bytes = checked_byte_extent("F16 tiles", &[factors[0], factors[1], ty.size_of()])?;
+        Ok(b.dtype() == ty && b.data_byte_len() >= bytes)
+    };
+    if !holds(input, DType::F16, [input_rows, k])? || !holds(ids, DType::U32, [rows, 1])? {
+        return Err(invalid("needs F16 input rows and U32 routes"));
+    }
+    validate_id_mm_scratch_dtypes(
+        "quantized_matmul_id_ggml_half",
+        &scratch.htpe,
+        &scratch.hids,
+    )?;
+    let weight_bytes =
+        required_expert_weight_bytes(p.ggml_type, p.n_experts, p.n, p.k, p.expert_stride)?;
+    let mut written = vec![range(input), range(ids)];
+    for &(weight, output) in products {
+        if weight.dtype() != DType::U8 || weight.data_byte_len() < weight_bytes {
+            return Err(invalid("weight blocks"));
+        }
+        if !holds(output, DType::F16, [rows, n])? && !holds(output, DType::F32, [rows, n])? {
+            return Err(invalid("needs F16 or F32 room for the results"));
+        }
+        let own = range(output);
+        if written.iter().any(|b| own.0 < b.1 && b.0 < own.1) {
+            return Err(invalid("the results overlap the input or each other"));
+        }
+        written.push(own);
+    }
+    let layout = match slotted {
+        true => IdMmInputLayout::Slotted,
+        false => IdMmInputLayout::SharedPerToken,
+    };
+    let schedule = ggml_routing_policy_for_registry(registry).expert_mm_schedule;
+    let reuse = reuse && scratch.reuse_schedule(encoder, ids, params, schedule, TILE_ROWS)?;
+    let products: Vec<_> = products
+        .iter()
+        .map(|&(weight, output)| Product {
+            weight,
+            outer: None,
+            output,
+        })
+        .collect();
+    dispatch(
+        encoder, registry, device, input, ids, &products, scratch, params, layout, reuse,
+    )
+}
+
+fn range(buffer: &MlxBuffer) -> (usize, usize) {
+    let start = (buffer.contents_ptr() as usize).saturating_add(buffer.byte_offset() as usize);
+    (start, start.saturating_add(buffer.data_byte_len()))
 }
 
 /// Whether a call runs in tall tiles. The kernels place their operands by the
@@ -71,14 +174,15 @@ pub(super) fn fits(
     {
         return Ok(false);
     }
-    let pipeline = registry.get_pipeline(&kernel_name(params.ggml_type)?, device.metal_device())?;
+    let name = kernel_name(params.ggml_type, DType::F32)?;
+    let pipeline = registry.get_pipeline(&name, device.metal_device())?;
     Ok(pipeline.thread_execution_width() == 32
         && pipeline.max_total_threads_per_threadgroup() >= THREADS)
 }
 
 /// Encode `products`, which share `input` and `ids`. The caller has validated
-/// the buffers. With `reuse_schedule` the scratch holds the routes of `ids`,
-/// in tiles of any height up to [`TILE_ROWS`].
+/// the buffers. F16 input is read in place. With `reuse_schedule` the scratch
+/// holds the routes of `ids`, in tiles of any height up to [`TILE_ROWS`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
     encoder: &mut CommandEncoder,
@@ -124,32 +228,31 @@ pub(super) fn dispatch(
     };
     let elements = input_rows * u64::from(params.k);
     let bytes = elements as usize * DType::F16.size_of();
-    if scratch
-        .rows_half
-        .as_ref()
-        .is_none_or(|half| half.byte_len() < bytes)
+    let ready = input.dtype() == DType::F16;
+    if !ready
+        && scratch
+            .rows_half
+            .as_ref()
+            .is_none_or(|half| half.byte_len() < bytes)
     {
         scratch.rows_half =
             Some(device.alloc_buffer(bytes, DType::F16, vec![elements as usize])?);
     }
-    let range = |buffer: &MlxBuffer| {
-        let start = (buffer.contents_ptr() as usize).saturating_add(buffer.byte_offset() as usize);
-        (start, start.saturating_add(buffer.data_byte_len()))
-    };
 
     // An earlier product of this encoder may still read the scratch.
     encoder.memory_barrier();
-    let copy = registry.get_pipeline("kernel_mul_mm_id_rows_half", metal)?;
-    let half = scratch.rows_half.as_ref().expect("allocated above");
-    if encoder.is_capturing() {
-        encoder.set_pending_buffer_ranges(vec![range(input)], vec![range(half)]);
+    if let (false, Some(half)) = (ready, &scratch.rows_half) {
+        let copy = registry.get_pipeline("kernel_mul_mm_id_rows_half", metal)?;
+        if encoder.is_capturing() {
+            encoder.set_pending_buffer_ranges(vec![range(input)], vec![range(half)]);
+        }
+        encoder.encode_with_args(
+            copy,
+            &[(0, KernelArg::Buffer(input)), (1, KernelArg::Buffer(half))],
+            metal::MTLSize::new(elements / 4, 1, 1),
+            metal::MTLSize::new(256, 1, 1),
+        );
     }
-    encoder.encode_with_args(
-        copy,
-        &[(0, KernelArg::Buffer(input)), (1, KernelArg::Buffer(half))],
-        metal::MTLSize::new(elements / 4, 1, 1),
-        metal::MTLSize::new(256, 1, 1),
-    );
     if reuse_schedule {
         encoder.memory_barrier();
     } else {
@@ -192,9 +295,13 @@ pub(super) fn dispatch(
         slotted: i32::from(slotted),
         _pad: 0,
     };
-    let pipeline = registry.get_pipeline(&kernel_name(params.ggml_type)?, metal)?;
-    let half = scratch.rows_half.as_ref().expect("allocated above");
+    let half = match &scratch.rows_half {
+        Some(half) if !ready => half,
+        _ => input,
+    };
     for product in products {
+        let name = kernel_name(params.ggml_type, product.output.dtype())?;
+        let pipeline = registry.get_pipeline(&name, metal)?;
         if encoder.is_capturing() {
             let mut reads = vec![
                 range(product.weight),

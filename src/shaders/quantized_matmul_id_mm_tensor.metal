@@ -2441,6 +2441,9 @@ kernel void hf2q_mul_mm_id_prepared_tensor_impl<true, true>(
 // Each lane loads its own elements of the tensor operands. Their places are
 // those of the M5 family (four columns from `column` on, of row `lane_row` and
 // of the eighth row after it); the host keeps other devices on the tiles above.
+//
+// `OUT` is float, or half for a caller that reads its results as half: they are
+// written once, rounded to the nearest, and a value past 65,504 becomes infinite.
 constant constexpr short TALL_COLS = 64, TALL_STEP = 128;
 constant constexpr short TALL_PITCH = TALL_STEP + 8;
 
@@ -2459,14 +2462,14 @@ kernel void kernel_mul_mm_id_rows_half(
     y[i] = half4(float4(x[i]));
 }
 
-template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), bool SCALED = false>
+template<typename OUT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &), bool SCALED = false>
 kernel void hf2q_mul_mm_id_tensor_tall_impl(
         constant TallTileParams & p [[buffer(0)]],
         device const char * weights [[buffer(1)]],
         device const half4 * input [[buffer(2)]],
         device const uint32_t * schedule [[buffer(3)]],
         device const int32_t * routes [[buffer(4)]],
-        device float * dst [[buffer(5)]],
+        device OUT * dst [[buffer(5)]],
         device const float * outer [[buffer(6)]],
         uint2  tile [[threadgroup_position_in_grid]],
         ushort thread_index [[thread_index_in_threadgroup]],
@@ -2477,7 +2480,7 @@ kernel void hf2q_mul_mm_id_tensor_tall_impl(
         // An invalid route table: see map0c.
         if (tile.x == 0 && tile.y == 0) {
             const uint64_t total = uint64_t(p.tokens) * uint64_t(p.top_k) * uint64_t(p.n);
-            for (uint64_t i = thread_index; i < total; i += THREADS) dst[i] = NAN;
+            for (uint64_t i = thread_index; i < total; i += THREADS) dst[i] = OUT(NAN);
         }
         return;
     }
@@ -2511,10 +2514,6 @@ kernel void hf2q_mul_mm_id_tensor_tall_impl(
     constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> mm;
-    auto a = mm.template get_left_input_cooperative_tensor<half, half, float>();
-    auto b = mm.template get_right_input_cooperative_tensor<half, half, float>();
-    auto c = mm.template get_destination_cooperative_tensor<
-        remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
     float sums[2][16] = {};
 
     for (int k = 0; k < p.k; k += TALL_STEP) {
@@ -2553,6 +2552,10 @@ kernel void hf2q_mul_mm_id_tensor_tall_impl(
 #pragma unroll
                         for (short t = 0; t < 4; ++t) rhs[q][4 * j + t] = v[t];
                     }
+                auto a = mm.template get_left_input_cooperative_tensor<half, half, float>();
+                auto b = mm.template get_right_input_cooperative_tensor<half, half, float>();
+                auto c = mm.template get_destination_cooperative_tensor<
+                    remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
 #pragma unroll
                 for (short i = 0; i < 16; ++i) c[i] = sums[half_tile][i];
 #pragma unroll
@@ -2574,21 +2577,23 @@ kernel void hf2q_mul_mm_id_tensor_tall_impl(
     for (short j = 0; j < 2; ++j) {
         const short row = first_row + 8 * j + lane_row;
         if (row >= rows) continue;
-        device float * out = dst + uint64_t(list[row]) * uint64_t(p.n) + first_col + column;
+        device OUT * out = dst + uint64_t(list[row]) * uint64_t(p.n) + first_col + column;
 #pragma unroll
         for (short q = 0; q < 4; ++q)
 #pragma unroll
             for (short t = 0; t < 4; ++t)
                 if (first_col + column + 16 * q + t < p.n) {
                     const float v = sums[q / 2][8 * (q % 2) + 4 * j + t];
-                    out[16 * q + t] = SCALED ? v * scale : v;
+                    out[16 * q + t] = OUT(SCALED ? v * scale : v);
                 }
     }
 }
 
 #define HF2Q_TALL_TILES(name, ...) \
     template [[host_name("kernel_mul_mm_id_" name "_tensor_f32_tall")]] \
-    kernel decltype(hf2q_mul_mm_id_tensor_tall_impl<__VA_ARGS__>) hf2q_mul_mm_id_tensor_tall_impl<__VA_ARGS__>;
+    kernel decltype(hf2q_mul_mm_id_tensor_tall_impl<float, __VA_ARGS__>) hf2q_mul_mm_id_tensor_tall_impl<float, __VA_ARGS__>; \
+    template [[host_name("kernel_mul_mm_id_" name "_tensor_f16_tall")]] \
+    kernel decltype(hf2q_mul_mm_id_tensor_tall_impl<half, __VA_ARGS__>) hf2q_mul_mm_id_tensor_tall_impl<half, __VA_ARGS__>;
 HF2Q_TALL_TILES("nvfp4", block_nvfp4, 4, dq_nvfp4_id, true)
 HF2Q_TALL_TILES("mxfp4", block_mxfp4, 2, dq_mxfp4_id)
 HF2Q_TALL_TILES("q4_0", block_q4_0, 2, dq_q4_0_id)
