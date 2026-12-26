@@ -52,12 +52,16 @@ fn kernel_name(ggml_type: GgmlType, output: DType) -> Result<String> {
     })
 }
 
-/// Whether [`quantized_matmul_id_ggml_half`] runs such a product.
+/// Whether [`quantized_matmul_id_ggml_half`] runs such a product. Never for
+/// NVFP4, whose factor per expert it does not take.
 pub fn quantized_matmul_id_ggml_takes_half(
     registry: &mut KernelRegistry,
     device: &MlxDevice,
     params: &GgmlQuantizedMatmulIdParams,
 ) -> Result<bool> {
+    if params.ggml_type == GgmlType::NVFP4 {
+        return Ok(false);
+    }
     let routing = ggml_routing_policy_for_registry(registry);
     let plan = plan_expert_auto_route(params.n_tokens, params.top_k, params.k, false, &routing);
     Ok(plan == ExpertAutoPlan::Mm && fits(registry, device, params, &routing)?)
