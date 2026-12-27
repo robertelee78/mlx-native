@@ -4,7 +4,8 @@
 use half::bf16;
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_served,
-    dispatch_deepseek41_served_index_radix, DeepSeek41IndexerParams,
+    dispatch_deepseek41_served_index_radix, dispatch_deepseek41_served_index_scores,
+    DeepSeek41IndexerParams,
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -122,7 +123,16 @@ impl Case {
             let graph = mlx_native::ComputeGraph::from_nodes(nodes);
             assert_eq!(graph.encode_with_barriers(&mut enc), 2);
         }
+        let mut alone = alloc(DType::F32, vec![b, r, n]);
+        alone.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let single = dispatch_deepseek41_served_index_scores(
+            &mut enc, registry, device, &q, &kv, &weights, &alone, &params,
+        );
+        assert_eq!(single.is_ok(), r <= 6);
         enc.commit_and_wait().unwrap();
+        if single.is_ok() {
+            assert!(alone.as_slice::<u32>().unwrap() == scores.as_slice::<u32>().unwrap());
+        }
 
         let scores = scores.as_slice::<f32>().unwrap();
         let output = output.as_slice::<i32>().unwrap();
