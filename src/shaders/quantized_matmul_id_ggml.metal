@@ -262,8 +262,13 @@ typedef struct {
     half d;
     uint8_t qs[16];
 } block_q1_0;
+typedef struct {
+    half d;
+    uint8_t qs[16];
+} block_q2_0;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
 static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+static_assert(sizeof(block_q2_0) == 18, "Q2_0 block geometry");
 typedef struct {
     half    d;
     half    m;
@@ -3662,6 +3667,17 @@ inline float dot_iq32(device const block_q1_0 * xb, int ib, thread const float *
     return float(xb->d) * (sum[0] + sum[1] + sum[2] + sum[3]);
 }
 
+// Q2_0 has 64 values per block, so two 32-value groups: codes 0..3 are -1..2.
+inline float dot_iq32(device const block_q2_0 * xb, int ib, thread const float * y) {
+    float4 sum = 0.f;
+    for (int l = 0; l < 8; ++l) {
+        const uint8_t codes = xb->qs[8 * ib + l];
+        for (int j = 0; j < 4; ++j)
+            sum[j] += y[4 * l + j] * (int((codes >> (2 * j)) & 3) - 1);
+    }
+    return float(xb->d) * (sum[0] + sum[1] + sum[2] + sum[3]);
+}
+
 // Q4_1 has 32 values per block, so one group: values 0..15 are the low nibbles.
 inline float dot_iq32(device const block_q4_1 * xb, int, thread const float * y) {
     float2 sum = 0.f;
@@ -3738,6 +3754,11 @@ kernel void kernel_mul_mv_id_iq_f32_impl<block_q4_1, 32>(
 
 template [[host_name("kernel_mul_mv_id_q1_0_f32")]]
 kernel void kernel_mul_mv_id_iq_f32_impl<block_q1_0, 128>(
+    device const char *, device const float *, device float *, device const uint *,
+    constant GgmlMatvecIdParams &, uint3, uint, uint);
+
+template [[host_name("kernel_mul_mv_id_q2_0_f32")]]
+kernel void kernel_mul_mv_id_iq_f32_impl<block_q2_0, 64>(
     device const char *, device const float *, device float *, device const uint *,
     constant GgmlMatvecIdParams &, uint3, uint, uint);
 

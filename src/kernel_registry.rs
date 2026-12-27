@@ -744,6 +744,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mv_id_iq1_s_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq1_m_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_q1_0_f32".into(), ggml_id_src);
+        sources.insert("kernel_mul_mv_id_q2_0_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_q4_1_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_iq3_s_f32".into(), ggml_id_src);
         sources.insert("kernel_mul_mv_id_mxfp4_f32".into(), ggml_id_src);
@@ -844,6 +845,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mm_id_iq1_s_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq1_m_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_q1_0_f32".into(), ggml_id_mm_src);
+        sources.insert("kernel_mul_mm_id_q2_0_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_q4_1_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_iq3_s_f32".into(), ggml_id_mm_src);
         sources.insert("kernel_mul_mm_id_mxfp4_f32".into(), ggml_id_mm_src);
@@ -873,6 +875,7 @@ impl KernelRegistry {
             "kernel_mul_mm_id_iq1_s_f32_c",
             "kernel_mul_mm_id_iq1_m_f32_c",
             "kernel_mul_mm_id_q1_0_f32_c",
+            "kernel_mul_mm_id_q2_0_f32_c",
             "kernel_mul_mm_id_q4_1_f32_c",
             "kernel_mul_mm_id_iq3_s_f32_c",
             "kernel_mul_mm_id_mxfp4_f32_c",
@@ -977,6 +980,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mm_id_iq1_s_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq1_m_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_q1_0_tensor_f32".into(), ggml_id_mm_tensor_src);
+        sources.insert("kernel_mul_mm_id_q2_0_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_q4_1_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_iq3_s_tensor_f32".into(), ggml_id_mm_tensor_src);
         sources.insert("kernel_mul_mm_id_mxfp4_tensor_f32".into(), ggml_id_mm_tensor_src);
@@ -1000,6 +1004,7 @@ impl KernelRegistry {
             "kernel_mul_mm_id_iq1_s_tensor_f32_c",
             "kernel_mul_mm_id_iq1_m_tensor_f32_c",
             "kernel_mul_mm_id_q1_0_tensor_f32_c",
+            "kernel_mul_mm_id_q2_0_tensor_f32_c",
             "kernel_mul_mm_id_q4_1_tensor_f32_c",
             "kernel_mul_mm_id_iq3_s_tensor_f32_c",
             "kernel_mul_mm_id_mxfp4_tensor_f32_c",
@@ -1027,6 +1032,7 @@ impl KernelRegistry {
             "kernel_mul_mm_id_q4_1_tensor_f32_tall",
             "kernel_mul_mm_id_iq1_m_tensor_f32_tall",
             "kernel_mul_mm_id_q1_0_tensor_f32_tall",
+            "kernel_mul_mm_id_q2_0_tensor_f32_tall",
             "kernel_mul_mm_id_nvfp4_tensor_f16_tall",
             "kernel_mul_mm_id_mxfp4_tensor_f16_tall",
             "kernel_mul_mm_id_q4_0_tensor_f16_tall",
@@ -1049,6 +1055,7 @@ impl KernelRegistry {
             "kernel_mul_mm_id_q4_1_tensor_f16_tall",
             "kernel_mul_mm_id_iq1_m_tensor_f16_tall",
             "kernel_mul_mm_id_q1_0_tensor_f16_tall",
+            "kernel_mul_mm_id_q2_0_tensor_f16_tall",
         ] {
             sources.insert(name.into(), ggml_id_mm_tensor_src);
         }
