@@ -40,6 +40,8 @@
 //! `<metal_tensor>` header retain the portable partial artifact, but shader
 //! regressions still fail closed.
 
+#[path = "build_support/metal_language.rs"]
+mod metal_language;
 #[path = "build_support/metal_tensor.rs"]
 mod metal_tensor;
 
@@ -58,8 +60,10 @@ fn main() {
 
     // Tell cargo to re-run if any shader changes.
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/metal_language.rs");
     println!("cargo:rerun-if-changed=build_support/metal_tensor.rs");
     println!("cargo:rerun-if-changed=src/shaders");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     println!("cargo:rerun-if-env-changed=MLX_NATIVE_SKIP_METALLIB");
     println!("cargo:rerun-if-env-changed=MLX_NATIVE_REQUIRE_METAL_TENSOR_ARTIFACT");
 
@@ -165,7 +169,7 @@ fn main() {
         }
     }
 
-    let language = language_args();
+    let language = metal_language::language_args();
 
     // Build .air files under OUT_DIR/air/.
     let air_dir = out_dir.join("air");
@@ -438,23 +442,6 @@ fn remove_previous_output(path: &Path, label: &str) {
             "mlx-native build.rs: cannot remove previous {label} output {}: {error}",
             path.display(),
         ),
-    }
-}
-
-/// Metal 4.0 for macOS 26, or nothing if this compiler does not know it.
-fn language_args() -> &'static [&'static str] {
-    const ARGS: &[&str] = &["-std=metal4.0", "-mmacosx-version-min=26.0"];
-    let known = Command::new("xcrun")
-        .args(["-sdk", "macosx", "metal"])
-        .args(ARGS)
-        .args(["-x", "metal", "-c", "/dev/null", "-o", "/dev/null"])
-        .env_remove("MACOSX_DEPLOYMENT_TARGET")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if known {
-        ARGS
-    } else {
-        &[]
     }
 }
 
