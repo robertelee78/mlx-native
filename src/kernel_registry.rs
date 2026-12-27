@@ -2728,7 +2728,7 @@ impl KernelRegistry {
 
             let pipeline = match device.new_compute_pipeline_state(&descriptor) {
                 Ok(pipeline) => pipeline,
-                Err(reason) if self.retry_from_source(name, origin, device, &reason) => {
+                Err(_) if self.retry_from_source(name, origin, device) => {
                     return self.get_pipeline(name, device);
                 }
                 Err(message) => {
@@ -2784,7 +2784,6 @@ impl KernelRegistry {
         name: &str,
         origin: KernelPipelineOrigin,
         device: &metal::DeviceRef,
-        reason: &str,
     ) -> bool {
         if origin != KernelPipelineOrigin::PrecompiledMetallib
             || !device.supports_family(metal::MTLGPUFamily::Metal4)
@@ -2794,9 +2793,8 @@ impl KernelRegistry {
         }
         let _ = writeln!(
             std::io::stderr(),
-            "[mlx-native] The prebuilt kernel {name} does not build on this Mac ({}). \
-             It is compiled from source.",
-            reason.trim_end_matches('.')
+            "[mlx-native] This version of macOS cannot use the prebuilt GPU kernel {name}. \
+             It is compiled here instead, so the first start is slower."
         );
         self.runtime_source_overrides.insert(name.to_string())
     }
@@ -2963,7 +2961,7 @@ impl KernelRegistry {
 
             let pipeline = match device.new_compute_pipeline_state(&descriptor) {
                 Ok(pipeline) => pipeline,
-                Err(reason) if self.retry_from_source(name, origin, device, &reason) => {
+                Err(_) if self.retry_from_source(name, origin, device) => {
                     return self.get_pipeline_with_constants(
                         name,
                         device,
