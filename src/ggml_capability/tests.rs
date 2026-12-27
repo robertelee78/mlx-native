@@ -361,7 +361,7 @@ fn iq2_xxs_routes_are_exact() {
 }
 
 #[test]
-fn iq_formats_admit_v41_experts_and_only_q1_0_lacks_dense_kernels() {
+fn iq_formats_admit_v41_experts_and_only_q1_0_and_q2_0_lack_dense_kernels() {
     for ggml_type in [
         GgmlType::IQ3_XXS,
         GgmlType::IQ2_S,
@@ -369,6 +369,7 @@ fn iq_formats_admit_v41_experts_and_only_q1_0_lacks_dense_kernels() {
         GgmlType::IQ1_S,
         GgmlType::IQ1_M,
         GgmlType::Q1_0,
+        GgmlType::Q2_0,
         GgmlType::IQ3_S,
     ] {
         for (k, n) in [(5_120, 2_304), (2_304, 5_120)] {
@@ -382,7 +383,10 @@ fn iq_formats_admit_v41_experts_and_only_q1_0_lacks_dense_kernels() {
                     GgmlWorkloadClass::Prompt
                 };
                 request.invocation = GgmlInvocation::DenseAuto { m: tokens, n, k };
-                assert_eq!(ggml_capability(request).executable, ggml_type != GgmlType::Q1_0);
+                assert_eq!(
+                    ggml_capability(request).executable,
+                    !matches!(ggml_type, GgmlType::Q1_0 | GgmlType::Q2_0)
+                );
                 let shape = GgmlExpertShape {
                     n_tokens: tokens, n, k, top_k: 8, n_experts: 384,
                     expert_stride_bytes: matrix_bytes,

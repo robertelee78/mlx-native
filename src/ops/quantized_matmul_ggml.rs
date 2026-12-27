@@ -328,7 +328,7 @@ pub enum GgmlType {
     /// Wire 41: 128 values of plus or minus one scale.
     #[serde(rename = "q1_0")]
     Q1_0,
-    /// Wire 42: 64 values of -1, 0, 1 or 2 times one scale. CPU decode only.
+    /// Wire 42: 64 values of -1, 0, 1 or 2 times one scale.
     #[serde(rename = "q2_0")]
     Q2_0,
     /// Wire 3: 32 four-bit values with a scale and a minimum.
