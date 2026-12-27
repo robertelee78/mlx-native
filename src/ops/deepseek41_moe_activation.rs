@@ -191,6 +191,9 @@ pub fn dispatch_deepseek41_moe_weighted_reduce(
     n_tokens: usize,
 ) -> Result<()> {
     validate_count(n_tokens)?;
+    if matches!(shape, DeepSeek41Shape::Main(experts) if experts != 384) {
+        return Err(invalid("diagnostic reduction implements 384 experts"));
+    }
     let k = shape.top_k();
     let h = shape.hidden_dim();
     buffer(indices, DType::I32, &[n_tokens, k], false)?;

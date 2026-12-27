@@ -11,6 +11,7 @@ using namespace metal;
 struct DeepSeek41RoutingParams {
     uint n_tokens;
     uint emit_witness;
+    uint experts;
 };
 
 // Positive log1p for the vector softplus path. Retain the low part of
@@ -204,7 +205,7 @@ kernel void deepseek41_moe_score_route_impl(
     }
 }
 
-template<uint E, uint K>
+template<uint K>
 kernel void deepseek41_moe_sanitize_indices_impl(
         constant DeepSeek41RoutingParams &p [[buffer(0)]],
         device const int *indices [[buffer(1)]],
@@ -215,7 +216,7 @@ kernel void deepseek41_moe_sanitize_indices_impl(
     if (token >= p.n_tokens || slot >= K) return;
     const ulong offset = ulong(token) * K + slot;
     const int expert = indices[offset];
-    const bool valid = expert >= 0 && expert < int(E);
+    const bool valid = expert >= 0 && expert < int(p.experts);
     safe_indices[offset] = valid ? uint(expert) : 0u;
     if (!valid) atomic_fetch_or_explicit(invalid_status, 1u, memory_order_relaxed);
 }
@@ -227,7 +228,7 @@ kernel void deepseek41_moe_sanitize_indices_impl(
         device int *, device float *, device atomic_uint *, device float *, \
         device uint *, device uint *, uint, uint, ushort, ushort); \
     template [[host_name("deepseek41_moe_sanitize_indices_" #NAME)]] \
-    kernel void deepseek41_moe_sanitize_indices_impl<E, K>( \
+    kernel void deepseek41_moe_sanitize_indices_impl<K>( \
         constant DeepSeek41RoutingParams &, device const int *, device uint *, \
         device atomic_uint *, uint, uint);
 

@@ -63,6 +63,7 @@ pub fn register(registry: &mut KernelRegistry) {
 struct RoutingParams {
     n_tokens: u32,
     emit_witness: u32,
+    experts: u32,
 }
 
 fn invalid(message: &str) -> MlxError {
@@ -204,6 +205,7 @@ pub fn dispatch_deepseek41_moe_score_with_witness(
     let params = RoutingParams {
         n_tokens: n_tokens as u32,
         emit_witness: witness.is_some() as u32,
+        experts: shape.experts() as u32,
     };
     let pipeline = registry.get_pipeline(kernels(shape).0, device.metal_device())?;
     if let Some(w) = witness {
@@ -271,6 +273,7 @@ pub fn dispatch_deepseek41_moe_sanitize_indices(
     let params = RoutingParams {
         n_tokens: n_tokens as u32,
         emit_witness: 0,
+        experts: shape.experts() as u32,
     };
     let pipeline = registry.get_pipeline(kernels(shape).1, device.metal_device())?;
     annotate(

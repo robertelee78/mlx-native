@@ -106,7 +106,7 @@ impl WidePlan {
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape, dtype: DType, device: &MlxDevice) -> Self {
         // Ultra amortizes staged weight loads even on short tool results.
         // Keep their F32 storage and leave the <=16-row gather path alone.
-        let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
+        let average = tokens.saturating_mul(shape.top_k()) / shape.experts().max(1);
         let staged_ultra = tokens > 16
             && matches!(shape, DeepSeek41Shape::Main(_))
             && dtype == served_expert_input_dtype(tokens)
