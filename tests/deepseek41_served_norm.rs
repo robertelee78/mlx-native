@@ -2,7 +2,7 @@
 #![cfg(target_vendor = "apple")]
 use half::bf16;
 use mlx_native::ops::deepseek41_served_norm::{dispatch_deepseek41_served_norm, ServedNorm};
-use mlx_native::{DType, KernelRegistry, MlxDevice};
+use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 fn bf(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
 }
@@ -107,7 +107,11 @@ fn does_not_normalize_in_place_or_cross_an_incomplete_row() {
 #[test]
 fn compact_collapse_matches_separate_strided_norm() {
     use mlx_native::ops::deepseek41_served_hc::dispatch_served_hc_pre;
-    use mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_collapse_norm;
+    use mlx_native::ops::deepseek41_served_norm::{
+        dispatch_deepseek41_served_collapse_norm, dispatch_deepseek41_served_collapse_norm_into,
+        CollapseNormOutput,
+    };
+    use mlx_native::ops::elementwise::{cast, CastDirection};
 
     let d = MlxDevice::new().unwrap();
     let mut reg = KernelRegistry::new();
@@ -171,7 +175,27 @@ fn compact_collapse_matches_separate_strided_norm() {
     .unwrap();
     dispatch_deepseek41_served_collapse_norm(&mut e, &mut reg, &d, &x, &pre, &w, &fused, 1e-6)
         .unwrap();
+    // The BF16 forms hold what a cast of the F32 form gives, bit for bit.
+    let (wide, metal) = (plane(), d.metal_device());
+    let [packed, alone, beside] = std::array::from_fn(|_| {
+        d.alloc_buffer(ROWS * WIDTH * 2, DType::BF16, vec![ROWS, WIDTH])
+            .unwrap()
+    });
+    cast(&mut e, &mut reg, metal, &fused, &packed, ROWS * WIDTH, CastDirection::F32ToBF16).unwrap();
+    for output in [
+        CollapseNormOutput::Bf16(&alone),
+        CollapseNormOutput::Both(&wide, &beside),
+    ] {
+        dispatch_deepseek41_served_collapse_norm_into(
+            &mut e, &mut reg, &d, &x, &pre, &w, output, 1e-6,
+        )
+        .unwrap();
+    }
     e.commit_and_wait().unwrap();
+    let want = packed.as_slice::<u16>().unwrap();
+    assert!(alone.as_slice::<u16>().unwrap() == want);
+    assert!(beside.as_slice::<u16>().unwrap() == want);
+    assert!(wide.as_slice::<u32>().unwrap() == fused.as_slice::<u32>().unwrap());
     for (i, (&got, &want)) in fused
         .as_slice::<f32>()
         .unwrap()
@@ -181,6 +205,29 @@ fn compact_collapse_matches_separate_strided_norm() {
     {
         assert_eq!(got.to_bits(), want.to_bits(), "element {i}");
     }
+    let mut e = d.command_encoder().unwrap();
+    e.start_capture();
+    // The BF16 form over the first half of the F32 form is refused.
+    let half = MlxBuffer::from_raw(wide.metal_buffer().clone(), DType::BF16, vec![2 * ROWS * WIDTH]);
+    let half = half.slice_view(0, ROWS * WIDTH).with_shape(vec![ROWS, WIDTH]).unwrap();
+    for (narrow, fits) in [(&half, false), (&beside, true)] {
+        let output = CollapseNormOutput::Both(&wide, narrow);
+        let done = dispatch_deepseek41_served_collapse_norm_into(
+            &mut e, &mut reg, &d, &x, &pre, &w, output, 1e-6,
+        );
+        assert_eq!(done.is_ok(), fits);
+    }
+    let nodes = e.take_capture().unwrap();
+    let Some(mlx_native::CapturedNode::Dispatch { reads, writes, .. }) = nodes.first() else {
+        panic!("no dispatch");
+    };
+    let range = |b: &MlxBuffer| {
+        let start = b.contents_ptr() as usize + b.byte_offset() as usize;
+        (start, start + b.data_byte_len())
+    };
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(reads[..], [range(&x), range(&pre), range(&w)]);
+    assert_eq!(writes[..], [range(&wide), range(&beside)]);
     let alias = fused.slice_view(0, WIDTH).with_shape(vec![WIDTH]).unwrap();
     let mut e = d.command_encoder().unwrap();
     for (weight, eps) in [(&alias, 1e-6), (&w, f32::NAN), (&w, 0.0)] {

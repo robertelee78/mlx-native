@@ -4,7 +4,8 @@
 use half::bf16;
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_served,
-    dispatch_deepseek41_served_index_radix, DeepSeek41IndexerParams,
+    dispatch_deepseek41_served_index_radix, dispatch_deepseek41_served_index_register,
+    dispatch_deepseek41_served_index_scores, DeepSeek41IndexerParams,
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -122,7 +123,29 @@ impl Case {
             let graph = mlx_native::ComputeGraph::from_nodes(nodes);
             assert_eq!(graph.encode_with_barriers(&mut enc), 2);
         }
+        let mut alone = alloc(DType::F32, vec![b, r, n]);
+        alone.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let single = dispatch_deepseek41_served_index_scores(
+            &mut enc, registry, device, &q, &kv, &weights, &alone, &params,
+        );
+        assert_eq!(single.is_ok(), r <= 6);
+        let mut again = alloc(DType::F32, vec![b, r, n]);
+        again.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+        let mut second = alloc(DType::I32, vec![b, r, STRIDE]);
+        second.as_mut_slice::<i32>().unwrap().fill(-99);
+        let register = dispatch_deepseek41_served_index_register(
+            &mut enc, registry, device, &q, &kv, &weights, &again, &second, STRIDE, COLUMN,
+            &params,
+        );
+        assert_eq!(register.is_ok(), r <= 6 && n <= 131_072);
         enc.commit_and_wait().unwrap();
+        if register.is_ok() {
+            assert!(again.as_slice::<u32>().unwrap() == scores.as_slice::<u32>().unwrap());
+            assert!(second.as_slice::<i32>().unwrap() == output.as_slice::<i32>().unwrap());
+        }
+        if single.is_ok() {
+            assert!(alone.as_slice::<u32>().unwrap() == scores.as_slice::<u32>().unwrap());
+        }
 
         let scores = scores.as_slice::<f32>().unwrap();
         let output = output.as_slice::<i32>().unwrap();
@@ -160,6 +183,60 @@ impl Case {
             );
         }
     }
+}
+
+#[test]
+fn scores_alone_end_with_a_barrier_and_refuse_overlap() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let alloc = |dtype: DType, shape: Vec<usize>| {
+        let size = shape.iter().product::<usize>() * dtype.size_of();
+        device.alloc_buffer(size, dtype, shape).unwrap()
+    };
+    let n = 5000;
+    let q = alloc(DType::BF16, vec![1, 1, HEADS, DIM]);
+    let kv = alloc(DType::BF16, vec![1, n, DIM]);
+    let both = alloc(DType::F32, vec![n + HEADS]);
+    let view = |at: usize, shape: Vec<usize>| {
+        let len = shape.iter().product();
+        both.slice_view(at as u64 * 4, len).with_shape(shape).unwrap()
+    };
+    let scores = view(0, vec![1, 1, n]);
+    let params = DeepSeek41IndexerParams {
+        batch: 1,
+        query_len: 1,
+        kv_len: n as u32,
+        start_pos: n as u32 - 1,
+        ratio: 1,
+        heads: HEADS as u32,
+        head_dim: DIM as u32,
+        top_k: K as u32,
+        offset: 0,
+    };
+    let mut enc = device.command_encoder().unwrap();
+    enc.start_capture();
+    for (at, fits) in [(n - 1, false), (n, true)] {
+        let weights = view(at, vec![1, 1, HEADS]);
+        let done = dispatch_deepseek41_served_index_scores(
+            &mut enc, &mut registry, &device, &q, &kv, &weights, &scores, &params,
+        );
+        assert_eq!(done.is_ok(), fits, "weights at {at}");
+    }
+    let nodes = enc.take_capture().unwrap();
+    use mlx_native::CapturedNode::{Barrier, Dispatch};
+    let [Dispatch { reads, writes, .. }, Barrier] = &nodes[..] else {
+        panic!("not one launch and its barrier");
+    };
+    let range = |b: &MlxBuffer| {
+        let start = b.contents_ptr() as usize + b.byte_offset() as usize;
+        (start, start + b.data_byte_len())
+    };
+    let weights = view(n, vec![1, 1, HEADS]);
+    assert_eq!(reads[..], [range(&q), range(&kv), range(&weights)]);
+    assert_eq!(writes[..], [range(&scores)]);
 }
 
 #[test]

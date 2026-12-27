@@ -8,9 +8,19 @@ use metal::MTLSize;
 
 pub const DEEPSEEK41_SERVED_NORM_KERNELS: [&str; 1] = ["deepseek41_served_norm_f32"];
 const COLLAPSE_NORM: &str = "deepseek41_served_norm_collapse";
+const COLLAPSE_NORM_BF16: &str = "deepseek41_served_norm_collapse_bf16";
+const COLLAPSE_NORM_BOTH: &str = "deepseek41_served_norm_collapse_both";
 pub fn register(registry: &mut KernelRegistry) {
-    for name in [DEEPSEEK41_SERVED_NORM_KERNELS[0], COLLAPSE_NORM] {
-        registry.register_source(name, include_str!("../shaders/deepseek41_served_norm.metal"));
+    for name in [
+        DEEPSEEK41_SERVED_NORM_KERNELS[0],
+        COLLAPSE_NORM,
+        COLLAPSE_NORM_BF16,
+        COLLAPSE_NORM_BOTH,
+    ] {
+        registry.register_source(
+            name,
+            include_str!("../shaders/deepseek41_served_norm.metal"),
+        );
     }
 }
 
@@ -52,6 +62,17 @@ pub fn dispatch_deepseek41_served_norm(
     )
 }
 
+/// Where [`dispatch_deepseek41_served_collapse_norm_into`] leaves its rounded
+/// values, `[rows,5120]`. The F32 form holds the BF16 values widened, so a
+/// cast of it gives the BF16 form.
+#[derive(Clone, Copy)]
+pub enum CollapseNormOutput<'a> {
+    F32(&'a MlxBuffer),
+    Bf16(&'a MlxBuffer),
+    /// The F32 form, then the BF16 form.
+    Both(&'a MlxBuffer, &'a MlxBuffer),
+}
+
 /// Collapse `[rows,4,5120]` BF16 residuals using the previous F32 pre-mix,
 /// then apply strided served RMSNorm without storing the intermediate.
 /// The result is widened BF16. All four operands must be disjoint.
@@ -66,6 +87,25 @@ pub fn dispatch_deepseek41_served_collapse_norm(
     output: &MlxBuffer,
     epsilon: f32,
 ) -> Result<()> {
+    let output = CollapseNormOutput::F32(output);
+    dispatch_deepseek41_served_collapse_norm_into(
+        encoder, registry, device, residual, pre, weight, output, epsilon,
+    )
+}
+
+/// [`dispatch_deepseek41_served_collapse_norm`] with a choice of output form.
+/// All operands must be disjoint.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_collapse_norm_into(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    residual: &MlxBuffer,
+    pre: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: CollapseNormOutput<'_>,
+    epsilon: f32,
+) -> Result<()> {
     let bad = |why: &str| MlxError::InvalidArgument(format!("served HC norm: {why}"));
     let &[rows, 4, 5120] = residual.shape() else {
         return Err(bad("expected residual [rows,4,5120]"));
@@ -73,29 +113,63 @@ pub fn dispatch_deepseek41_served_collapse_norm(
     if rows > u32::MAX as usize / (4 * 5120) || !epsilon.is_finite() || epsilon <= 0.0 {
         return Err(bad("invalid row count or epsilon"));
     }
-    let kernel = super::deepseek41_hc::prepare_typed(
-        encoder,
-        registry,
-        device,
-        COLLAPSE_NORM,
-        1024,
-        3,
-        [
-            (residual, DType::BF16, &[rows, 4, 5120]),
-            (pre, DType::F32, &[rows, 4]),
-            (weight, DType::F32, &[5120]),
-            (output, DType::F32, &[rows, 5120]),
-        ],
-    )?;
+    let shape = [rows, 5120];
+    let x = (residual, DType::BF16, &[rows, 4, 5120][..]);
+    let p = (pre, DType::F32, &[rows, 4][..]);
+    let w = (weight, DType::F32, &[5120][..]);
+    let mut args = vec![
+        (0, KernelArg::Bytes(as_bytes(&epsilon))),
+        (1, KernelArg::Buffer(residual)),
+        (2, KernelArg::Buffer(pre)),
+        (3, KernelArg::Buffer(weight)),
+    ];
+    use super::deepseek41_hc::prepare_typed;
+    let kernel = match output {
+        CollapseNormOutput::F32(wide) => {
+            args.push((4, KernelArg::Buffer(wide)));
+            let y = (wide, DType::F32, &shape[..]);
+            prepare_typed(
+                encoder,
+                registry,
+                device,
+                COLLAPSE_NORM,
+                1024,
+                3,
+                [x, p, w, y],
+            )
+        }
+        CollapseNormOutput::Bf16(narrow) => {
+            args.push((4, KernelArg::Buffer(narrow)));
+            let y = (narrow, DType::BF16, &shape[..]);
+            prepare_typed(
+                encoder,
+                registry,
+                device,
+                COLLAPSE_NORM_BF16,
+                1024,
+                3,
+                [x, p, w, y],
+            )
+        }
+        CollapseNormOutput::Both(wide, narrow) => {
+            args.push((4, KernelArg::Buffer(wide)));
+            args.push((5, KernelArg::Buffer(narrow)));
+            let y = (wide, DType::F32, &shape[..]);
+            let z = (narrow, DType::BF16, &shape[..]);
+            prepare_typed(
+                encoder,
+                registry,
+                device,
+                COLLAPSE_NORM_BOTH,
+                1024,
+                3,
+                [x, p, w, y, z],
+            )
+        }
+    }?;
     encoder.encode_threadgroups_with_args(
         kernel,
-        &[
-            (0, KernelArg::Bytes(as_bytes(&epsilon))),
-            (1, KernelArg::Buffer(residual)),
-            (2, KernelArg::Buffer(pre)),
-            (3, KernelArg::Buffer(weight)),
-            (4, KernelArg::Buffer(output)),
-        ],
+        &args,
         MTLSize::new(rows as u64, 1, 1),
         MTLSize::new(1024, 1, 1),
     );

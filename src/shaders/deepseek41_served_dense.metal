@@ -226,6 +226,7 @@ kernel void served_dense_sections(
 template [[host_name("deepseek41_served_dense_sections2_float")]] kernel decltype(served_dense_sections<2, packed_float4>) served_dense_sections<2, packed_float4>;
 template [[host_name("deepseek41_served_dense_sections2_bfloat")]] kernel decltype(served_dense_sections<2, packed_bfloat4>) served_dense_sections<2, packed_bfloat4>;
 template [[host_name("deepseek41_served_dense_sections3_float")]] kernel decltype(served_dense_sections<3, packed_float4>) served_dense_sections<3, packed_float4>;
+template [[host_name("deepseek41_served_dense_sections3_bfloat")]] kernel decltype(served_dense_sections<3, packed_bfloat4>) served_dense_sections<3, packed_bfloat4>;
 template [[host_name("deepseek41_served_dense_sections4_float")]] kernel decltype(served_dense_sections<4, packed_float4>) served_dense_sections<4, packed_float4>;
 template [[host_name("deepseek41_served_dense_sections4_bfloat")]] kernel decltype(served_dense_sections<4, packed_bfloat4>) served_dense_sections<4, packed_bfloat4>;
 
