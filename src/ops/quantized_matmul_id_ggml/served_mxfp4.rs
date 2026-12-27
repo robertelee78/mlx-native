@@ -205,6 +205,9 @@ fn dispatch<const GATE_ONLY: bool>(
     if !(1..=8192).contains(&tokens) {
         return Err(error("invalid token count"));
     }
+    if e < k {
+        return Err(error("fewer experts than are used per token"));
+    }
     let rows = tokens * k;
     let storage = match input.dtype() {
         DType::BF16 if served_expert_input_dtype(tokens) == DType::BF16 => {

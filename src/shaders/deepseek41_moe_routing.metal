@@ -205,7 +205,8 @@ kernel void deepseek41_moe_score_route_impl(
     }
 }
 
-template<uint K>
+// E only keeps the instantiations apart; the count comes from the caller.
+template<uint E, uint K>
 kernel void deepseek41_moe_sanitize_indices_impl(
         constant DeepSeek41RoutingParams &p [[buffer(0)]],
         device const int *indices [[buffer(1)]],
@@ -228,7 +229,7 @@ kernel void deepseek41_moe_sanitize_indices_impl(
         device int *, device float *, device atomic_uint *, device float *, \
         device uint *, device uint *, uint, uint, ushort, ushort); \
     template [[host_name("deepseek41_moe_sanitize_indices_" #NAME)]] \
-    kernel void deepseek41_moe_sanitize_indices_impl<K>( \
+    kernel void deepseek41_moe_sanitize_indices_impl<E, K>( \
         constant DeepSeek41RoutingParams &, device const int *, device uint *, \
         device atomic_uint *, uint, uint);
 
