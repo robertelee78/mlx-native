@@ -388,8 +388,8 @@ pub fn dispatch_deepseek41_served_index_scores(
 /// [`dispatch_deepseek41_indexer_into_served`] for one to six queries over at
 /// most 131,072 keys, with the register selection and no merge workspace.
 /// That function takes this selection itself from 16,384 keys on. Below, the
-/// two differ where a score is too small for a normal F32: here it keeps its
-/// rank, there the GPU counts it as zero. The caller chooses.
+/// two can differ if a finished score is too small for a normal F32: this
+/// selection ranks its bits, that one may count it as zero. The caller chooses.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_deepseek41_served_index_register(
     encoder: &mut CommandEncoder,

@@ -221,7 +221,13 @@ fn compact_collapse_matches_separate_strided_norm() {
     let Some(mlx_native::CapturedNode::Dispatch { reads, writes, .. }) = nodes.first() else {
         panic!("no dispatch");
     };
-    assert_eq!((nodes.len(), reads.len(), writes.len()), (2, 3, 2));
+    let range = |b: &MlxBuffer| {
+        let start = b.contents_ptr() as usize + b.byte_offset() as usize;
+        (start, start + b.data_byte_len())
+    };
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(reads[..], [range(&x), range(&pre), range(&w)]);
+    assert_eq!(writes[..], [range(&wide), range(&beside)]);
     let alias = fused.slice_view(0, WIDTH).with_shape(vec![WIDTH]).unwrap();
     let mut e = d.command_encoder().unwrap();
     for (weight, eps) in [(&alias, 1e-6), (&w, f32::NAN), (&w, 0.0)] {

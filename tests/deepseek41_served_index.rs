@@ -129,15 +129,18 @@ impl Case {
             &mut enc, registry, device, &q, &kv, &weights, &alone, &params,
         );
         assert_eq!(single.is_ok(), r <= 6);
+        let mut again = alloc(DType::F32, vec![b, r, n]);
+        again.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
         let mut second = alloc(DType::I32, vec![b, r, STRIDE]);
         second.as_mut_slice::<i32>().unwrap().fill(-99);
         let register = dispatch_deepseek41_served_index_register(
-            &mut enc, registry, device, &q, &kv, &weights, &alone, &second, STRIDE, COLUMN,
+            &mut enc, registry, device, &q, &kv, &weights, &again, &second, STRIDE, COLUMN,
             &params,
         );
         assert_eq!(register.is_ok(), r <= 6 && n <= 131_072);
         enc.commit_and_wait().unwrap();
         if register.is_ok() {
+            assert!(again.as_slice::<u32>().unwrap() == scores.as_slice::<u32>().unwrap());
             assert!(second.as_slice::<i32>().unwrap() == output.as_slice::<i32>().unwrap());
         }
         if single.is_ok() {
@@ -224,7 +227,16 @@ fn scores_alone_end_with_a_barrier_and_refuse_overlap() {
     }
     let nodes = enc.take_capture().unwrap();
     use mlx_native::CapturedNode::{Barrier, Dispatch};
-    assert!(matches!(&nodes[..], [Dispatch { writes, .. }, Barrier] if writes.len() == 1));
+    let [Dispatch { reads, writes, .. }, Barrier] = &nodes[..] else {
+        panic!("not one launch and its barrier");
+    };
+    let range = |b: &MlxBuffer| {
+        let start = b.contents_ptr() as usize + b.byte_offset() as usize;
+        (start, start + b.data_byte_len())
+    };
+    let weights = view(n, vec![1, 1, HEADS]);
+    assert_eq!(reads[..], [range(&q), range(&kv), range(&weights)]);
+    assert_eq!(writes[..], [range(&scores)]);
 }
 
 #[test]
