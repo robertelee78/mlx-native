@@ -32,8 +32,8 @@ use crate::kernel_registry::KernelRegistry;
 use crate::ops::dense_mm_capability::{is_unavailable_tensor_api, tensor_disabled_from_env};
 
 /// Why a tensor-only family is unavailable on a host without the tensor API.
-pub const TENSOR_API_UNAVAILABLE: &str = "the Metal tensor API is unavailable (a runtime \
-    compiler without <metal_tensor>, or a GPU outside the Metal 4 family)";
+pub const TENSOR_API_UNAVAILABLE: &str = "the Metal tensor API is unavailable (it needs \
+    macOS 26.2 or newer and a GPU of the Metal 4 family)";
 
 /// Why a tensor-only family is unavailable when the operator disabled it.
 pub const TENSOR_KERNELS_DISABLED: &str =

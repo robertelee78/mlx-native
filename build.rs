@@ -33,8 +33,8 @@
 //! target of the Rust CPU binary has NO bearing on GPU shader language
 //! requirements (shaders need the toolchain's best: bfloat, mpp::tensor_ops),
 //! so we strip the variable from the compiler's environment and name the
-//! language ourselves: Metal 4.0 for macOS 26, the lowest that all shaders
-//! build with. macOS refuses a library in a newer language than its own, and
+//! language ourselves: Metal 4.0 for macOS 26.2, the lowest that all shaders
+//! build and calculate correctly with. macOS refuses a library in a newer language than its own, and
 //! the default is the newest that the build host knows. Older toolchains,
 //! which do not know 4.0, keep their default; those that lack the
 //! `<metal_tensor>` header retain the portable partial artifact, but shader

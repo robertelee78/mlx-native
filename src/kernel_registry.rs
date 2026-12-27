@@ -228,11 +228,53 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 62] = [
 ];
 
 /// What the runtime compiler of a host without the tensor header says of a
-/// source that includes it ([`KernelRegistry::simulate_missing_tensor_header`]).
-const MISSING_TENSOR_HEADER_SOURCE: &str = "#error fatal error: 'metal_tensor' file not found\n";
+/// source that includes it. Stands in for every such source where the tensor
+/// kernels must not run ([`tensor_operands_have_places`]).
+const MISSING_TENSOR_HEADER_SOURCE: &str =
+    "#error fatal error: 'metal_tensor' file not found: this kernel needs macOS 26.2 or newer\n";
+
+/// Whether this macOS (26.2 or newer) has matmul functions for the left and
+/// the right operand. Before, the header uses those of the result for both.
+/// Kernels that fill the operands themselves then multiply elements in wrong
+/// places and return wrong numbers without an error.
+fn tensor_operands_have_places() -> bool {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            old: *mut std::ffi::c_void,
+            len: *mut usize,
+            new: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let mut text = [0u8; 64];
+        let mut len = text.len();
+        // SAFETY: the name ends with a zero byte, and `len` is the size of `text`.
+        let status = unsafe {
+            sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                text.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&text[..len]);
+        let mut parts = text.trim_end_matches('\0').split('.').map(str::parse);
+        let mut next = || parts.next().and_then(|part| part.ok()).unwrap_or(0u32);
+        (next(), next()) >= (26, 2)
+    })
+}
 
 fn includes_tensor_header(source: &str) -> bool {
-    source.contains("#include <metal_tensor>")
+    source
+        .lines()
+        .any(|line| line.trim_start().starts_with('#') && line.contains("<metal_tensor>"))
 }
 
 // MTLDataType numeric values (from metal-rs argument.rs, confirmed in Apple Metal spec):
@@ -287,14 +329,15 @@ pub struct KernelRegistry {
     tensor_kernel_families:
         [Option<bool>; crate::ops::tensor_kernels::TensorKernelFamily::COUNT],
     /// [`Self::simulate_missing_tensor_header`] was called.
-    missing_tensor_header_simulated: bool,
+    tensor_kernels_withheld: bool,
     /// Exact immutable build identity of every compiled cache entry.
     pipeline_identities: HashMap<String, KernelPipelineIdentity>,
     /// MSL source text keyed by kernel function name.
     ///
     /// Populated at construction time with all embedded shader sources.
     sources: HashMap<String, &'static str>,
-    /// Functions whose registered source changed after construction.
+    /// Functions whose registered source changed after construction, or whose
+    /// prebuilt form does not build on this Mac.
     ///
     /// A runtime source override must not resolve from the embedded metallib:
     /// doing so would execute stale build-time bytes while reporting the
@@ -2091,7 +2134,7 @@ impl KernelRegistry {
             optional_pipeline_capabilities: HashMap::new(),
             tensor_kernel_families: [None;
                 crate::ops::tensor_kernels::TensorKernelFamily::COUNT],
-            missing_tensor_header_simulated: false,
+            tensor_kernels_withheld: false,
             pipeline_identities: HashMap::new(),
             sources,
             runtime_source_overrides: HashSet::new(),
@@ -2107,6 +2150,10 @@ impl KernelRegistry {
             register(&mut registry);
         }
         registry.registration_fallbacks = std::mem::take(&mut registry.runtime_source_overrides);
+        if !tensor_operands_have_places() {
+            // It fails only for a frozen route plan; a new registry has none.
+            let _ = registry.simulate_missing_tensor_header();
+        }
         registry
     }
 
@@ -2143,6 +2190,16 @@ impl KernelRegistry {
     /// - `device.new_library_with_data` failed previously
     /// - The previous load attempt already failed (no retry)
     fn try_precompiled_lib(&mut self, device: &metal::DeviceRef) -> Option<&metal::LibraryRef> {
+        if !tensor_operands_have_places() && device.supports_family(metal::MTLGPUFamily::Metal4) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[mlx-native] macOS 26.2 or newer is needed for full speed on this Mac. \
+                     It runs slower until you update."
+                );
+            });
+        }
         if !precompiled_enabled() {
             return None;
         }
@@ -2201,7 +2258,7 @@ impl KernelRegistry {
         source: &'static str,
     ) -> Result<()> {
         let name = name.into();
-        let source = if self.missing_tensor_header_simulated && includes_tensor_header(source) {
+        let source = if self.tensor_kernels_withheld && includes_tensor_header(source) {
             MISSING_TENSOR_HEADER_SOURCE
         } else {
             source
@@ -2274,12 +2331,13 @@ impl KernelRegistry {
     /// that compiler's diagnostic, so every tensor probe reports the API
     /// unavailable and every portable route is taken.
     ///
-    /// For tests of the portable routes on a tensor-capable host; the other
-    /// host without the tensor API (a device outside the Metal 4 GPU family)
-    /// cannot be simulated on one. Pipelines built before the call are
-    /// dropped. Fails if a frozen route plan protects a tensor kernel.
+    /// A registry on a macOS before 26.2 starts this way. The call is for
+    /// tests of the portable routes on a tensor-capable host; the other host
+    /// without the tensor API (a device outside the Metal 4 GPU family) cannot
+    /// be simulated on one. Pipelines built before the call are dropped. Fails
+    /// if a frozen route plan protects a tensor kernel.
     pub fn simulate_missing_tensor_header(&mut self) -> Result<()> {
-        self.missing_tensor_header_simulated = true;
+        self.tensor_kernels_withheld = true;
         let names: Vec<String> = self
             .sources
             .iter()
@@ -2668,12 +2726,18 @@ impl KernelRegistry {
                 descriptor.set_thread_group_size_is_multiple_of_thread_execution_width(true);
             }
 
-            let pipeline = device
-                .new_compute_pipeline_state(&descriptor)
-                .map_err(|msg| MlxError::ShaderCompilationError {
-                    name: name.to_string(),
-                    message: msg,
-                })?;
+            let pipeline = match device.new_compute_pipeline_state(&descriptor) {
+                Ok(pipeline) => pipeline,
+                Err(reason) if self.retry_from_source(name, origin, device, &reason) => {
+                    return self.get_pipeline(name, device);
+                }
+                Err(message) => {
+                    return Err(MlxError::ShaderCompilationError {
+                        name: name.to_string(),
+                        message,
+                    })
+                }
+            };
 
             let runtime_source_sha256 = match origin {
                 KernelPipelineOrigin::PrecompiledMetallib => None,
@@ -2710,6 +2774,31 @@ impl KernelRegistry {
         self.cache
             .get(name)
             .ok_or_else(|| MlxError::KernelNotFound(name.to_string()))
+    }
+
+    /// A prebuilt kernel that this Mac cannot build is taken from source from
+    /// then on. `false` when it came from source already, or when the GPU has
+    /// no Metal 4 and the caller chooses another kernel.
+    fn retry_from_source(
+        &mut self,
+        name: &str,
+        origin: KernelPipelineOrigin,
+        device: &metal::DeviceRef,
+        reason: &str,
+    ) -> bool {
+        if origin != KernelPipelineOrigin::PrecompiledMetallib
+            || !device.supports_family(metal::MTLGPUFamily::Metal4)
+            || !self.sources.contains_key(name)
+        {
+            return false;
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "[mlx-native] The prebuilt kernel {name} does not build on this Mac ({}). \
+             It is compiled from source.",
+            reason.trim_end_matches('.')
+        );
+        self.runtime_source_overrides.insert(name.to_string())
     }
 
     /// Get a compiled compute pipeline for the named kernel, specialized with
@@ -2872,12 +2961,23 @@ impl KernelRegistry {
                 descriptor.set_thread_group_size_is_multiple_of_thread_execution_width(true);
             }
 
-            let pipeline = device
-                .new_compute_pipeline_state(&descriptor)
-                .map_err(|msg| MlxError::ShaderCompilationError {
-                    name: name.to_string(),
-                    message: msg,
-                })?;
+            let pipeline = match device.new_compute_pipeline_state(&descriptor) {
+                Ok(pipeline) => pipeline,
+                Err(reason) if self.retry_from_source(name, origin, device, &reason) => {
+                    return self.get_pipeline_with_constants(
+                        name,
+                        device,
+                        bool_constants,
+                        int_constants,
+                    );
+                }
+                Err(message) => {
+                    return Err(MlxError::ShaderCompilationError {
+                        name: name.to_string(),
+                        message,
+                    })
+                }
+            };
 
             let runtime_source_sha256 = match origin {
                 KernelPipelineOrigin::PrecompiledMetallib => None,
