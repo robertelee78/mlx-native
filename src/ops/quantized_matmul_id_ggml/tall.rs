@@ -84,13 +84,13 @@ fn half_shape(p: &GgmlQuantizedMatmulIdParams) -> Option<usize> {
     required_expert_weight_bytes(p.ggml_type, p.n_experts, p.n, p.k, p.expert_stride).ok()
 }
 
-/// Where a weight block may start. The types whose blocks are read in words of
-/// four bytes have sizes that are multiples of it.
+/// Where a weight block may start: at a multiple of the widest value that the
+/// kernels read from it.
 fn block_align(ggml_type: GgmlType) -> u64 {
-    match ggml_type.block_bytes() {
-        size if size % 4 == 0 => 4,
-        size if size % 2 == 0 => 2,
-        _ => 1,
+    match ggml_type {
+        GgmlType::Q5_1 | GgmlType::IQ4_XS => 4,
+        GgmlType::MXFP4 => 1,
+        _ => 2,
     }
 }
 
@@ -98,7 +98,8 @@ fn block_align(ggml_type: GgmlType) -> u64 {
 /// each weight of `products`, into its F32 or F16 buffer. F16 results are the
 /// F32 ones rounded to the nearest; from 65,520 on that is infinity, which the
 /// caller has to look for. No result may share memory with another buffer of
-/// the call, unused room at the end of a view included. `reuse`: `scratch` holds the routes of `ids`.
+/// the call, unused room at the end of a view included. `reuse`: `scratch`
+/// holds the routes of `ids`.
 /// Only where [`quantized_matmul_id_ggml_takes_half`] says so.
 #[allow(clippy::too_many_arguments)]
 pub fn quantized_matmul_id_ggml_half(
