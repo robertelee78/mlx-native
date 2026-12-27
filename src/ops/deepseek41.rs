@@ -73,23 +73,27 @@ pub(super) fn mxfp4_bank(w: &MlxBuffer, e: usize, n: usize, width: usize) -> Res
 /// Checkpoint and oracle geometries admitted by the V4.1 native primitives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeepSeek41Shape {
-    Main,
+    /// The verifier with its number of experts: 384, or fewer once pruned.
+    Main(usize),
     Dspark,
     SyntheticMain,
     SyntheticDspark,
 }
 
 impl DeepSeek41Shape {
+    /// The unpruned verifier.
+    pub const MAIN: Self = Self::Main(384);
+
     pub const fn hidden_dim(self) -> usize {
         match self {
-            Self::Main | Self::Dspark => 5120,
+            Self::Main(_) | Self::Dspark => 5120,
             Self::SyntheticMain | Self::SyntheticDspark => 1024,
         }
     }
 
     pub const fn experts(self) -> usize {
         match self {
-            Self::Main => 384,
+            Self::Main(experts) => experts,
             Self::Dspark => 128,
             Self::SyntheticMain => 16,
             Self::SyntheticDspark => 8,
@@ -98,14 +102,14 @@ impl DeepSeek41Shape {
 
     pub const fn top_k(self) -> usize {
         match self {
-            Self::Main | Self::SyntheticMain => 6,
+            Self::Main(_) | Self::SyntheticMain => 6,
             Self::Dspark | Self::SyntheticDspark => 3,
         }
     }
 
     pub const fn intermediate_dim(self) -> usize {
         match self {
-            Self::Main | Self::Dspark => 2304,
+            Self::Main(_) | Self::Dspark => 2304,
             Self::SyntheticMain | Self::SyntheticDspark => 512,
         }
     }

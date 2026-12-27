@@ -23,7 +23,7 @@ const THREADS: u64 = 256;
 
 fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
     match shape {
-        DeepSeek41Shape::Main => (
+        DeepSeek41Shape::Main(_) => (
             "deepseek41_moe_swiglu_main_f32",
             "deepseek41_moe_weighted_reduce_main_f32",
         ),
@@ -44,7 +44,7 @@ fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
 
 pub fn register(registry: &mut KernelRegistry) {
     for shape in [
-        DeepSeek41Shape::Main,
+        DeepSeek41Shape::MAIN,
         DeepSeek41Shape::Dspark,
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,

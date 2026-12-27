@@ -97,7 +97,7 @@ pub fn dispatch_deepseek41_served_gate(
         return Err(error("short gate requires 1..=16 rows"));
     }
     let decode =
-        matches!(shape, DeepSeek41Shape::Main) && rows <= 6 && gate_weight.dtype() == DType::BF16;
+        matches!(shape, DeepSeek41Shape::Main(_)) && rows <= 6 && gate_weight.dtype() == DType::BF16;
     let name = match gate_weight.dtype() {
         DType::F32 => GATE_F32,
         DType::BF16 if decode => DECODE_GATE,
@@ -123,7 +123,7 @@ pub fn dispatch_deepseek41_served_gate(
             (2, KernelArg::Buffer(gate_weight)),
             (3, KernelArg::Buffer(logits)),
         ],
-        MTLSize::new((e / if decode { 4 } else { 8 }) as u64, rows as u64, 1),
+        MTLSize::new(e.div_ceil(if decode { 4 } else { 8 }) as u64, rows as u64, 1),
         MTLSize::new(32, 8, 1),
     );
     Ok(())
@@ -210,6 +210,9 @@ fn select(
 ) -> Result<()> {
     check_rows(rows)?;
     let (e, k) = (shape.experts(), shape.top_k());
+    if !(k..=384).contains(&e) {
+        return Err(error("routing takes from top_k to 384 experts"));
+    }
     let inputs = [
         validate(logits, DType::F32, &[rows, e], false)?,
         validate(bias, DType::F32, &[e], false)?,

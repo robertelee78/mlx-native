@@ -181,8 +181,8 @@ impl DeepSeek41DecodeWeights {
         let &[n, k] = source.shape() else {
             return Err(error("expected rank-two decode matrix"));
         };
-        use crate::ops::deepseek41::DeepSeek41Shape::{Main, SyntheticMain};
-        let shared = [Main, SyntheticMain].into_iter().any(|shape| {
+        use crate::ops::deepseek41::DeepSeek41Shape::{self, SyntheticMain};
+        let shared = [DeepSeek41Shape::MAIN, SyntheticMain].into_iter().any(|shape| {
             let (h, d) = (shape.hidden_dim(), shape.intermediate_dim());
             (n, k) == (h, d) || (n, k) == (d, h)
         });

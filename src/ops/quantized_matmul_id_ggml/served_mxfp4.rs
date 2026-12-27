@@ -108,7 +108,7 @@ impl WidePlan {
         // Keep their F32 storage and leave the <=16-row gather path alone.
         let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
         let staged_ultra = tokens > 16
-            && matches!(shape, DeepSeek41Shape::Main)
+            && matches!(shape, DeepSeek41Shape::Main(_))
             && dtype == served_expert_input_dtype(tokens)
             && device.metal_device().name() == "Apple M5 Ultra";
         if average < 96 && !staged_ultra {
@@ -483,7 +483,7 @@ fn decode(
     if !(1..=6).contains(&m)
         || !matches!(
             shape,
-            DeepSeek41Shape::Main | DeepSeek41Shape::SyntheticMain
+            DeepSeek41Shape::Main(_) | DeepSeek41Shape::SyntheticMain
         )
     {
         return Err(error("expected one to six target rows"));

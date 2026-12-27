@@ -351,7 +351,7 @@ fn served_mxfp4_wide_ab() {
     let device = MlxDevice::new().unwrap();
     assert!(device.name().starts_with("Apple M5"));
     let mut registry = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let weights = banks(&device, shape);
     if device.metal_device().name() == "Apple M5 Ultra" {
         // Short F32 tool suffixes: sparse routes, a partial final tile,
