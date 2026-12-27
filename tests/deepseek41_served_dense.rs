@@ -480,6 +480,23 @@ fn router_scores_do_not_depend_on_the_input_storage() {
             assert!(a.iter().any(|&a| a != 0.));
         }
     }
+    // Refused before anything is encoded: row counts without a kernel, and
+    // BF16 input of the compressor products.
+    let mut pool = buffer(&device, DType::BF16, &[512, 5120]);
+    fill(&mut pool, 7);
+    let mut enc = device.command_encoder().unwrap();
+    enc.start_capture();
+    for (m, n) in [(16, 384), (1707, 384), (4096, 384), (512, 512)] {
+        let x = buffer(&device, DType::BF16, &[m, 5120]);
+        let y = buffer(&device, DType::F32, &[m, n]);
+        let refused = if n == 384 {
+            dispatch_deepseek41_served_router_mm(&mut enc, &mut registry, &device, &x, &w, &y)
+        } else {
+            dispatch_deepseek41_served_pool_mm(&mut enc, &mut registry, &device, &x, &pool, &y)
+        };
+        assert!(refused.is_err(), "{m} rows, {n} columns");
+    }
+    assert!(enc.take_capture().unwrap().is_empty());
 }
 
 #[test]
