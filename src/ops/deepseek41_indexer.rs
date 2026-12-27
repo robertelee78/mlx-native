@@ -385,6 +385,48 @@ pub fn dispatch_deepseek41_served_index_scores(
     )
 }
 
+/// [`dispatch_deepseek41_indexer_into_served`] for one to six queries over at
+/// most 131,072 keys, with the register selection and no merge workspace.
+/// That function takes this selection itself from 16,384 keys on. Below, the
+/// two differ where a score is too small for a normal F32: here it keeps its
+/// rank, there the GPU counts it as zero. The caller chooses.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_index_register(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    output_row_stride: usize,
+    output_column_offset: usize,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    if params.query_len > 6 || params.kv_len > 131_072 {
+        return Err(MlxError::InvalidArgument(
+            "deepseek41_indexer: register selection takes one to six queries and 131,072 keys"
+                .into(),
+        ));
+    }
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        Selection::Register,
+        Some(output),
+        output_row_stride,
+        output_column_offset,
+        params,
+        DEEPSEEK41_SERVED_INDEX_DECODE,
+    )
+}
+
 /// Served prefill with causal radix selection and no merge workspace.
 /// Same scores and strided output as [`dispatch_deepseek41_indexer_into_served`].
 /// At least 128 queries are required, including on the final tile.
@@ -460,6 +502,7 @@ pub fn dispatch_deepseek41_indexer_into_mma(
 enum Selection<'a> {
     Banks(&'a MlxBuffer),
     Radix,
+    Register,
     Publish(&'a MlxBuffer),
     LongPublish(&'a MlxBuffer, &'a MlxBuffer),
 }
@@ -717,7 +760,8 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     let bulk = score_kernel == DEEPSEEK41_SERVED_INDEX_PREFILL && queries >= 128;
     let short =
         score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (16384..=131072).contains(&kv_len);
-    let merge = if bulk || short || output.is_none() {
+    let register = matches!(selection, Selection::Register);
+    let merge = if bulk || short || register || output.is_none() {
         None
     } else {
         Some(topk_scratch.ok_or_else(|| {
