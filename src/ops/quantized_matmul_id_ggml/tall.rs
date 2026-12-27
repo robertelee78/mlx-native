@@ -77,17 +77,28 @@ fn half_shape(p: &GgmlQuantizedMatmulIdParams) -> Option<usize> {
         || p.ggml_type == GgmlType::NVFP4
         || p.ggml_type.id_mm_tensor_kernel_name().is_err()
         || p.k % p.ggml_type.block_values() != 0
-        || (p.ggml_type.block_bytes() % 2 == 0 && p.expert_stride % 2 != 0)
+        || (p.n_experts > 1 && p.expert_stride % block_align(p.ggml_type) != 0)
     {
         return None;
     }
     required_expert_weight_bytes(p.ggml_type, p.n_experts, p.n, p.k, p.expert_stride).ok()
 }
 
+/// Where a weight block may start. The types whose blocks are read in words of
+/// four bytes have sizes that are multiples of it.
+fn block_align(ggml_type: GgmlType) -> u64 {
+    match ggml_type.block_bytes() {
+        size if size % 4 == 0 => 4,
+        size if size % 2 == 0 => 2,
+        _ => 1,
+    }
+}
+
 /// Routed products of F16 rows (`slotted`: one per route, not per token) with
 /// each weight of `products`, into its F32 or F16 buffer. F16 results are the
 /// F32 ones rounded to the nearest; from 65,520 on that is infinity, which the
-/// caller has to look for. `reuse`: `scratch` holds the routes of `ids`.
+/// caller has to look for. No result may share memory with another buffer of
+/// the call, unused room at the end of a view included. `reuse`: `scratch` holds the routes of `ids`.
 /// Only where [`quantized_matmul_id_ggml_takes_half`] says so.
 #[allow(clippy::too_many_arguments)]
 pub fn quantized_matmul_id_ggml_half(
@@ -127,13 +138,12 @@ pub fn quantized_matmul_id_ggml_half(
         &scratch.htpe,
         &scratch.hids,
     )?;
-    let even = p.ggml_type.block_bytes() % 2 == 0;
     let mut read = vec![range(input), range(ids)];
     let mut written = vec![range(&scratch.htpe), range(&scratch.hids)];
     for &(weight, output) in products {
         if weight.dtype() != DType::U8
             || weight.data_byte_len() < weight_bytes
-            || (even && weight.byte_offset() % 2 != 0)
+            || weight.byte_offset() % block_align(p.ggml_type) != 0
         {
             return Err(invalid("weight blocks"));
         }
