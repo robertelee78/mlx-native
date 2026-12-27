@@ -21,6 +21,7 @@
 //! Default-ON; precompiled gives ~+6% on gemma4 Q-sliding decode (M5 Max).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::sync::OnceLock;
 
 use metal::{ComputePipelineDescriptor, ComputePipelineState, FunctionConstantValues, MTLDataType};
@@ -2165,7 +2166,9 @@ impl KernelRegistry {
                     // One line for the process, not one for each registry.
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
-                        eprintln!(
+                        // Unlike eprintln!, a closed stderr does not stop the fallback.
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "[mlx-native] This Mac cannot load the prebuilt Metal kernels ({}). \
                              They are compiled here instead, so the first start is slower.",
                             reason.trim_end_matches('.')

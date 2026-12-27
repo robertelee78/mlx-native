@@ -64,6 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build_support/metal_tensor.rs");
     println!("cargo:rerun-if-changed=src/shaders");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=TOOLCHAINS");
     println!("cargo:rerun-if-env-changed=MLX_NATIVE_SKIP_METALLIB");
     println!("cargo:rerun-if-env-changed=MLX_NATIVE_REQUIRE_METAL_TENSOR_ARTIFACT");
 
