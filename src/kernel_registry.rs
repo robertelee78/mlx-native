@@ -2777,8 +2777,8 @@ impl KernelRegistry {
     }
 
     /// A prebuilt kernel that this Mac cannot build is taken from source from
-    /// then on. `false` when it came from source already, or when the GPU has
-    /// no Metal 4 and the caller chooses another kernel.
+    /// then on. `false` when it came from source already, or when it needs the
+    /// tensor API of a Metal 4 GPU, without which the caller chooses another.
     fn retry_from_source(
         &mut self,
         name: &str,
@@ -2786,8 +2786,10 @@ impl KernelRegistry {
         device: &metal::DeviceRef,
     ) -> bool {
         if origin != KernelPipelineOrigin::PrecompiledMetallib
-            || !device.supports_family(metal::MTLGPUFamily::Metal4)
-            || !self.sources.contains_key(name)
+            || self.sources.get(name).is_none_or(|source| {
+                includes_tensor_header(source)
+                    && !device.supports_family(metal::MTLGPUFamily::Metal4)
+            })
         {
             return false;
         }
