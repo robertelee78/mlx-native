@@ -329,6 +329,7 @@ fn swiglu(
     kernel: &str,
 ) -> Result<()> {
     check_rows(rows)?;
+    shape.checked_experts()?;
     let width = shape.intermediate_dim();
     let layout = [rows, width];
     let g = validate(gate, DType::F32, &layout, false)?;
@@ -382,6 +383,7 @@ pub fn dispatch_deepseek41_served_reduce(
     rows: usize,
 ) -> Result<()> {
     check_rows(rows)?;
+    shape.checked_experts()?;
     let (h, k) = (shape.hidden_dim(), shape.top_k());
     let kernel = match routed.dtype() {
         DType::F32 => REDUCE,

@@ -131,6 +131,7 @@ pub fn dispatch_deepseek41_moe_swiglu(
     rows: usize,
 ) -> Result<()> {
     validate_count(rows)?;
+    shape.checked_experts()?;
     let dims = [rows, shape.intermediate_dim()];
     buffer(gate, DType::F32, &dims, false)?;
     buffer(up, DType::F32, &dims, false)?;
