@@ -2793,11 +2793,15 @@ impl KernelRegistry {
         {
             return false;
         }
-        let _ = writeln!(
-            std::io::stderr(),
-            "[mlx-native] This version of macOS cannot use the prebuilt GPU kernel {name}. \
-             It is compiled here instead, so the first start is slower."
-        );
+        // One line for the process: when one kernel fails, dozens do.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[mlx-native] The prebuilt GPU kernel {name} cannot be used on this Mac. It and any \
+                 other like it are compiled here instead, so the first start is slower."
+            );
+        });
         self.runtime_source_overrides.insert(name.to_string())
     }
 
