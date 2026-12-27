@@ -22,7 +22,8 @@ pub(super) fn tensor_disabled_from_env() -> bool {
 ///
 /// Two conditions qualify, one per half of "toolchain or device":
 ///
-/// * the runtime compiler has no `<metal_tensor>` header (macOS before 26);
+/// * the runtime compiler has no `<metal_tensor>` header (macOS before 26), or
+///   the registry withholds these kernels (macOS before 26.2);
 /// * the device does not support the Metal 4 GPU family, which the tensor
 ///   API belongs to. Such a device can have the header and still be unable
 ///   to build a pipeline over it: the GitHub-hosted `macos-26` GPU ("Apple

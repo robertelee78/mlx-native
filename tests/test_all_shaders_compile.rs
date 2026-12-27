@@ -27,13 +27,16 @@
 //! metal3.1 and 42 shaders fail on `bfloat` — a false negative that made this
 //! gate red for reasons unrelated to shader correctness. The Rust binary's
 //! deployment target has no bearing on GPU shader requirements, so we strip
-//! it here exactly as build.rs does: both then compile with the host
-//! toolchain's latest std, which is the configuration that actually ships.
+//! it here exactly as build.rs does and use the same language as build.rs,
+//! which is the configuration that actually ships.
 //!
 //! Apple-only: skipped on non-Apple targets via `cfg(target_vendor = "apple")`.
 
 #![cfg(target_vendor = "apple")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+#[path = "../build_support/metal_language.rs"]
+mod metal_language;
 
 use std::fs;
 use std::path::Path;
@@ -53,6 +56,7 @@ fn all_metal_shaders_compile_via_xcrun() {
         shader_dir.display()
     );
 
+    let language = metal_language::language_args();
     let mut compiled = 0;
     let mut errors: Vec<String> = Vec::new();
     let mut unavailable_tensor_shaders: Vec<String> = Vec::new();
@@ -69,6 +73,7 @@ fn all_metal_shaders_compile_via_xcrun() {
 
         let output = Command::new("xcrun")
             .args(["-sdk", "macosx", "metal", "-c"])
+            .args(language)
             .arg(&path)
             .arg("-o")
             .arg("/dev/null")
