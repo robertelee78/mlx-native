@@ -17,6 +17,7 @@ kernel void deepseek41_served_route_gate(
         uint lane [[thread_index_in_simdgroup]]) {
     const uint hidden = dims.x, experts = dims.y;
     const uint expert = 8 * tile.x + group;
+    if (expert >= experts) return;
     const uint input_base = tile.y * hidden, weight_base = expert * hidden;
     float partial = 0.0f;
     for (uint block = 0; block < hidden; block += 256) {
@@ -53,7 +54,7 @@ kernel void deepseek41_served_route_decode_gate(
     const uint expert = 4 * tile.x + group / 2;
     const uint start = (group % 2) * 2560 + lane * 8;
     float dot = 0;
-    for (uint block = 0; block < 2560; block += 256) {
+    if (expert < dims.y) for (uint block = 0; block < 2560; block += 256) {
         for (uint i = 0; i < 8; ++i) {
             const uint k = start + block + i;
             dot = fma(x[tile.y * 5120 + k], float(weight[expert * 5120 + k]), dot);
@@ -62,7 +63,7 @@ kernel void deepseek41_served_route_decode_gate(
     const float sum = simd_sum(dot);
     if (lane == 0) partial[group] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0 && group % 2 == 0) {
+    if (lane == 0 && group % 2 == 0 && expert < dims.y) {
         logits[tile.y * dims.y + expert] = partial[group] + partial[group + 1];
     }
 }

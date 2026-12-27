@@ -106,9 +106,9 @@ impl WidePlan {
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape, dtype: DType, device: &MlxDevice) -> Self {
         // Ultra amortizes staged weight loads even on short tool results.
         // Keep their F32 storage and leave the <=16-row gather path alone.
-        let average = tokens.saturating_mul(shape.top_k()) / shape.experts();
+        let average = tokens.saturating_mul(shape.top_k()) / shape.experts().max(1);
         let staged_ultra = tokens > 16
-            && matches!(shape, DeepSeek41Shape::Main)
+            && matches!(shape, DeepSeek41Shape::Main(_))
             && dtype == served_expert_input_dtype(tokens)
             && device.metal_device().name() == "Apple M5 Ultra";
         if average < 96 && !staged_ultra {
@@ -198,7 +198,7 @@ fn dispatch<const GATE_ONLY: bool>(
     let (h, d, e, k) = (
         shape.hidden_dim(),
         shape.intermediate_dim(),
-        shape.experts(),
+        shape.checked_experts()?,
         shape.top_k(),
     );
     let tokens = input.shape().first().copied().unwrap_or_default();
@@ -483,7 +483,7 @@ fn decode(
     if !(1..=6).contains(&m)
         || !matches!(
             shape,
-            DeepSeek41Shape::Main | DeepSeek41Shape::SyntheticMain
+            DeepSeek41Shape::Main(_) | DeepSeek41Shape::SyntheticMain
         )
     {
         return Err(error("expected one to six target rows"));
@@ -491,7 +491,7 @@ fn decode(
     let (h, d, e) = (
         shape.hidden_dim(),
         shape.intermediate_dim(),
-        shape.experts(),
+        shape.checked_experts()?,
     );
     let [gate, up, down] = banks;
     let compact = matches!(shared, SharedWeights::Packed(_)) && input.dtype() == DType::BF16;

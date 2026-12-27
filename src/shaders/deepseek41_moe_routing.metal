@@ -11,6 +11,7 @@ using namespace metal;
 struct DeepSeek41RoutingParams {
     uint n_tokens;
     uint emit_witness;
+    uint experts;
 };
 
 // Positive log1p for the vector softplus path. Retain the low part of
@@ -204,6 +205,7 @@ kernel void deepseek41_moe_score_route_impl(
     }
 }
 
+// E only keeps the instantiations apart; the count comes from the caller.
 template<uint E, uint K>
 kernel void deepseek41_moe_sanitize_indices_impl(
         constant DeepSeek41RoutingParams &p [[buffer(0)]],
@@ -215,7 +217,7 @@ kernel void deepseek41_moe_sanitize_indices_impl(
     if (token >= p.n_tokens || slot >= K) return;
     const ulong offset = ulong(token) * K + slot;
     const int expert = indices[offset];
-    const bool valid = expert >= 0 && expert < int(E);
+    const bool valid = expert >= 0 && expert < int(p.experts);
     safe_indices[offset] = valid ? uint(expert) : 0u;
     if (!valid) atomic_fetch_or_explicit(invalid_status, 1u, memory_order_relaxed);
 }

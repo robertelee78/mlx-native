@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 pub const MV_BOUND: f64 = 0.0003053;
 pub const MM_BOUND: f64 = 0.002;
 pub const PROFILES: [DeepSeek41Shape; 4] = [
-    DeepSeek41Shape::Main,
+    DeepSeek41Shape::MAIN,
     DeepSeek41Shape::Dspark,
     DeepSeek41Shape::SyntheticMain,
     DeepSeek41Shape::SyntheticDspark,

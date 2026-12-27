@@ -29,7 +29,7 @@ fn rounds_down_values_then_sums_slots_in_rank_order_and_adds_shared_last() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     for (shape, rows) in [
-        (DeepSeek41Shape::Main, 1),
+        (DeepSeek41Shape::MAIN, 1),
         (DeepSeek41Shape::Dspark, 17),
         (DeepSeek41Shape::SyntheticMain, 23),
         (DeepSeek41Shape::SyntheticDspark, 3),
@@ -95,7 +95,7 @@ fn rounds_down_values_then_sums_slots_in_rank_order_and_adds_shared_last() {
 fn reduction_rejects_aliases_and_zeros_only_rows_with_nonfinite_results() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let (rows, h, k) = (5, shape.hidden_dim(), shape.top_k());
     let mut down = buffer(&device, DType::F32, &[rows, k, h]);
     let mut shared = buffer(&device, DType::F32, &[rows, h]);
@@ -145,7 +145,7 @@ fn reduction_rejects_aliases_and_zeros_only_rows_with_nonfinite_results() {
 fn raw_activation_rounds_both_inputs_before_clamping_and_rejects_cast_overflow() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let (rows, width) = (4, shape.intermediate_dim());
     let matrix = || buffer(&device, DType::F32, &[rows, width]);
     let (mut gate, mut up, out) = (matrix(), matrix(), matrix());

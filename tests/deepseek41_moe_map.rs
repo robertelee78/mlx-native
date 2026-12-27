@@ -10,7 +10,7 @@ fn map_outputs_encode_token_and_slot_for_every_new_shape() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     for shape in [
-        DeepSeek41Shape::Main,
+        DeepSeek41Shape::MAIN,
         DeepSeek41Shape::Dspark,
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,

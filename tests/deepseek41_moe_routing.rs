@@ -12,7 +12,7 @@ use mlx_native::ops::routing_selection_witness::{
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const SHAPES: [DeepSeek41Shape; 4] = [
-    DeepSeek41Shape::Main,
+    DeepSeek41Shape::MAIN,
     DeepSeek41Shape::Dspark,
     DeepSeek41Shape::SyntheticMain,
     DeepSeek41Shape::SyntheticDspark,
@@ -50,7 +50,7 @@ fn normalized_weights_keep_the_reference_rounding_before_expert_down() {
     // bias. CPU F32 softplus -> sqrt -> topk -> divide by sum -> scale.
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    for shape in [DeepSeek41Shape::SyntheticMain, DeepSeek41Shape::Main] {
+    for shape in [DeepSeek41Shape::SyntheticMain, DeepSeek41Shape::MAIN] {
         let e = shape.experts();
         let mut values = vec![-1.0; e];
         let bits = [

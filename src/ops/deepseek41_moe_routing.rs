@@ -26,7 +26,7 @@ pub static DEEPSEEK41_MOE_ROUTING_SHADER_SOURCE: &str = concat!(
 
 fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
     match shape {
-        DeepSeek41Shape::Main => (
+        DeepSeek41Shape::Main(_) => (
             "deepseek41_moe_score_route_main_f32",
             "deepseek41_moe_sanitize_indices_main",
         ),
@@ -47,7 +47,7 @@ fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
 
 pub fn register(registry: &mut KernelRegistry) {
     for shape in [
-        DeepSeek41Shape::Main,
+        DeepSeek41Shape::MAIN,
         DeepSeek41Shape::Dspark,
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,
@@ -63,6 +63,7 @@ pub fn register(registry: &mut KernelRegistry) {
 struct RoutingParams {
     n_tokens: u32,
     emit_witness: u32,
+    experts: u32,
 }
 
 fn invalid(message: &str) -> MlxError {
@@ -175,6 +176,9 @@ pub fn dispatch_deepseek41_moe_score_with_witness(
     witness: Option<SelectionWitness<'_>>,
 ) -> Result<()> {
     validate_count(n_tokens)?;
+    if matches!(shape, DeepSeek41Shape::Main(experts) if experts != 384) {
+        return Err(invalid("diagnostic routing implements 384 experts"));
+    }
     buffer(logits, DType::F32, &[n_tokens, shape.experts()], false)?;
     buffer(bias, DType::F32, &[shape.experts()], false)?;
     buffer(out_indices, DType::I32, &[n_tokens, shape.top_k()], true)?;
@@ -201,6 +205,7 @@ pub fn dispatch_deepseek41_moe_score_with_witness(
     let params = RoutingParams {
         n_tokens: n_tokens as u32,
         emit_witness: witness.is_some() as u32,
+        experts: shape.experts() as u32,
     };
     let pipeline = registry.get_pipeline(kernels(shape).0, device.metal_device())?;
     if let Some(w) = witness {
@@ -268,6 +273,7 @@ pub fn dispatch_deepseek41_moe_sanitize_indices(
     let params = RoutingParams {
         n_tokens: n_tokens as u32,
         emit_witness: 0,
+        experts: shape.checked_experts()? as u32,
     };
     let pipeline = registry.get_pipeline(kernels(shape).1, device.metal_device())?;
     annotate(

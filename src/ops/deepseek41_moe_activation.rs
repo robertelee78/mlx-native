@@ -23,7 +23,7 @@ const THREADS: u64 = 256;
 
 fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
     match shape {
-        DeepSeek41Shape::Main => (
+        DeepSeek41Shape::Main(_) => (
             "deepseek41_moe_swiglu_main_f32",
             "deepseek41_moe_weighted_reduce_main_f32",
         ),
@@ -44,7 +44,7 @@ fn kernels(shape: DeepSeek41Shape) -> (&'static str, &'static str) {
 
 pub fn register(registry: &mut KernelRegistry) {
     for shape in [
-        DeepSeek41Shape::Main,
+        DeepSeek41Shape::MAIN,
         DeepSeek41Shape::Dspark,
         DeepSeek41Shape::SyntheticMain,
         DeepSeek41Shape::SyntheticDspark,
@@ -131,6 +131,7 @@ pub fn dispatch_deepseek41_moe_swiglu(
     rows: usize,
 ) -> Result<()> {
     validate_count(rows)?;
+    shape.checked_experts()?;
     let dims = [rows, shape.intermediate_dim()];
     buffer(gate, DType::F32, &dims, false)?;
     buffer(up, DType::F32, &dims, false)?;
@@ -191,6 +192,9 @@ pub fn dispatch_deepseek41_moe_weighted_reduce(
     n_tokens: usize,
 ) -> Result<()> {
     validate_count(n_tokens)?;
+    if matches!(shape, DeepSeek41Shape::Main(experts) if experts != 384) {
+        return Err(invalid("diagnostic reduction implements 384 experts"));
+    }
     let k = shape.top_k();
     let h = shape.hidden_dim();
     buffer(indices, DType::I32, &[n_tokens, k], false)?;

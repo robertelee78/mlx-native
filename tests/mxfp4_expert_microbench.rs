@@ -76,7 +76,7 @@ fn mxfp4_served_shape_microbench() {
     let device = MlxDevice::new().expect("Metal device");
     let mut registry = KernelRegistry::new();
     let tensor_available = tensor_available(&mut registry, &device);
-    for profile in [DeepSeek41Shape::Main, DeepSeek41Shape::Dspark] {
+    for profile in [DeepSeek41Shape::MAIN, DeepSeek41Shape::Dspark] {
         {
             let shape = Shape::new(profile, false);
             let gate = weights(&device, shape, 0x7701);

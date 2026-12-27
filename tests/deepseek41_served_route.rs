@@ -9,8 +9,9 @@ use mlx_native::ops::deepseek41_served_route::{
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
-const SHAPES: [DeepSeek41Shape; 4] = [
-    DeepSeek41Shape::Main,
+const SHAPES: [DeepSeek41Shape; 5] = [
+    DeepSeek41Shape::MAIN,
+    DeepSeek41Shape::Main(326),
     DeepSeek41Shape::Dspark,
     DeepSeek41Shape::SyntheticMain,
     DeepSeek41Shape::SyntheticDspark,
@@ -37,7 +38,7 @@ fn short_gate_preserves_the_eight_neighbor_lane_order_and_f32_result() {
     for shape in SHAPES {
         let (e, h) = (shape.experts(), shape.hidden_dim());
         let rows = match shape {
-            DeepSeek41Shape::Main => 1,
+            DeepSeek41Shape::MAIN => 1,
             DeepSeek41Shape::Dspark => 5,
             _ => 16,
         };
@@ -223,7 +224,7 @@ fn paired_route_keeps_raw_rejections_and_dispatches_only_safe_ids() {
     use mlx_native::ops::deepseek41_served_route::dispatch_deepseek41_served_route_with_safe_ids as paired;
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let (e, k) = (shape.experts(), shape.top_k());
     for rows in [1, 6] {
         let mut logits = buffer(&device, DType::F32, &[rows, e]);
@@ -329,7 +330,7 @@ fn arrival_router_resets_counter_and_preserves_gate_and_selection() {
         return;
     }
     let mut reg = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let f = |size: &[usize]| buffer(&d, DType::F32, size);
     let mut residual = f(&[1, 4, 5120]);
     let mut projection = f(&[24, 20480]);
@@ -696,7 +697,7 @@ fn rejects_long_gate_incorrect_dtype_and_overlapping_views_before_encoding() {
 fn negative_router_logits_keep_the_served_normalized_weights() {
     let d = MlxDevice::new().unwrap();
     let mut r = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let n = shape.experts();
     let rows = 17;
     let mut logits = buffer(&d, DType::F32, &[rows, n]);
@@ -735,7 +736,7 @@ fn negative_router_logits_keep_the_served_normalized_weights() {
 fn short_main_gate_cancels_only_after_the_two_halves_are_folded() {
     let d = MlxDevice::new().unwrap();
     let mut reg = KernelRegistry::new();
-    let shape = DeepSeek41Shape::Main;
+    let shape = DeepSeek41Shape::MAIN;
     let (h, e) = (shape.hidden_dim(), shape.experts());
     let mut w = buffer(&d, DType::BF16, &[e, h]);
     for row in w.as_mut_slice::<bf16>().unwrap().chunks_exact_mut(h) {

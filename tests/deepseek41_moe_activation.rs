@@ -8,7 +8,7 @@ use mlx_native::ops::deepseek41_moe_activation::{
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const SHAPES: [DeepSeek41Shape; 4] = [
-    DeepSeek41Shape::Main,
+    DeepSeek41Shape::MAIN,
     DeepSeek41Shape::Dspark,
     DeepSeek41Shape::SyntheticMain,
     DeepSeek41Shape::SyntheticDspark,
