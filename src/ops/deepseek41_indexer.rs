@@ -258,7 +258,7 @@ pub fn dispatch_deepseek41_indexer_into(
         weights,
         scratch,
         Selection::Banks(topk_scratch),
-        output,
+        Some(output),
         output_row_stride,
         output_column_offset,
         params,
@@ -298,7 +298,7 @@ pub fn dispatch_deepseek41_indexer_into_bf16(
         weights,
         scratch,
         Selection::Banks(topk_scratch),
-        output,
+        Some(output),
         output_row_stride,
         output_column_offset,
         params,
@@ -342,11 +342,88 @@ pub fn dispatch_deepseek41_indexer_into_served(
         weights,
         scratch,
         Selection::Banks(topk_scratch),
-        output,
+        Some(output),
         output_row_stride,
         output_column_offset,
         params,
         kernel,
+    )
+}
+
+/// The scores of [`dispatch_deepseek41_indexer_into_served`] without a
+/// selection, for a caller that ranks them itself. One to six queries.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_index_scores(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scores: &MlxBuffer,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    if params.query_len > 6 {
+        return Err(MlxError::InvalidArgument(
+            "deepseek41_indexer: scores alone take one to six queries".into(),
+        ));
+    }
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scores,
+        Selection::Radix,
+        None,
+        DEEPSEEK41_INDEXER_TOP_K,
+        0,
+        params,
+        DEEPSEEK41_SERVED_INDEX_DECODE,
+    )
+}
+
+/// [`dispatch_deepseek41_indexer_into_served`] for one to six queries over at
+/// most 131,072 keys, with the register selection and no merge workspace.
+/// That function takes this selection itself from 16,384 keys on. Below, the
+/// two can differ if a finished score is too small for a normal F32: this
+/// selection ranks its bits, that one may count it as zero. The caller chooses.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_index_register(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    output_row_stride: usize,
+    output_column_offset: usize,
+    params: &DeepSeek41IndexerParams,
+) -> Result<()> {
+    if params.query_len > 6 || params.kv_len > 131_072 {
+        return Err(MlxError::InvalidArgument(
+            "deepseek41_indexer: register selection takes one to six queries and 131,072 keys"
+                .into(),
+        ));
+    }
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        Selection::Register,
+        Some(output),
+        output_row_stride,
+        output_column_offset,
+        params,
+        DEEPSEEK41_SERVED_INDEX_DECODE,
     )
 }
 
@@ -376,7 +453,7 @@ pub fn dispatch_deepseek41_served_index_radix(
         weights,
         scratch,
         Selection::Radix,
-        output,
+        Some(output),
         output_row_stride,
         output_column_offset,
         params,
@@ -414,7 +491,7 @@ pub fn dispatch_deepseek41_indexer_into_mma(
         weights,
         scratch,
         Selection::Banks(topk_scratch),
-        output,
+        Some(output),
         output_row_stride,
         output_column_offset,
         params,
@@ -425,6 +502,7 @@ pub fn dispatch_deepseek41_indexer_into_mma(
 enum Selection<'a> {
     Banks(&'a MlxBuffer),
     Radix,
+    Register,
     Publish(&'a MlxBuffer),
     LongPublish(&'a MlxBuffer, &'a MlxBuffer),
 }
@@ -472,7 +550,7 @@ pub fn dispatch_deepseek41_long_publish(
         weights,
         scratch,
         Selection::LongPublish(topk_scratch, blocks),
-        output,
+        Some(output),
         DEEPSEEK41_INDEXER_TOP_K,
         0,
         params,
@@ -545,7 +623,7 @@ pub fn dispatch_deepseek41_joint_publish_open(
         weights,
         scratch,
         Selection::Publish(blocks),
-        output,
+        Some(output),
         DEEPSEEK41_INDEXER_TOP_K,
         0,
         params,
@@ -563,7 +641,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     weights: &MlxBuffer,
     scratch: &MlxBuffer,
     selection: Selection<'_>,
-    output: &MlxBuffer,
+    output: Option<&MlxBuffer>,
     output_row_stride: usize,
     output_column_offset: usize,
     params: &DeepSeek41IndexerParams,
@@ -636,14 +714,16 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             &[batch, queries, 2 * scratch_row_stride],
         )?;
     }
-    validate_buffer(
-        output,
-        "output",
-        DType::I32,
-        &[batch, queries, output_row_stride],
-    )?;
+    if let Some(output) = output {
+        validate_buffer(
+            output,
+            "output",
+            DType::I32,
+            &[batch, queries, output_row_stride],
+        )?;
+    }
 
-    for writable in [scratch, output].into_iter().chain(topk_scratch) {
+    for writable in [scratch].into_iter().chain(output).chain(topk_scratch) {
         query_tiles::validate_writable(writable.is_file_backed(), writable.is_cpu_writable())?;
     }
     let mut ranges = [
@@ -651,11 +731,15 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         query_tiles::physical_range(kv)?,
         query_tiles::physical_range(weights)?,
         query_tiles::physical_range(scratch)?,
-        query_tiles::physical_range(output)?,
+        (0, 0),
         (0, 0),
         (0, 0),
     ];
-    let mut used = 5;
+    let mut used = 4;
+    if let Some(output) = output {
+        ranges[used] = query_tiles::physical_range(output)?;
+        used += 1;
+    }
     if let Some(banks) = topk_scratch {
         ranges[used] = query_tiles::physical_range(banks)?;
         used += 1;
@@ -676,7 +760,8 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     let bulk = score_kernel == DEEPSEEK41_SERVED_INDEX_PREFILL && queries >= 128;
     let short =
         score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (16384..=131072).contains(&kv_len);
-    let merge = if bulk || short {
+    let register = matches!(selection, Selection::Register);
+    let merge = if bulk || short || register || output.is_none() {
         None
     } else {
         Some(topk_scratch.ok_or_else(|| {
@@ -784,6 +869,9 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         }
     }
     encoder.memory_barrier();
+    let Some(output) = output else {
+        return Ok(());
+    };
 
     // Bulk rows amortize streaming radix. For short decode, use a single
     // register group when the complete row fits; keep the merge schedule

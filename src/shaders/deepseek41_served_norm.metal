@@ -41,17 +41,13 @@ kernel void deepseek41_served_norm_f32(
 
 // Match served_hc_collapse<bfloat> followed by strided RMSNorm. The five
 // values per thread stay in registers but still round before the sum of squares.
-kernel void deepseek41_served_norm_collapse(
-        constant float &epsilon [[buffer(0)]],
-        device const bfloat *x [[buffer(1)]],
-        device const float *pre [[buffer(2)]],
-        device const float *weight [[buffer(3)]],
-        device float *output [[buffer(4)]],
-        uint row [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]],
-        ushort simd [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sums[32];
+// `wide` and `narrow` hold the same rounded values as F32 and as BF16. Each
+// kernel below binds the ones it writes.
+template <bool to_wide, bool to_narrow>
+inline void collapse_norm(
+        float epsilon, device const bfloat *x, device const float *pre,
+        device const float *weight, device float *wide, device bfloat *narrow,
+        threadgroup float *sums, uint row, uint tid, ushort lane, ushort simd) {
     float values[5], ss = 0;
     for (uint k = 0; k < 5; ++k) {
         const uint col = tid + 1024 * k;
@@ -72,6 +68,51 @@ kernel void deepseek41_served_norm_collapse(
     for (uint k = 0; k < 5; ++k) {
         const uint col = tid + 1024 * k;
         const bfloat unit = bfloat(values[k] * inv);
-        output[row * 5120 + col] = float(bfloat(float(unit) * float(bfloat(weight[col]))));
+        const bfloat y = bfloat(float(unit) * float(bfloat(weight[col])));
+        if (to_wide) wide[row * 5120 + col] = float(y);
+        if (to_narrow) narrow[row * 5120 + col] = y;
     }
+}
+
+kernel void deepseek41_served_norm_collapse(
+        constant float &epsilon [[buffer(0)]],
+        device const bfloat *x [[buffer(1)]],
+        device const float *pre [[buffer(2)]],
+        device const float *weight [[buffer(3)]],
+        device float *wide [[buffer(4)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[32];
+    collapse_norm<true, false>(epsilon, x, pre, weight, wide, nullptr, sums, row, tid, lane, simd);
+}
+
+kernel void deepseek41_served_norm_collapse_bf16(
+        constant float &epsilon [[buffer(0)]],
+        device const bfloat *x [[buffer(1)]],
+        device const float *pre [[buffer(2)]],
+        device const float *weight [[buffer(3)]],
+        device bfloat *narrow [[buffer(4)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[32];
+    collapse_norm<false, true>(epsilon, x, pre, weight, nullptr, narrow, sums, row, tid, lane, simd);
+}
+
+kernel void deepseek41_served_norm_collapse_both(
+        constant float &epsilon [[buffer(0)]],
+        device const bfloat *x [[buffer(1)]],
+        device const float *pre [[buffer(2)]],
+        device const float *weight [[buffer(3)]],
+        device float *wide [[buffer(4)]],
+        device bfloat *narrow [[buffer(5)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[32];
+    collapse_norm<true, true>(epsilon, x, pre, weight, wide, narrow, sums, row, tid, lane, simd);
 }
