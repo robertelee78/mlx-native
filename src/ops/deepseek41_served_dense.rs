@@ -17,8 +17,8 @@ const COMPACT_BF16: &str = "deepseek41_served_dense_compact_bf16";
 /// Two, three and four sections of K, by input: F32, then BF16.
 const SECTIONS: [[&str; 2]; 3] = [
     ["deepseek41_served_dense_sections2_float", "deepseek41_served_dense_sections2_bfloat"],
-    // Only the F32 control projections split K in three.
-    ["deepseek41_served_dense_sections3_float", ""],
+    // Only the control projections split K in three.
+    ["deepseek41_served_dense_sections3_float", "deepseek41_served_dense_sections3_bfloat"],
     ["deepseek41_served_dense_sections4_float", "deepseek41_served_dense_sections4_bfloat"],
 ];
 const OUTPUT_B: &str = "deepseek41_served_dense_ultra_output_b";
@@ -29,7 +29,7 @@ const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
     registry.register_source(COMPACT, SOURCE);
-    for name in SECTIONS.into_iter().flatten().filter(|name| !name.is_empty()) {
+    for name in SECTIONS.into_iter().flatten() {
         registry.register_source(name, SOURCE);
     }
     registry.register_source(COMPACT_BF16, SOURCE);
@@ -133,8 +133,9 @@ pub fn dispatch_deepseek41_served_dense_slice<const JOINED: usize>(
 }
 
 /// Unrounded F32 router scores for the served main graph above GEMV width.
-/// Input: BF16-rounded F32 [M,5120]. Weight: BF16 [384,5120]. Output:
-/// F32 [M,384]. Same ordering and alias rules as the dense product.
+/// Input: BF16-rounded F32 [M,5120], or BF16 with M in 17..=1706, where K is
+/// split in three. Weight: BF16 [384,5120]. Output: F32 [M,384]. Same
+/// ordering and alias rules as the dense product.
 pub fn dispatch_deepseek41_served_router_mm(
     encoder: &mut CommandEncoder,
     registry: &mut KernelRegistry,
@@ -286,7 +287,8 @@ fn dispatch(
         DType::BF16 => DEEPSEEK41_SERVED_DENSE_KERNELS[1],
         _ => return Err(err("invalid matrix type")),
     };
-    let storage = if name == COMPACT || compact_output {
+    let router = matches!(product, Product::Wide(384)) && input.dtype() == DType::BF16;
+    let storage = if name == COMPACT || compact_output || router {
         DType::BF16
     } else {
         DType::F32
@@ -364,6 +366,9 @@ fn dispatch(
         && !striped
         && (2..=4).contains(&sections)
         && (name == COMPACT || name == DEEPSEEK41_SERVED_DENSE_KERNELS[1]);
+    if router && !(beside && sections == 3) {
+        return Err(err("BF16 router input requires three sections of K"));
+    }
     let (name, tile, cols) = if beside {
         (SECTIONS[sections - 2][usize::from(storage == DType::BF16)], 32, 32)
     } else {

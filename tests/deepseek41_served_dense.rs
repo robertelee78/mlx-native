@@ -444,6 +444,45 @@ fn router_and_compressor_preserve_partition_and_store_boundaries() {
 }
 
 #[test]
+fn router_scores_do_not_depend_on_the_input_storage() {
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let fill = |b: &mut MlxBuffer, salt: usize| {
+        for (i, v) in b.as_mut_slice::<bf16>().unwrap().iter_mut().enumerate() {
+            let x = ((i * 7919 + salt) % 1021) as f32 / 509. - 1.;
+            *v = bf16::from_f32(x * f32::powi(2., (i % 41) as i32 - 20));
+        }
+    };
+    let mut w = buffer(&device, DType::BF16, &[384, 5120]);
+    fill(&mut w, 3);
+    for m in [17, 512, 1040, 1706, 1707] {
+        let mut narrow = buffer(&device, DType::BF16, &[m, 5120]);
+        fill(&mut narrow, 5);
+        let mut wide = buffer(&device, DType::F32, &[m, 5120]);
+        let values = narrow.as_logical_slice::<bf16>().unwrap();
+        for (x, y) in wide.as_mut_slice::<f32>().unwrap().iter_mut().zip(values) {
+            *x = y.to_f32();
+        }
+        let out = [(); 2].map(|()| buffer(&device, DType::F32, &[m, 384]));
+        let mut enc = device.command_encoder().unwrap();
+        let mut project =
+            |x, y| dispatch_deepseek41_served_router_mm(&mut enc, &mut registry, &device, x, &w, y);
+        project(&wide, &out[0]).unwrap();
+        // One pass over K has no kernel for BF16 input.
+        assert_eq!(project(&narrow, &out[1]).is_ok(), m < 1707);
+        enc.commit_and_wait().unwrap();
+        if m < 1707 {
+            let [a, b] = out.each_ref().map(|y| y.as_logical_slice::<f32>().unwrap());
+            assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()), "{m} rows");
+            assert!(a.iter().any(|&a| a != 0.));
+        }
+    }
+}
+
+#[test]
 fn sparse_index_projections_use_the_span_reduction_before_rounding() {
     let d = MlxDevice::new().unwrap();
     if !d.name().starts_with("Apple M5") {
