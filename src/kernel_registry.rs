@@ -35,7 +35,8 @@ use crate::ggml_capability::GgmlRoutingPolicy;
 /// every `src/shaders/*.metal` file.  Empty only when
 /// `MLX_NATIVE_SKIP_METALLIB` was set at build time (non-macOS or explicit
 /// skip); toolchain-absent on macOS is now a hard build error.
-const EMBEDDED_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.metallib"));
+/// A `static`, because each use of a `const` can put another copy in the binary.
+static EMBEDDED_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.metallib"));
 
 fn embedded_metallib_sha256() -> String {
     static DIGEST: OnceLock<String> = OnceLock::new();
@@ -2160,7 +2161,17 @@ impl KernelRegistry {
             // a `&[u8]`.
             match device.new_library_with_data(EMBEDDED_METALLIB) {
                 Ok(lib) => self.precompiled_lib = Some(lib),
-                Err(_) => self.precompiled_lib = None,
+                Err(reason) => {
+                    // One line for the process, not one for each registry.
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        eprintln!(
+                            "[mlx-native] This Mac cannot load the prebuilt Metal kernels ({}). \
+                             They are compiled here instead, so the first start is slower.",
+                            reason.trim_end_matches('.')
+                        );
+                    });
+                }
             }
         }
         self.precompiled_lib.as_deref()

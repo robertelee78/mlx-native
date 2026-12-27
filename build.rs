@@ -32,11 +32,13 @@
 //! regression of the exact class ADR-022 iter-68 burned on. The deployment
 //! target of the Rust CPU binary has NO bearing on GPU shader language
 //! requirements (shaders need the toolchain's best: bfloat, mpp::tensor_ops),
-//! so we strip the variable from the compiler's environment. With it gone,
-//! `metal` defaults to the host toolchain's latest std, which self-consistently
-//! tracks the shaders' requirements on every machine. Older toolchains that
-//! genuinely lack the `<metal_tensor>` header retain the portable partial
-//! artifact, but shader regressions still fail closed.
+//! so we strip the variable from the compiler's environment and name the
+//! language ourselves: Metal 4.0 for macOS 26, the lowest that all shaders
+//! build with. macOS refuses a library in a newer language than its own, and
+//! the default is the newest that the build host knows. Older toolchains,
+//! which do not know 4.0, keep their default; those that lack the
+//! `<metal_tensor>` header retain the portable partial artifact, but shader
+//! regressions still fail closed.
 
 #[path = "build_support/metal_tensor.rs"]
 mod metal_tensor;
@@ -163,6 +165,8 @@ fn main() {
         }
     }
 
+    let language = language_args();
+
     // Build .air files under OUT_DIR/air/.
     let air_dir = out_dir.join("air");
     fs::create_dir_all(&air_dir).expect("create air dir");
@@ -184,7 +188,9 @@ fn main() {
         let air_path = air_dir.join(format!("{stem}.air"));
         remove_previous_output(&air_path, "AIR");
         let mut command = Command::new("xcrun");
-        command.args(["-sdk", "macosx", "metal", "-O3"]);
+        command
+            .args(["-sdk", "macosx", "metal", "-O3"])
+            .args(language);
         // RoPE sees angles near 1e6 radians at the trained context limit.
         // Default Metal FP32 transcendentals are the `fast` variants and
         // diverge materially between Apple GPU generations at that range.
@@ -432,6 +438,23 @@ fn remove_previous_output(path: &Path, label: &str) {
             "mlx-native build.rs: cannot remove previous {label} output {}: {error}",
             path.display(),
         ),
+    }
+}
+
+/// Metal 4.0 for macOS 26, or nothing if this compiler does not know it.
+fn language_args() -> &'static [&'static str] {
+    const ARGS: &[&str] = &["-std=metal4.0", "-mmacosx-version-min=26.0"];
+    let known = Command::new("xcrun")
+        .args(["-sdk", "macosx", "metal"])
+        .args(ARGS)
+        .args(["-x", "metal", "-c", "/dev/null", "-o", "/dev/null"])
+        .env_remove("MACOSX_DEPLOYMENT_TARGET")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if known {
+        ARGS
+    } else {
+        &[]
     }
 }
 
