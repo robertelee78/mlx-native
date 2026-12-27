@@ -59,17 +59,34 @@ pub fn quantized_matmul_id_ggml_takes_half(
     device: &MlxDevice,
     params: &GgmlQuantizedMatmulIdParams,
 ) -> Result<bool> {
-    if params.ggml_type == GgmlType::NVFP4 {
+    if half_shape(params).is_none() {
         return Ok(false);
     }
     let routing = ggml_routing_policy_for_registry(registry);
     let plan = plan_expert_auto_route(params.n_tokens, params.top_k, params.k, false, &routing);
-    Ok(plan == ExpertAutoPlan::Mm && fits(registry, device, params, &routing)?)
+    Ok(plan == ExpertAutoPlan::Mm
+        && fits(registry, device, params, &routing)?
+        && launches(registry, device, params.ggml_type, DType::F16)?)
+}
+
+/// The bytes that each weight of a product must have, if the type has these
+/// kernels and the shape is one.
+fn half_shape(p: &GgmlQuantizedMatmulIdParams) -> Option<usize> {
+    if [p.n_tokens, p.top_k, p.n, p.k, p.n_experts].contains(&0)
+        || p.top_k > p.n_experts
+        || p.ggml_type == GgmlType::NVFP4
+        || p.ggml_type.id_mm_tensor_kernel_name().is_err()
+        || p.k % p.ggml_type.block_values() != 0
+        || (p.ggml_type.block_bytes() % 2 == 0 && p.expert_stride % 2 != 0)
+    {
+        return None;
+    }
+    required_expert_weight_bytes(p.ggml_type, p.n_experts, p.n, p.k, p.expert_stride).ok()
 }
 
 /// Routed products of F16 rows (`slotted`: one per route, not per token) with
 /// each weight of `products`, into its F32 or F16 buffer. F16 results are the
-/// F32 ones rounded to the nearest; one past 65,504 becomes infinite, which the
+/// F32 ones rounded to the nearest; from 65,520 on that is infinity, which the
 /// caller has to look for. `reuse`: `scratch` holds the routes of `ids`.
 /// Only where [`quantized_matmul_id_ggml_takes_half`] says so.
 #[allow(clippy::too_many_arguments)]
@@ -88,45 +105,49 @@ pub fn quantized_matmul_id_ggml_half(
     let invalid =
         |what: &str| MlxError::InvalidArgument(format!("quantized_matmul_id_ggml_half: {what}"));
     let p = params;
-    if [p.n_tokens, p.top_k, p.n, p.k, p.n_experts].contains(&0)
-        || p.top_k > p.n_experts
-        || p.k % p.ggml_type.block_values() != 0
-    {
-        return Err(invalid("shape"));
-    }
+    let weight_bytes = half_shape(p).ok_or_else(|| invalid("weight type or shape"))?;
     if !quantized_matmul_id_ggml_takes_half(registry, device, params)? {
         return Err(invalid("no such tiles for this GPU or shape"));
     }
     let rows = p.n_tokens as usize * p.top_k as usize;
     let input_rows = if slotted { rows } else { p.n_tokens as usize };
     let (n, k) = (p.n as usize, p.k as usize);
-    let holds = |b: &MlxBuffer, ty: DType, factors: [usize; 2]| -> Result<bool> {
+    // `align`: what the kernels load at once from this buffer.
+    let holds = |b: &MlxBuffer, ty: DType, factors: [usize; 2], align: u64| -> Result<bool> {
         let bytes = checked_byte_extent("F16 tiles", &[factors[0], factors[1], ty.size_of()])?;
-        Ok(b.dtype() == ty && b.data_byte_len() >= bytes)
+        Ok(b.dtype() == ty && b.data_byte_len() >= bytes && b.byte_offset() % align == 0)
     };
-    if !holds(input, DType::F16, [input_rows, k])? || !holds(ids, DType::U32, [rows, 1])? {
-        return Err(invalid("needs F16 input rows and U32 routes"));
+    if !holds(input, DType::F16, [input_rows, k], 8)? || !holds(ids, DType::U32, [rows, 1], 4)? {
+        return Err(invalid(
+            "needs F16 input rows, aligned to 8 bytes, and U32 routes",
+        ));
     }
     validate_id_mm_scratch_dtypes(
         "quantized_matmul_id_ggml_half",
         &scratch.htpe,
         &scratch.hids,
     )?;
-    let weight_bytes =
-        required_expert_weight_bytes(p.ggml_type, p.n_experts, p.n, p.k, p.expert_stride)?;
-    let mut written = vec![range(input), range(ids)];
+    let even = p.ggml_type.block_bytes() % 2 == 0;
+    let mut read = vec![range(input), range(ids)];
+    let mut written = vec![range(&scratch.htpe), range(&scratch.hids)];
     for &(weight, output) in products {
-        if weight.dtype() != DType::U8 || weight.data_byte_len() < weight_bytes {
+        if weight.dtype() != DType::U8
+            || weight.data_byte_len() < weight_bytes
+            || (even && weight.byte_offset() % 2 != 0)
+        {
             return Err(invalid("weight blocks"));
         }
-        if !holds(output, DType::F16, [rows, n])? && !holds(output, DType::F32, [rows, n])? {
+        if !holds(output, DType::F16, [rows, n], 2)? && !holds(output, DType::F32, [rows, n], 4)? {
             return Err(invalid("needs F16 or F32 room for the results"));
         }
-        let own = range(output);
-        if written.iter().any(|b| own.0 < b.1 && b.0 < own.1) {
-            return Err(invalid("the results overlap the input or each other"));
-        }
-        written.push(own);
+        read.push(range(weight));
+        written.push(range(output));
+    }
+    let meet = |a: &(usize, usize), b: &(usize, usize)| a.0 < b.1 && b.0 < a.1;
+    if written.iter().enumerate().any(|(i, w)| {
+        read.iter().any(|r| meet(w, r)) || written[..i].iter().any(|other| meet(w, other))
+    }) {
+        return Err(invalid("a result or the schedule overlaps another buffer"));
     }
     let layout = match slotted {
         true => IdMmInputLayout::Slotted,
@@ -178,7 +199,17 @@ pub(super) fn fits(
     {
         return Ok(false);
     }
-    let name = kernel_name(params.ggml_type, DType::F32)?;
+    launches(registry, device, params.ggml_type, DType::F32)
+}
+
+/// Whether the kernel with these results runs with the lanes it needs.
+fn launches(
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    ggml_type: GgmlType,
+    output: DType,
+) -> Result<bool> {
+    let name = kernel_name(ggml_type, output)?;
     let pipeline = registry.get_pipeline(&name, device.metal_device())?;
     Ok(pipeline.thread_execution_width() == 32
         && pipeline.max_total_threads_per_threadgroup() >= THREADS)
