@@ -100,6 +100,18 @@ impl DeepSeek41Shape {
         }
     }
 
+    /// The number of experts, if the kernels can run it: from `top_k` to 384.
+    pub(super) fn checked_experts(self) -> Result<usize> {
+        let experts = self.experts();
+        if !(self.top_k()..=384).contains(&experts) {
+            return Err(MlxError::InvalidArgument(format!(
+                "deepseek41: {experts} experts; from {} to 384 are supported",
+                self.top_k()
+            )));
+        }
+        Ok(experts)
+    }
+
     pub const fn top_k(self) -> usize {
         match self {
             Self::Main(_) | Self::SyntheticMain => 6,

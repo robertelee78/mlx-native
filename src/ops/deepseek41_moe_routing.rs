@@ -273,7 +273,7 @@ pub fn dispatch_deepseek41_moe_sanitize_indices(
     let params = RoutingParams {
         n_tokens: n_tokens as u32,
         emit_witness: 0,
-        experts: shape.experts() as u32,
+        experts: shape.checked_experts()? as u32,
     };
     let pipeline = registry.get_pipeline(kernels(shape).1, device.metal_device())?;
     annotate(

@@ -214,7 +214,7 @@ pub fn dispatch_deepseek41_expert_block32(
     let rows = tokens * slots;
     let inputs = [
         validate(x, DType::F32, &[rows / per_input, k], false)?,
-        mxfp4_bank(weight, shape.experts(), n, k)?,
+        mxfp4_bank(weight, shape.checked_experts()?, n, k)?,
         validate(ids, DType::U32, &[tokens, slots], false)?,
     ];
     let dst = validate(output, DType::F32, &[rows, n], true)?;

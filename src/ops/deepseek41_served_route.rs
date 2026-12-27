@@ -104,7 +104,7 @@ pub fn dispatch_deepseek41_served_gate(
         DType::BF16 => GATE_BF16,
         _ => return Err(error("gate matrix must be BF16 or F32")),
     };
-    let (h, e) = (shape.hidden_dim(), shape.experts());
+    let (h, e) = (shape.hidden_dim(), shape.checked_experts()?);
     let inputs = [
         validate(x, DType::F32, &[rows, h], false)?,
         validate(gate_weight, gate_weight.dtype(), &[e, h], false)?,
@@ -209,10 +209,7 @@ fn select(
     safe_ids: Option<&MlxBuffer>,
 ) -> Result<()> {
     check_rows(rows)?;
-    let (e, k) = (shape.experts(), shape.top_k());
-    if !(k..=384).contains(&e) {
-        return Err(error("routing takes from top_k to 384 experts"));
-    }
+    let (e, k) = (shape.checked_experts()?, shape.top_k());
     let inputs = [
         validate(logits, DType::F32, &[rows, e], false)?,
         validate(bias, DType::F32, &[e], false)?,

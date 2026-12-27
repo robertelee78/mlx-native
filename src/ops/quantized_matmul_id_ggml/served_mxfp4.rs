@@ -198,15 +198,12 @@ fn dispatch<const GATE_ONLY: bool>(
     let (h, d, e, k) = (
         shape.hidden_dim(),
         shape.intermediate_dim(),
-        shape.experts(),
+        shape.checked_experts()?,
         shape.top_k(),
     );
     let tokens = input.shape().first().copied().unwrap_or_default();
     if !(1..=8192).contains(&tokens) {
         return Err(error("invalid token count"));
-    }
-    if e < k {
-        return Err(error("fewer experts than are used per token"));
     }
     let rows = tokens * k;
     let storage = match input.dtype() {
@@ -494,7 +491,7 @@ fn decode(
     let (h, d, e) = (
         shape.hidden_dim(),
         shape.intermediate_dim(),
-        shape.experts(),
+        shape.checked_experts()?,
     );
     let [gate, up, down] = banks;
     let compact = matches!(shared, SharedWeights::Packed(_)) && input.dtype() == DType::BF16;
