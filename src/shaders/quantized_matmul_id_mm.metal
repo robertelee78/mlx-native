@@ -230,8 +230,13 @@ typedef struct {
     half d;
     uint8_t qs[16];
 } block_q1_0;
+typedef struct {
+    half d;
+    uint8_t qs[16];
+} block_q2_0;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
 static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+static_assert(sizeof(block_q2_0) == 18, "Q2_0 block geometry");
 typedef struct {
     half    d;
     half    m;
@@ -1815,6 +1820,13 @@ void dequantize_q1_0(device const block_q1_0 * xb, short il, thread type4x4 & re
         reg[i / 4][i % 4] = (bits >> i) & 1 ? d : -d;
 }
 
+template <typename type4x4>
+void dequantize_q2_0(device const block_q2_0 * xb, short il, thread type4x4 & reg) {
+    const float d = float(xb->d);
+    for (int i = 0; i < 16; ++i)
+        reg[i / 4][i % 4] = d * (int((xb->qs[4 * il + i / 4] >> (2 * (i % 4))) & 3) - 1);
+}
+
 // ADR-013 P16 — Q4_K dequant for the mm_id MMA-tile path.
 // Spec source: reference `dequantize_q4_K`. Fills a 4x4 tile with the
 // 16 dequantized values addressed by `il` (which selects sub-block + half
@@ -2760,6 +2772,12 @@ kernel void hf2q_mul_mm_id_impl<block_q1_0, 8, dequantize_q1_0>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_q2_0_f32")]]
+kernel void hf2q_mul_mm_id_impl<block_q2_0, 4, dequantize_q2_0>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_mxfp4_f32")]]
 kernel void hf2q_mul_mm_id_impl<block_mxfp4, 2, dequantize_mxfp4>(
     constant GgmlMatmulIdMm_MmParams &,
@@ -2883,6 +2901,12 @@ kernel void hf2q_mul_mm_id_impl<block_iq1_m, QK_NL, dequantize_iq1_m, true>(
 
 template [[host_name("kernel_mul_mm_id_q1_0_f32_c")]]
 kernel void hf2q_mul_mm_id_impl<block_q1_0, 8, dequantize_q1_0, true>(
+    constant GgmlMatmulIdMm_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_q2_0_f32_c")]]
+kernel void hf2q_mul_mm_id_impl<block_q2_0, 4, dequantize_q2_0, true>(
     constant GgmlMatmulIdMm_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);

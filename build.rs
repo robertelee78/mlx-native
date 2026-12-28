@@ -32,12 +32,16 @@
 //! regression of the exact class ADR-022 iter-68 burned on. The deployment
 //! target of the Rust CPU binary has NO bearing on GPU shader language
 //! requirements (shaders need the toolchain's best: bfloat, mpp::tensor_ops),
-//! so we strip the variable from the compiler's environment. With it gone,
-//! `metal` defaults to the host toolchain's latest std, which self-consistently
-//! tracks the shaders' requirements on every machine. Older toolchains that
-//! genuinely lack the `<metal_tensor>` header retain the portable partial
-//! artifact, but shader regressions still fail closed.
+//! so we strip the variable from the compiler's environment and name the
+//! language ourselves: Metal 4.0 for macOS 26.2, the lowest that all shaders
+//! build and calculate correctly with. macOS refuses a library in a newer language than its own, and
+//! the default is the newest that the build host knows. Older toolchains,
+//! which do not know 4.0, keep their default; those that lack the
+//! `<metal_tensor>` header retain the portable partial artifact, but shader
+//! regressions still fail closed.
 
+#[path = "build_support/metal_language.rs"]
+mod metal_language;
 #[path = "build_support/metal_tensor.rs"]
 mod metal_tensor;
 
@@ -56,8 +60,11 @@ fn main() {
 
     // Tell cargo to re-run if any shader changes.
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/metal_language.rs");
     println!("cargo:rerun-if-changed=build_support/metal_tensor.rs");
     println!("cargo:rerun-if-changed=src/shaders");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=TOOLCHAINS");
     println!("cargo:rerun-if-env-changed=MLX_NATIVE_SKIP_METALLIB");
     println!("cargo:rerun-if-env-changed=MLX_NATIVE_REQUIRE_METAL_TENSOR_ARTIFACT");
 
@@ -163,6 +170,8 @@ fn main() {
         }
     }
 
+    let language = metal_language::language_args();
+
     // Build .air files under OUT_DIR/air/.
     let air_dir = out_dir.join("air");
     fs::create_dir_all(&air_dir).expect("create air dir");
@@ -184,7 +193,9 @@ fn main() {
         let air_path = air_dir.join(format!("{stem}.air"));
         remove_previous_output(&air_path, "AIR");
         let mut command = Command::new("xcrun");
-        command.args(["-sdk", "macosx", "metal", "-O3"]);
+        command
+            .args(["-sdk", "macosx", "metal", "-O3"])
+            .args(language);
         // RoPE sees angles near 1e6 radians at the trained context limit.
         // Default Metal FP32 transcendentals are the `fast` variants and
         // diverge materially between Apple GPU generations at that range.

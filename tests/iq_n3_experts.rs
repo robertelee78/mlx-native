@@ -26,7 +26,7 @@ use support::Rng;
 
 const N3: &[GgmlType] = &[GgmlType::IQ3_XXS, GgmlType::IQ2_S];
 const N4: &[GgmlType] = &[GgmlType::IQ3_S, GgmlType::IQ2_XS, GgmlType::IQ2_XXS];
-const N5: &[GgmlType] = &[GgmlType::IQ1_S, GgmlType::IQ1_M, GgmlType::Q1_0];
+const N5: &[GgmlType] = &[GgmlType::IQ1_S, GgmlType::IQ1_M, GgmlType::Q1_0, GgmlType::Q2_0];
 const MAIN: DeepSeek41Shape = DeepSeek41Shape::Main;
 // Only one bank at a time, even with --include-ignored. Encoder counters are
 // process-wide, so tail cases must not overlap the timed interval either.
@@ -111,6 +111,7 @@ impl Route {
             GgmlType::IQ1_S => "iq1_s",
             GgmlType::IQ1_M => "iq1_m",
             GgmlType::Q1_0 => "q1_0",
+            GgmlType::Q2_0 => "q2_0",
             _ => unreachable!(),
         };
         match self {

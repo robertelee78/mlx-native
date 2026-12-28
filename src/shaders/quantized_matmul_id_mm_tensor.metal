@@ -175,8 +175,13 @@ typedef struct {
     half d;
     uint8_t qs[16];
 } block_q1_0;
+typedef struct {
+    half d;
+    uint8_t qs[16];
+} block_q2_0;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block geometry");
 static_assert(sizeof(block_q1_0) == 18, "Q1_0 block geometry");
+static_assert(sizeof(block_q2_0) == 18, "Q2_0 block geometry");
 typedef struct {
     half    d;
     half    m;
@@ -1720,6 +1725,13 @@ void dq_q1_0_id(device const block_q1_0 * xb, short il, thread type4x4 & reg) {
         reg[i / 4][i % 4] = (bits >> i) & 1 ? d : -d;
 }
 
+template <typename type4x4>
+void dq_q2_0_id(device const block_q2_0 * xb, short il, thread type4x4 & reg) {
+    const float d = float(xb->d);
+    for (int i = 0; i < 16; ++i)
+        reg[i / 4][i % 4] = d * (int((xb->qs[4 * il + i / 4] >> (2 * (i % 4))) & 3) - 1);
+}
+
 // ADR-013 P16 — Q4_K dequant for tensor-API MMA-tile path.
 // Spec source: reference `dequantize_q4_K`.
 template <typename type4x4>
@@ -2209,6 +2221,12 @@ kernel void hf2q_mul_mm_id_tensor_impl<block_q1_0, 8, dq_q1_0_id>(
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
 
+template [[host_name("kernel_mul_mm_id_q2_0_tensor_f32")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_q2_0, 4, dq_q2_0_id>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_mul_mm_id_mxfp4_tensor_f32")]]
 kernel void hf2q_mul_mm_id_tensor_impl<block_mxfp4, 2, dq_mxfp4_id>(
     constant GgmlMatmulIdMmTensor_MmParams &,
@@ -2350,6 +2368,12 @@ kernel void hf2q_mul_mm_id_tensor_impl<block_iq1_m, QK_NL, dq_iq1_m_id, true>(
 
 template [[host_name("kernel_mul_mm_id_q1_0_tensor_f32_c")]]
 kernel void hf2q_mul_mm_id_tensor_impl<block_q1_0, 8, dq_q1_0_id, true>(
+    constant GgmlMatmulIdMmTensor_MmParams &,
+    device const char *, device const char *, device const char *, device const char *,
+    device char *, threadgroup char *, uint3, ushort, ushort, ushort);
+
+template [[host_name("kernel_mul_mm_id_q2_0_tensor_f32_c")]]
+kernel void hf2q_mul_mm_id_tensor_impl<block_q2_0, 4, dq_q2_0_id, true>(
     constant GgmlMatmulIdMmTensor_MmParams &,
     device const char *, device const char *, device const char *, device const char *,
     device char *, threadgroup char *, uint3, ushort, ushort, ushort);
@@ -2616,3 +2640,4 @@ HF2Q_TALL_TILES("iq1_s", block_iq1_s, QK_NL, dq_iq1_s_id)
 HF2Q_TALL_TILES("q4_1", block_q4_1, 2, dq_q4_1_id)
 HF2Q_TALL_TILES("iq1_m", block_iq1_m, QK_NL, dq_iq1_m_id)
 HF2Q_TALL_TILES("q1_0", block_q1_0, 8, dq_q1_0_id)
+HF2Q_TALL_TILES("q2_0", block_q2_0, 4, dq_q2_0_id)

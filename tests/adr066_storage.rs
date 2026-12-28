@@ -478,7 +478,7 @@ fn native_scalars_controls_and_existing_iq_storage_remain_admitted() {
 
 #[test]
 fn every_operation_refuses_storage_without_a_kernel() {
-    for kind in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::F8_E4M3, GgmlType::NVFP4, GgmlType::Q2_0] {
+    for kind in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::F8_E4M3, GgmlType::NVFP4] {
         let shape = GgmlExpertShape {
             n_tokens: 1,
             n: 32,
