@@ -36,6 +36,18 @@ const FC_MX: [&str; 5] = [
 ];
 const THREADS: u64 = 64;
 
+/// The most rows one writing step holds: a pending token and five guesses,
+/// or several agents' tokens packed into one graph.
+pub const DEEPSEEK41_SERVED_WRITING_ROWS: usize = 6;
+
+/// Which contract the caller needs. All of them share the geometry checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Source,
+    Draft,
+    Writing,
+}
+
 pub const DEEPSEEK41_SERVED_QMV_KERNELS: [&str; 4] = [SINGLE_BF16, SINGLE_F32, WIDE_BF16, WIDE_F32];
 pub static DEEPSEEK41_SERVED_QMV_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_qmv.metal");
@@ -76,7 +88,40 @@ pub fn dispatch_deepseek41_served_qmv(
     weight: &MlxBuffer,
     output: &MlxBuffer,
 ) -> Result<()> {
-    dispatch(encoder, registry, device, input, weight, output, false)
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Use::Source,
+    )
+}
+
+/// One shared-expert matrix (5120 → 2304 or 2304 → 5120) of a writing step
+/// with 1..=[`DEEPSEEK41_SERVED_WRITING_ROWS`] rows. Every row is added up in
+/// the order that a row alone uses, so its bits do not depend on how many
+/// guesses or agents share the step. `dispatch_deepseek41_served_qmv` keeps
+/// another order at 2..=5 rows. Storage, rounding, layout and barriers are
+/// the same as there.
+pub fn dispatch_deepseek41_served_shared_rows(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+) -> Result<()> {
+    dispatch(
+        encoder,
+        registry,
+        device,
+        input,
+        weight,
+        output,
+        Use::Writing,
+    )
 }
 
 impl DeepSeek41DraftWeights {
@@ -98,7 +143,7 @@ impl DeepSeek41DraftWeights {
             input,
             self.packed(),
             output,
-            true,
+            Use::Draft,
         )
     }
 }
@@ -110,8 +155,10 @@ fn dispatch(
     input: &MlxBuffer,
     weight: &MlxBuffer,
     output: &MlxBuffer,
-    draft: bool,
+    purpose: Use,
 ) -> Result<()> {
+    let draft = purpose == Use::Draft;
+    let writing = purpose == Use::Writing;
     let error =
         |message: &str| MlxError::InvalidArgument(format!("deepseek41_served_qmv: {message}"));
     let &[m, width] = input.shape() else {
@@ -141,7 +188,11 @@ fn dispatch(
     ) {
         return Err(error("unsupported projection geometry"));
     }
+    if writing && !matches!((k, n), (5120, 2304) | (2304, 5120)) {
+        return Err(error("expected a shared expert matrix"));
+    }
     let max_rows = match n {
+        _ if writing => DEEPSEEK41_SERVED_WRITING_ROWS,
         512 => 11,
         25600 => 6,
         5120 if k == 15360 => 6,
@@ -150,15 +201,16 @@ fn dispatch(
     if width == k && !(1..=max_rows).contains(&m) {
         return Err(error("row count outside short projection range"));
     }
-    let single =
-        m == 1 || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
+    let single = m == 1
+        || writing
+        || (m <= 6 && matches!((k, n), (6144, 25600) | (15360, 5120) | (5120, 512)));
     // Two SIMDs per group. Narrow KV needs more groups to fill the Ultra;
     // the packed FC uses two columns per SIMD to limit register pressure.
     let (name, columns) = match (single, weight.dtype()) {
         (true, DType::U8) if draft && k == 15360 => (FC_MX[m - 2], 4),
         (false, DType::U8) if draft => (DRAFT_FIVE, 4),
         (true, DType::BF16)
-            if matches!((k, n), (5120, 512) | (15360, 5120))
+            if (writing || matches!((k, n), (5120, 512) | (15360, 5120)))
                 && (2..=6).contains(&m)
                 && device.name() == "Apple M5 Ultra" =>
         {

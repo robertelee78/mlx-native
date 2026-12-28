@@ -383,3 +383,130 @@ fn grouped_heads_use_their_own_input_slice_in_both_reductions() {
         }
     }
 }
+
+/// Random rows with signed zeros, subnormals and values close to the edges of
+/// BF16 mixed in. `spread` sets how far the exponents lie apart.
+fn row_values(out: &mut [f32], state: &mut u64, spread: u32) {
+    for v in out {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let bits = (*state >> 16) as u32;
+        let sign = bits & 0x8000_0000;
+        *v = f32::from_bits(match bits & 15 {
+            0 => sign,                              // +0 and -0
+            1 => sign | ((bits >> 8) & 0x7f) << 16, // BF16 subnormals and zeros
+            2 => sign | 0x0080_0000,                // smallest normal
+            _ => {
+                let exponent = 127 - spread / 2 + (bits >> 8) % spread;
+                sign | exponent << 23 | (bits >> 16 & 0x7f) << 16
+            }
+        });
+    }
+}
+
+#[test]
+fn shared_expert_rows_do_not_depend_on_the_writing_step() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    const MOST: usize = DEEPSEEK41_SERVED_WRITING_ROWS;
+    for (k, n) in [(5120, 2304), (2304, 5120)] {
+        for dtype in [DType::BF16, DType::F32] {
+            let mut w = matrix(&device, dtype, n, k);
+            let mut x = matrix(&device, DType::F32, MOST, k);
+            for round in 0..40 {
+                let spread = [4, 12, 40][round % 3];
+                let mut values = vec![0f32; n * k];
+                row_values(&mut values, &mut state, spread);
+                if dtype == DType::BF16 {
+                    let out = w.as_mut_slice::<bf16>().unwrap();
+                    for (o, v) in out.iter_mut().zip(&values) {
+                        *o = bf16::from_f32(*v);
+                    }
+                } else {
+                    w.as_mut_slice::<f32>().unwrap().copy_from_slice(&values);
+                }
+                let rows = x.as_mut_slice::<f32>().unwrap();
+                row_values(rows, &mut state, spread);
+                match round % 10 {
+                    // A whole row of one kind of zero, and one of tiny values.
+                    8 => {
+                        rows[..k].fill(-0.0);
+                        rows[k..2 * k].fill(0.0);
+                    }
+                    9 => rows[..2 * k].iter_mut().for_each(|v| *v *= 1e-36),
+                    _ => {}
+                }
+                let run = |registry: &mut KernelRegistry, first: usize, m: usize, new: bool| {
+                    let x = x
+                        .slice_view((first * k * 4) as u64, m * k)
+                        .with_shape(vec![m, k])
+                        .unwrap();
+                    let mut y = matrix(&device, DType::F32, m, n);
+                    y.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+                    let mut encoder = device.command_encoder().unwrap();
+                    let product = if new {
+                        dispatch_deepseek41_served_shared_rows
+                    } else {
+                        dispatch_deepseek41_served_qmv
+                    };
+                    product(&mut encoder, registry, &device, &x, &w, &y).unwrap();
+                    encoder.commit_and_wait().unwrap();
+                    // The buffer was filled with NaN: every value is written.
+                    assert!(y.as_slice::<f32>().unwrap().iter().all(|v| v.is_finite()));
+                    y.as_slice::<u32>().unwrap().to_vec()
+                };
+                // The route of a token alone is the one that stays.
+                let alone: Vec<_> = (0..MOST)
+                    .flat_map(|r| run(&mut registry, r, 1, false))
+                    .collect();
+                assert!(alone.iter().any(|bits| bits & 0x7fff_ffff != 0));
+                for m in 1..=MOST {
+                    // Any lane may start anywhere in the packed step.
+                    for first in [0, MOST - m] {
+                        let got = run(&mut registry, first, m, true);
+                        let want = &alone[first * n..(first + m) * n];
+                        if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+                            panic!(
+                                "{dtype:?} K={k} N={n} round {round} M={m} from {first}: \
+                                 [{}, {}] {:#x} instead of {:#x}",
+                                i / n,
+                                i % n,
+                                got[i],
+                                want[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_expert_rows_reject_longer_steps_and_other_matrices() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let mut encoder = device.command_encoder().unwrap();
+    for (rows, k, n) in [
+        (DEEPSEEK41_SERVED_WRITING_ROWS + 1, 5120, 2304),
+        (DEEPSEEK41_SERVED_WRITING_ROWS + 1, 2304, 5120),
+        (1, 5120, 1280),
+        (2, 8192, 5120),
+        (2, 5120, 512),
+    ] {
+        let x = matrix(&device, DType::F32, rows, k);
+        let w = matrix(&device, DType::BF16, n, k);
+        let y = matrix(&device, DType::F32, rows, n);
+        assert!(dispatch_deepseek41_served_shared_rows(
+            &mut encoder,
+            &mut registry,
+            &device,
+            &x,
+            &w,
+            &y
+        )
+        .is_err());
+    }
+}
