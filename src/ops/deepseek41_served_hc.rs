@@ -48,6 +48,7 @@ pub fn register(registry: &mut KernelRegistry) {
             include_str!("../shaders/deepseek41_served_hc_steer.metal"),
         );
     }
+    super::deepseek41_served_hc_held::register(registry);
 }
 
 fn stream_kernel(
