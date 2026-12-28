@@ -141,8 +141,9 @@ pub fn served_expert_input_dtype(tokens: usize) -> DType {
 /// Input `[tokens, hidden]` is BF16-rounded F32, or BF16 when selected by
 /// [`served_expert_input_dtype`]. `ids` is U32 `[tokens, k]`;
 /// `scores` is F32 `[tokens*k]` in that same order. Banks are contiguous
-/// GGUF MXFP4 gate, up, down, each `[experts, out, in]` with no row padding
-/// (or a flat U8 view of those same bytes).
+/// GGUF MXFP4 gate, up, down, each `[held, out, in]` with no row padding
+/// (or a flat U8 view of the full bank). `held` is the shape's expert count, or
+/// fewer when every ID stays below it.
 /// `activated` holds the weighted BF16 SwiGLU in the input storage type
 /// `[tokens*k, intermediate]`, in original token/slot order.
 /// `output` holds `[tokens*k, hidden]` raw F32 down products. For BF16 input,
@@ -195,12 +196,20 @@ fn dispatch<const GATE_ONLY: bool>(
 ) -> Result<()> {
     let error = |s: &str| MlxError::InvalidArgument(format!("served MXFP4: {s}"));
     let [gate, up, down] = banks;
-    let (h, d, e, k) = (
+    // Banks may hold only the first experts of the layer; the kernels poison a
+    // route to any other.
+    let e = match gate.shape() {
+        &[held, _, _] => held,
+        _ => shape.experts(),
+    };
+    let (h, d, k) = (
         shape.hidden_dim(),
         shape.intermediate_dim(),
-        shape.experts(),
         shape.top_k(),
     );
+    if !(k..=shape.experts()).contains(&e) {
+        return Err(error("invalid expert count"));
+    }
     let tokens = input.shape().first().copied().unwrap_or_default();
     if !(1..=8192).contains(&tokens) {
         return Err(error("invalid token count"));

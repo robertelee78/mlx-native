@@ -22,6 +22,7 @@
 
 #[path = "buffer_pool/carry.rs"]
 mod carry;
+mod packed;
 #[path = "buffer_pool/growth.rs"]
 mod growth;
 #[path = "buffer_pool/telemetry.rs"]
@@ -62,6 +63,8 @@ use crate::error::{MlxError, Result};
 pub struct MlxBufferPool {
     growth: Option<crate::legacy_growth::Binding>,
     carry: Option<Box<carry::Carry>>,
+    /// Set only by [`packed`](Self::packed), which then uses neither list below.
+    packed: Option<packed::Packed>,
     /// Free buffers keyed by their power-of-two bucket size.
     free: HashMap<usize, Vec<crate::root_authority::KnownRoot>>,
     /// Buffers handed out by [`alloc`] since the last [`reset`].  Each entry
@@ -93,6 +96,7 @@ impl MlxBufferPool {
         Self {
             growth: None,
             carry: None,
+            packed: None,
             free: HashMap::new(),
             in_use: Vec::new(),
             residency_set: None,
@@ -185,6 +189,9 @@ impl MlxBufferPool {
         shape: Vec<usize>,
         zero_fresh: bool,
     ) -> Result<(MlxBuffer, bool)> {
+        if self.packed.is_some() {
+            return self.alloc_packed(device, byte_len, dtype, shape, zero_fresh);
+        }
         let (bucket, metal_buf, fresh) = match &self.growth {
             Some(binding) => binding.select(device, byte_len, shape.len(), &mut self.free)?,
             None => {
@@ -277,7 +284,7 @@ impl MlxBufferPool {
     /// allocations. Passing one to `release` drops that handle instead of
     /// retaining a Metal view after its mmap owner is gone.
     pub fn release(&mut self, buffer: MlxBuffer) {
-        if buffer.is_file_backed() {
+        if buffer.is_file_backed() || self.packed.is_some() {
             return;
         }
         let bucket = bucket_size(buffer.byte_len());
@@ -313,6 +320,7 @@ impl MlxBufferPool {
     /// }                          // forward_pass returns; locals dropped
     /// ```
     pub fn reset(&mut self) {
+        self.reset_packed();
         for (bucket, metal_buf) in self.in_use.drain(..) {
             self.free.entry(bucket).or_default().push(metal_buf);
         }
@@ -427,7 +435,7 @@ impl MlxBufferPool {
 
     /// Return all free buffers' count (for diagnostics).
     pub fn free_count(&self) -> usize {
-        self.free.values().map(|v| v.len()).sum()
+        self.free.values().map(|v| v.len()).sum::<usize>() + self.packed_bytes(true).count()
     }
 
     /// Total number of bytes held in the free list.
@@ -435,17 +443,19 @@ impl MlxBufferPool {
         self.free
             .iter()
             .map(|(&bucket, bufs)| bucket * bufs.len())
+            .chain(self.packed_bytes(true))
             .sum()
     }
 
     /// Number of buffers currently in-use (alloc'd but not yet reset).
     pub fn in_use_count(&self) -> usize {
-        self.in_use.len()
+        self.in_use.len() + self.packed_bytes(false).count()
     }
 
     /// Clear all free buffers, releasing Metal memory.  Does not affect
     /// in-use tracking.
     pub fn clear(&mut self) {
+        self.clear_packed();
         self.carry = None;
         let mut removed_any = false;
 
