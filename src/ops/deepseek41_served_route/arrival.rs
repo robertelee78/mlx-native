@@ -35,7 +35,7 @@ pub fn dispatch_served_hc_decode_route(
     counter: &MlxBuffer,
     epsilon: f32,
 ) -> Result<()> {
-    if device.name() != "Apple M5 Ultra" || !epsilon.is_finite() || epsilon <= 0.0 {
+    if !crate::tuned_m5(&device.name(), b'D') || !epsilon.is_finite() || epsilon <= 0.0 {
         return Err(error("expected M5 Ultra and positive finite epsilon"));
     }
     let inputs = [

@@ -514,7 +514,7 @@ pub fn supports_deepseek41_long_publish(device: &MlxDevice, p: &DeepSeek41Indexe
         && (1..=6).contains(&p.query_len)
         && p.ratio == 1
         && (131_073..=1_048_576).contains(&p.kv_len)
-        && device.name() == "Apple M5 Ultra"
+        && crate::tuned_m5(&device.name(), b'D')
 }
 
 /// Score once and publish both ordered lists on the long served path.
@@ -567,7 +567,7 @@ pub fn supports_deepseek41_joint_publish(device: &MlxDevice, p: &DeepSeek41Index
         && p.query_len == 1
         && p.ratio == 1
         && (40_961..=73_728).contains(&p.kv_len)
-        && device.name() == "Apple M5 Ultra"
+        && crate::tuned_m5(&device.name(), b'D')
 }
 
 /// Served singleton indexer with two ordered outputs. `output` holds the
