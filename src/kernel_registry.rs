@@ -144,6 +144,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
         || name.starts_with("deepseek41_moe_score_route_")
         || name.starts_with("deepseek41_moe_sanitize_indices_")
         || name.starts_with("deepseek41_projection_")
+        || name.starts_with("deepseek41_restore_")
         || name.starts_with("deepseek41_rms_")
         || name.starts_with("deepseek41_vision_")
         || name.starts_with("grouped_delta_")
@@ -162,7 +163,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 62] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 63] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -174,6 +175,7 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 62] = [
     crate::ops::deepseek41_decode::register,
     crate::ops::deepseek41_head::register,
     crate::ops::deepseek41_prefill::register,
+    crate::ops::deepseek41_restore::register,
     crate::ops::deepseek41_served_hc::register,
     crate::ops::glp_projection::register,
     crate::ops::deepseek41_served_dense::register,
