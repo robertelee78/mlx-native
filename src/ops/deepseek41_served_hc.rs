@@ -22,6 +22,12 @@ const DECODE_SPLIT: &str = "deepseek41_served_hc_decode_split";
 const BF16_DOT: &str = "deepseek41_served_hc_dot_bf16";
 const BF16_PRE: &str = "deepseek41_served_hc_collapse_bf16";
 const BF16_POST: &str = "deepseek41_served_hc_expand_bf16";
+const STEER: [&str; 4] = [
+    "deepseek41_served_hc_steer_update",
+    "deepseek41_served_hc_steer_update_bf16",
+    "deepseek41_served_hc_steer_streams",
+    "deepseek41_served_hc_steer_streams_bf16",
+];
 
 pub fn register(registry: &mut KernelRegistry) {
     for kernel in
@@ -36,6 +42,13 @@ pub fn register(registry: &mut KernelRegistry) {
             include_str!("../shaders/deepseek41_served_hc.metal"),
         );
     }
+    for kernel in STEER {
+        registry.register_source(
+            kernel,
+            include_str!("../shaders/deepseek41_served_hc_steer.metal"),
+        );
+    }
+    super::deepseek41_served_hc_held::register(registry);
 }
 
 fn stream_kernel(
@@ -398,6 +411,124 @@ pub fn dispatch_served_hc_post(
         n_tokens,
         n_embd,
     )
+}
+
+/// One GLP direction for [`dispatch_served_hc_post_steered`]: `[1,width]`
+/// direction and probe, `[1]` bias and strength, all F32. Strength zero steers
+/// nothing.
+#[derive(Clone, Copy)]
+pub struct ServedHcSteer<'a> {
+    pub direction: &'a MlxBuffer,
+    /// A buffer of its own; the direction itself when absent.
+    pub probe: Option<&'a MlxBuffer>,
+    pub bias: &'a MlxBuffer,
+    pub strength: &'a MlxBuffer,
+    pub relu: bool,
+    /// Steer the four expanded streams by their mean, not the update before.
+    pub streams: bool,
+}
+
+/// Widest update the joined kernel holds in its threads.
+pub const SERVED_HC_STEER_MAX_WIDTH: usize = 5120;
+
+/// [`dispatch_served_hc_post`] joined with a rank-one
+/// `dispatch_glp_projection`, bit for bit. `x` keeps its unsteered values.
+/// Steering the update may store its rounded `output` in BF16, and steering
+/// the streams may read a `residual` stored so; everything else is F32.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_served_hc_post_steered(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    residual: &MlxBuffer,
+    post: &MlxBuffer,
+    comb: &MlxBuffer,
+    output: &MlxBuffer,
+    steer: ServedHcSteer<'_>,
+    n_tokens: u32,
+    n_embd: u32,
+) -> Result<()> {
+    let invalid = |m: &str| MlxError::InvalidArgument(format!("served HC steering: {m}"));
+    let (t, d) = (n_tokens as usize, n_embd as usize);
+    if d > SERVED_HC_STEER_MAX_WIDTH {
+        return Err(invalid("update too wide"));
+    }
+    let (kernel, stored, written) = match (steer.streams, residual.dtype(), output.dtype()) {
+        (false, DType::F32, DType::BF16) => (STEER[1], DType::F32, DType::BF16),
+        (true, DType::BF16, DType::F32) => (STEER[3], DType::BF16, DType::F32),
+        (streams, ..) => (STEER[2 * usize::from(streams)], DType::F32, DType::F32),
+    };
+    let float = DType::F32;
+    let x_arg = (x, float, &[t, d][..]);
+    let residual_arg = (residual, stored, &[t, 4, d][..]);
+    let post_arg = (post, float, &[t, 4][..]);
+    let comb_arg = (comb, float, &[t, 4, 4][..]);
+    let direction_arg = (steer.direction, float, &[1, d][..]);
+    let bias_arg = (steer.bias, float, &[1][..]);
+    let strength_arg = (steer.strength, float, &[1][..]);
+    let output_arg = (output, written, &[t, 4, d][..]);
+    let pipeline = match steer.probe {
+        None => prepare_typed(
+            encoder,
+            registry,
+            device,
+            kernel,
+            256,
+            7,
+            [
+                x_arg,
+                residual_arg,
+                post_arg,
+                comb_arg,
+                direction_arg,
+                bias_arg,
+                strength_arg,
+                output_arg,
+            ],
+        ),
+        Some(probe) => prepare_typed(
+            encoder,
+            registry,
+            device,
+            kernel,
+            256,
+            8,
+            [
+                x_arg,
+                residual_arg,
+                post_arg,
+                comb_arg,
+                direction_arg,
+                bias_arg,
+                strength_arg,
+                (probe, float, &[1, d][..]),
+                output_arg,
+            ],
+        ),
+    }?;
+    encoder.encode_threadgroups_with_args(
+        pipeline,
+        &[
+            (
+                0,
+                KernelArg::Bytes(as_bytes(&[n_embd, u32::from(steer.relu)])),
+            ),
+            (1, KernelArg::Buffer(x)),
+            (2, KernelArg::Buffer(residual)),
+            (3, KernelArg::Buffer(post)),
+            (4, KernelArg::Buffer(comb)),
+            (5, KernelArg::Buffer(output)),
+            (6, KernelArg::Buffer(steer.direction)),
+            (7, KernelArg::Buffer(steer.probe.unwrap_or(steer.direction))),
+            (8, KernelArg::Buffer(steer.bias)),
+            (9, KernelArg::Buffer(steer.strength)),
+        ],
+        MTLSize::new(n_tokens.into(), 1, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    encoder.memory_barrier();
+    Ok(())
 }
 
 /// F32 four-stream update fused into a singleton Flash projection. The raw

@@ -213,6 +213,7 @@ fn main() {
             || stem == "deepseek41_head"
             || stem == "deepseek41_prefill"
             || stem == "deepseek41_served_hc"
+            || stem == "deepseek41_served_hc_steer"
             || stem == "glp_projection"
             || stem == "deepseek41_served_dense"
             || stem == "deepseek41_served_experts"
