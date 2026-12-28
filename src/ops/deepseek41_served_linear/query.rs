@@ -140,7 +140,7 @@ pub fn dispatch_ordered(
     // Q-B here; verification shares Q-B weights in the third pass.
     let groups = if early {
         2
-    } else if crate::tuned_m5(&device.name(), b'D') {
+    } else if crate::tuned_m5(&device.name()) {
         1 + 32768 / 16
     } else {
         1 + 256

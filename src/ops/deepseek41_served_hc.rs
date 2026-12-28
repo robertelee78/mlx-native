@@ -178,8 +178,8 @@ pub fn dispatch_served_hc_decode_input(
     // Two columns share stream reads at 2 and 4 rows. Keep one group
     // per column for the other widths, plus one independent collapse.
     let (name, groups) = match rows {
-        2 | 4 if crate::tuned_m5(&device.name(), b'D') => (DECODE_PAIR, 13),
-        3 | 5 | 6 if crate::tuned_m5(&device.name(), b'D') => (DECODE_FIXED, 25),
+        2 | 4 if crate::tuned_m5(&device.name()) => (DECODE_PAIR, 13),
+        3 | 5 | 6 if crate::tuned_m5(&device.name()) => (DECODE_FIXED, 25),
         _ => (DECODE_INPUT, 25),
     };
     let kernel = prepare(

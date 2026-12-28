@@ -601,12 +601,8 @@ pub use gpu_timestamps::{CompletedGpuTimestamps, GpuTimestampClock, GpuTimestamp
 mod page_observation;
 pub use page_observation::{observe_readonly_mapping_pages,PageQueryRange,PageQueryLimits,PageObservation,PageObservationSource,PageObservationError,PageDispositionCounts,MAX_OBSERVATION_PAGES,MAX_OBSERVATION_ELAPSED_NS,KNOWN_PAGE_DISPOSITION_BITS};
 
-/// TEST ONLY switch: which groups of tuned paths an M5 Max takes.
-pub fn tuned_m5(name: &str, group: u8) -> bool {
-    static ON: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    name == "Apple M5 Ultra"
-        || (name == "Apple M5 Max"
-            && ON
-                .get_or_init(|| std::env::var("HF2Q_TEST_FAST").unwrap_or_default().into_bytes())
-                .contains(&group))
+/// Whether this Mac takes the paths tuned for the M5 GPU. They were measured
+/// on M5 Ultra and M5 Max; the other M5 chips have the same GPU cores.
+pub fn tuned_m5(name: &str) -> bool {
+    name.starts_with("Apple M5")
 }

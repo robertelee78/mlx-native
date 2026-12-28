@@ -212,7 +212,7 @@ fn dispatch(
         (true, DType::BF16)
             if (writing || matches!((k, n), (5120, 512) | (15360, 5120)))
                 && (2..=6).contains(&m)
-                && crate::tuned_m5(&device.name(), b'D') =>
+                && crate::tuned_m5(&device.name()) =>
         {
             if n == 512 {
                 (KV_NARROW[m - 2], 2)

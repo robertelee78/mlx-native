@@ -110,7 +110,7 @@ impl WidePlan {
         let staged_ultra = tokens > 16
             && matches!(shape, DeepSeek41Shape::Main)
             && dtype == served_expert_input_dtype(tokens)
-            && crate::tuned_m5(&device.metal_device().name(), b'P');
+            && crate::tuned_m5(&device.metal_device().name());
         if average < 96 && !staged_ultra {
             return Self::DIRECT;
         }
@@ -507,7 +507,7 @@ fn decode(
     if split && (m != 1 || !compact) {
         return Err(error("split decode requires one packed BF16 row"));
     }
-    let compact_ultra = compact && crate::tuned_m5(&device.metal_device().name(), b'D');
+    let compact_ultra = compact && crate::tuned_m5(&device.metal_device().name());
     let (shared, dtype, gate_kernel, down_kernel) = match shared {
         SharedWeights::Dense(weights) => match weights[0].dtype() {
             DType::F32 => (weights, DType::F32, DECODE_GATE, DECODE_DOWN),

@@ -233,7 +233,7 @@ pub fn dispatch_deepseek41_prefill_with_bank(
                 && rows % 256 == 0
                 && replay_floor == 0
                 && p.start_pos + 256 >= p.ratio * TOP_K
-                && crate::tuned_m5(&device.name(), b'P') =>
+                && crate::tuned_m5(&device.name()) =>
         {
             flash64
         }
