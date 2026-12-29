@@ -24,15 +24,12 @@ const SECTIONS: [[&str; 2]; 3] = [
 const OUTPUT_B: &str = "deepseek41_served_dense_ultra_output_b";
 const SHARED: &str = "deepseek41_served_dense_ultra_shared";
 const QUERY_A: &str = "deepseek41_served_dense_ultra_query_a";
-/// By output: F32, then BF16.
-const ROWS_FIRST: [&str; 2] =
-    ["deepseek41_served_dense_rows_first", "deepseek41_served_dense_rows_first_bf16"];
 const SOURCE: &str = include_str!("../shaders/deepseek41_served_dense.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
     registry.register_source(THIN, SOURCE);
     registry.register_source(COMPACT, SOURCE);
-    for name in SECTIONS.into_iter().flatten().chain(ROWS_FIRST) {
+    for name in SECTIONS.into_iter().flatten() {
         registry.register_source(name, SOURCE);
     }
     registry.register_source(COMPACT_BF16, SOURCE);
@@ -377,19 +374,6 @@ fn dispatch(
     } else {
         (name, tile, cols)
     };
-    // A few row tiles of a large matrix read its weights from memory once each.
-    // Next to each other they share them. The products and sums are the same.
-    let rows_first = !beside
-        && [COMPACT, COMPACT_BF16].contains(&name)
-        && (129..=1536).contains(&m)
-        && groups * n * k >= 1 << 25
-        && n % 128 == 0
-        && crate::tuned_m5(&metal.name());
-    let (name, cols) = if rows_first {
-        (ROWS_FIRST[usize::from(compact_output)], 128)
-    } else {
-        (name, cols)
-    };
     let threads = match () {
         _ if striped => 256,
         _ if beside => 32 * sections as u64,
@@ -421,15 +405,7 @@ fn dispatch(
             (2, KernelArg::Buffer(weight)),
             (3, KernelArg::Buffer(output)),
         ],
-        if rows_first {
-            MTLSize::new(m.div_ceil(tile) as u64, (n / cols) as u64, groups as u64)
-        } else {
-            MTLSize::new(
-                (n / cols * stripe) as u64,
-                m.div_ceil(tile * stripe) as u64,
-                groups as u64,
-            )
-        },
+        MTLSize::new((n / cols * stripe) as u64, m.div_ceil(tile * stripe) as u64, groups as u64),
         MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();
