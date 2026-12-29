@@ -127,21 +127,35 @@ template [[host_name("deepseek41_served_dense_direct_compact_down_bf16")]]
 kernel decltype(served_experts<false, packed_bfloat4, bfloat>)
     served_experts<false, packed_bfloat4, bfloat>;
 
-// K128 by 64 columns: gate/up or the left/right halves of down. Each
-// of the eight SIMD groups loads eight columns (one GGUF block per lane).
-// Ordered K16 products keep their original accumulation and rounding.
-constant uint served_pitch = 34; // bfloat4s
-inline void stage_block(threadgroup bfloat4 *dst, const device uchar *block) {
-    const uint e = block[0];
+// 64 columns by Blocks * 32 values of K: gate/up or the left/right halves of
+// down. Each thread loads one GGUF block. Ordered K16 products keep their
+// original accumulation and rounding whatever the tile holds.
+//
+// The memory that delivers the weights sets the pace, not the products. Two
+// aligned loads fetch the 17 bytes that would take five. The bank starts on a
+// word and its size is a multiple of four, so no load passes its end.
+struct StoredBlock {
+    uint4 codes;
+    uint exponent;
+};
+inline StoredBlock fetch_block(const device uchar *bank, ulong at) {
+    const device uint *words = reinterpret_cast<const device uint *>(bank + (at & ~ulong(3)));
+    const uint shift = uint(at & 3) * 8;
+    const uint4 low = uint4(*reinterpret_cast<const device packed_uint4 *>(words));
+    const uint4 high = uint4(low.yzw, words[4]);
+    return {shift == 24 ? high : (low >> (shift + 8)) | (high << (24 - shift)),
+            (low.x >> shift) & 255u};
+}
+inline void stage_block(threadgroup bfloat4 *dst, thread const StoredBlock &block) {
 #pragma unroll
     for (uint i = 0; i < 4; ++i) {
-        const ushort4 q = ushort4(*reinterpret_cast<const device packed_uchar4 *>(block + 1 + i * 4));
-        dst[i] = scaled_codes(q & ushort4(15), e);
-        dst[i + 4] = scaled_codes(q >> 4, e);
+        const ushort4 q = ushort4(as_type<uchar4>(block.codes[i]));
+        dst[i] = scaled_codes(q & ushort4(15), block.exponent);
+        dst[i + 4] = scaled_codes(q >> 4, block.exponent);
     }
 }
 
-template <bool Gate, typename X = packed_float4, typename Y = float>
+template <bool Gate, typename X = packed_float4, typename Y = float, uint Blocks = 4>
 kernel void served_tiled_experts(
         constant ServedExpert &p [[buffer(0)]], device const X *input [[buffer(1)]],
         device const uchar *weight [[buffer(2)]], device const uint *tiles [[buffer(3)]],
@@ -162,6 +176,7 @@ kernel void served_tiled_experts(
     if (tile.x >= count) return;
     const device uint *words = tiles + 1 + 3 * tile.x;
     const uint expert = words[0], base = words[1], rows = words[2];
+    constexpr uint pitch = Blocks * 8 + 2; // bfloat4s
     const uint first = sg * 16;
     const bool live = first < rows;
     const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
@@ -183,20 +198,20 @@ kernel void served_tiled_experts(
     // Keep both halves in scalar registers across K. Only the current
     // 16x32 fragment (16 values per lane) lives in a cooperative tensor.
     float sums[2][16] = {};
-    const device uchar *bank = Gate && tid >= 128 ? up : weight;
-    const uint channel = col + (tid / 4) % cols;
-    const ulong offset = ulong(expert * p.n + channel) * (p.k / 32 * 17) + (tid & 3) * 17;
-    threadgroup bfloat4 stage[64 * served_pitch];
-    for (uint pos = 0; pos < stride; pos += 32) {
-        // Wait for every reader before overwriting the previous K128.
+    const device uchar *bank = Gate && tid >= 32 * Blocks ? up : weight;
+    const uint channel = col + (tid / Blocks) % cols;
+    const ulong offset = ulong(expert * p.n + channel) * (p.k / 32 * 17) + (tid % Blocks) * 17;
+    threadgroup bfloat4 stage[64 * pitch];
+    for (uint pos = 0; pos < stride; pos += Blocks * 8) {
+        const StoredBlock block = fetch_block(bank, offset + (pos / 8) * 17);
+        // Wait for every reader before overwriting the previous blocks.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        stage_block(stage + (tid / 4) * served_pitch + (tid & 3) * 8,
-                    bank + offset + (pos / 8) * 17);
+        stage_block(stage + (tid / Blocks) * pitch + (tid % Blocks) * 8, block);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // Inactive row stripes still load weights and reach every barrier.
         if (!live) continue;
 #pragma unroll
-        for (uint step = 0; step < 32; step += 8) {
+        for (uint step = 0; step < Blocks * 8; step += 8) {
             // Stage two K16 fragments, then consume each half in K order.
             bfloat lhs[2][8], rhs[2][16];
 #pragma unroll
@@ -214,7 +229,7 @@ kernel void served_tiled_experts(
                     const uint row = h * 32 + r + j * 8;
 #pragma unroll
                     for (uint k = 0; k < 2; ++k) {
-                        const bfloat4 y = stage[row * served_pitch + step + pack + k * 4];
+                        const bfloat4 y = stage[row * pitch + step + pack + k * 4];
                         for (uint t = 0; t < 4; ++t) rhs[k][j * 4 + t] = y[t];
                     }
                 }
@@ -260,6 +275,15 @@ kernel decltype(served_tiled_experts<false, packed_bfloat4>)
 template [[host_name("deepseek41_served_dense_compact_down_bf16")]]
 kernel decltype(served_tiled_experts<false, packed_bfloat4, bfloat>)
     served_tiled_experts<false, packed_bfloat4, bfloat>;
+template [[host_name("deepseek41_served_dense_small_gate_up")]]
+kernel decltype(served_tiled_experts<true, packed_bfloat4, bfloat, 2>)
+    served_tiled_experts<true, packed_bfloat4, bfloat, 2>;
+template [[host_name("deepseek41_served_dense_small_down")]]
+kernel decltype(served_tiled_experts<false, packed_bfloat4, float, 2>)
+    served_tiled_experts<false, packed_bfloat4, float, 2>;
+template [[host_name("deepseek41_served_dense_small_down_bf16")]]
+kernel decltype(served_tiled_experts<false, packed_bfloat4, bfloat, 2>)
+    served_tiled_experts<false, packed_bfloat4, bfloat, 2>;
 
 namespace flash_decode_experts {
 // The 17-byte stride requires byte-aligned device loads. Stage the four

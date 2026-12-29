@@ -17,6 +17,9 @@ const TILED_DOWN: &str = "deepseek41_served_dense_tiled_down";
 const COMPACT_GATE: &str = "deepseek41_served_dense_compact_gate_up";
 const COMPACT_DOWN: &str = "deepseek41_served_dense_compact_down";
 const COMPACT_DOWN_BF16: &str = "deepseek41_served_dense_compact_down_bf16";
+const SMALL_GATE: &str = "deepseek41_served_dense_small_gate_up";
+const SMALL_DOWN: &str = "deepseek41_served_dense_small_down";
+const SMALL_DOWN_BF16: &str = "deepseek41_served_dense_small_down_bf16";
 
 const GATHER_GATE: &str = "deepseek41_served_dense_gather_gate_up";
 const GATHER_DOWN: &str = "deepseek41_served_dense_gather_down";
@@ -46,6 +49,14 @@ const COMPACT_DOWN_STRIPES: [&str; 5] = [
 ];
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
 
+// The kernels load whole words. GGUF aligns every tensor to at least eight bytes.
+fn bank(w: &MlxBuffer, experts: usize, n: usize, width: usize) -> Result<(usize, usize)> {
+    if w.byte_offset() % 4 != 0 {
+        return Err(MlxError::InvalidArgument("served MXFP4: bank does not start on a word".into()));
+    }
+    mxfp4_bank(w, experts, n, width)
+}
+
 pub(crate) fn register(registry: &mut KernelRegistry) {
     let source = concat!(
         include_str!("../../shaders/deepseek41_expand_one.h"),
@@ -62,6 +73,9 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         COMPACT_GATE,
         COMPACT_DOWN,
         COMPACT_DOWN_BF16,
+        SMALL_GATE,
+        SMALL_DOWN,
+        SMALL_DOWN_BF16,
         GATHER_GATE,
         GATHER_DOWN,
         DECODE_GATE,
@@ -114,7 +128,13 @@ impl WidePlan {
         if average < 96 && !staged_ultra {
             return Self::DIRECT;
         }
-        let tile_rows = 128;
+        // A smaller tile stages less, so each core works on more of them at
+        // once. Beyond 4096 tokens too many experts fill several.
+        let tile_rows = if staged_ultra && dtype == DType::BF16 && tokens <= 4096 {
+            64
+        } else {
+            128
+        };
         Self {
             gate: TILED_GATE,
             down: TILED_DOWN,
@@ -218,11 +238,13 @@ fn dispatch<const GATE_ONLY: bool>(
     let storage = match input.dtype() {
         DType::BF16 if served_expert_input_dtype(tokens) == DType::BF16 => {
             let rounded = output.dtype() == DType::BF16;
-            (plan.gate, plan.down) = match (plan.tile_rows == 128, rounded) {
-                (true, true) => (COMPACT_GATE, COMPACT_DOWN_BF16),
-                (true, false) => (COMPACT_GATE, COMPACT_DOWN),
-                (false, true) => (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN_BF16),
-                (false, false) => (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN),
+            (plan.gate, plan.down) = match (plan.tile_rows, rounded) {
+                (128, true) => (COMPACT_GATE, COMPACT_DOWN_BF16),
+                (128, false) => (COMPACT_GATE, COMPACT_DOWN),
+                (64, true) => (SMALL_GATE, SMALL_DOWN_BF16),
+                (64, false) => (SMALL_GATE, SMALL_DOWN),
+                (_, true) => (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN_BF16),
+                (_, false) => (DIRECT_COMPACT_GATE, DIRECT_COMPACT_DOWN),
             };
             DType::BF16
         }
@@ -238,9 +260,9 @@ fn dispatch<const GATE_ONLY: bool>(
     };
     let y = validate(output, product, &[rows, h], true)?;
     let stride = h * d / 32 * 17;
-    let g = mxfp4_bank(gate, e, d, h)?;
-    let u = mxfp4_bank(up, e, d, h)?;
-    let w = mxfp4_bank(down, e, h, d)?;
+    let g = bank(gate, e, d, h)?;
+    let u = bank(up, e, d, h)?;
+    let w = bank(down, e, h, d)?;
     let overlaps = |(l, r), (b, end)| l < end && b < r;
     if overlaps(a, y)
         || [x, id, score, g, u, w]
@@ -536,9 +558,9 @@ fn decode(
     let x = validate(input, storage, &[m, h], false)?;
     let id = validate(ids, DType::U32, &[m, 6], false)?;
     let score = validate(scores, DType::F32, &[m * 6], false)?;
-    let g = mxfp4_bank(gate, e, d, h)?;
-    let u = mxfp4_bank(up, e, d, h)?;
-    let w = mxfp4_bank(down, e, h, d)?;
+    let g = bank(gate, e, d, h)?;
+    let u = bank(up, e, d, h)?;
+    let w = bank(down, e, h, d)?;
     let width = |k| if dtype == DType::U8 { k / 32 * 33 } else { k };
     let gs = validate(sg, dtype, &[d, width(h)], false)?;
     let us = validate(su, dtype, &[d, width(h)], false)?;

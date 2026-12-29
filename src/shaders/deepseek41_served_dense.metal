@@ -80,6 +80,8 @@ template [[host_name("deepseek41_served_dense_thin")]] kernel decltype(served_de
 // Compact inputs are wide, single-partition BF16 products. Pair consecutive
 // K16 fragments in registers, but keep the original F32 accumulation order.
 // Every SIMD reaches the K256 rendezvous, including the last partial row tile.
+// Stripe 0 lists the row tiles first: neighbours then share the weights of their
+// columns through the cache instead of fetching them again.
 template <typename T, uint Interval = 64, uint Groups = 2, uint Stripe = 1>
 kernel void served_dense_compact(
     constant ServedDense &p [[buffer(0)]], device const packed_bfloat4 *x [[buffer(1)]],
@@ -94,13 +96,14 @@ kernel void served_dense_compact(
     auto acc = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
                                                     remove_addrspace_t<decltype(b)>, float>();
     float sums[32] = {};
-    const uint block = tile.y * Stripe + tile.x % Stripe;
+    const uint near = max(Stripe, 1u);
+    const uint block = Stripe ? tile.y * near + tile.x % near : tile.x;
     // One uniform decision per group, before the first barrier.
     if constexpr (Stripe > 1) {
         if (block * 64 >= p.m) return;
     }
     const uint first = block * 64 + (sg / Groups) * 32;
-    const uint col = tile.z * p.n + (tile.x / Stripe * Groups + sg % Groups) * 32;
+    const uint col = tile.z * p.n + ((Stripe ? tile.x / near : tile.y) * Groups + sg % Groups) * 32;
     const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
     const uint pack = (lane & 1) | ((lane >> 2) & 2);
     const uint stride = p.k / 4;
@@ -171,6 +174,10 @@ template [[host_name("deepseek41_served_dense_ultra_shared")]]
 kernel decltype(served_dense_compact<float, 128, 4, 1>) served_dense_compact<float, 128, 4, 1>;
 template [[host_name("deepseek41_served_dense_ultra_query_a")]]
 kernel decltype(served_dense_compact<float, 128, 4, 4>) served_dense_compact<float, 128, 4, 4>;
+template [[host_name("deepseek41_served_dense_rows_first")]]
+kernel decltype(served_dense_compact<float, 128, 4, 0>) served_dense_compact<float, 128, 4, 0>;
+template [[host_name("deepseek41_served_dense_rows_first_bf16")]]
+kernel decltype(served_dense_compact<bfloat, 128, 4, 0>) served_dense_compact<bfloat, 128, 4, 0>;
 
 // The sections of K side by side: one SIMD group each, for the same 32x32
 // tile. Their sums are added in the order of K, as the kernels above do it.
