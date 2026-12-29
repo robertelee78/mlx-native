@@ -289,7 +289,8 @@ impl MlxBufferPool {
         }
         let bucket = bucket_size(buffer.byte_len());
         let metal_buf = buffer.into_inner();
-        if metal_buf.check().is_err() {
+        // A part of a packed pool's memory is not this pool's to give out.
+        if metal_buf.check().is_err() || metal_buf.metal().length() != bucket as u64 {
             return;
         }
         self.free.entry(bucket).or_default().push(metal_buf);

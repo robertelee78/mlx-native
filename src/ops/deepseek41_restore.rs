@@ -60,6 +60,9 @@ pub fn dispatch_deepseek41_restore(
     let write = validate(out, DType::BF16, &[n, k], true)?;
     let start = stored.contents_ptr() as usize;
     let read = (start, start + stored.byte_len());
+    if read.0 < write.1 && write.0 < read.1 {
+        return Err(error("the stored matrix lies in the output"));
+    }
     let pass = registry.get_pipeline(name, device.metal_device())?;
     encoder.set_op_kind(CapturedOpKind::Other);
     if encoder.is_capturing() {
