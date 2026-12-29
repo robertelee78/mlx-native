@@ -262,7 +262,7 @@ fn dispatch(
         && (logical_n != 0 || attention)
         && k % 128 == 0
         && input.dtype() == DType::BF16
-        && device.name() == "Apple M5 Ultra";
+        && crate::tuned_m5(&device.name());
     let tile = if (m >= 2048 || suffix) && n % 64 == 0 {
         64
     } else {
@@ -308,7 +308,7 @@ fn dispatch(
     }
     // Tune only widened compact products: one K partition, ordered K16
     // products, unchanged BF16 rounding. Each SIMD group owns 32x32.
-    let (name, cols, stripe) = if name == COMPACT && m >= 4096 && metal.name() == "Apple M5 Ultra" {
+    let (name, cols, stripe) = if name == COMPACT && m >= 4096 && crate::tuned_m5(&metal.name()) {
         match (logical_n, n, k) {
             (5120, 5120, 8192) => (OUTPUT_B, 64, 1),
             (4608, 2304, 5120) => (SHARED, 128, 1),

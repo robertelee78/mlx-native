@@ -600,3 +600,9 @@ pub use gpu_timestamps::{CompletedGpuTimestamps, GpuTimestampClock, GpuTimestamp
 
 mod page_observation;
 pub use page_observation::{observe_readonly_mapping_pages,PageQueryRange,PageQueryLimits,PageObservation,PageObservationSource,PageObservationError,PageDispositionCounts,MAX_OBSERVATION_PAGES,MAX_OBSERVATION_ELAPSED_NS,KNOWN_PAGE_DISPOSITION_BITS};
+
+/// Whether this Mac takes the paths tuned for the M5 GPU. They were measured
+/// on M5 Ultra and M5 Max; the other M5 chips have the same GPU cores.
+pub fn tuned_m5(name: &str) -> bool {
+    name.starts_with("Apple M5")
+}

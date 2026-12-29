@@ -18,6 +18,7 @@ pub mod deepseek41_attention;
 pub mod deepseek41_decode;
 pub mod deepseek41_head;
 pub mod deepseek41_prefill;
+pub mod deepseek41_restore;
 pub mod deepseek41_served_hc;
 pub mod deepseek41_served_hc_held;
 pub mod glp_projection;

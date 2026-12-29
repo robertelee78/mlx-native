@@ -25,6 +25,13 @@ impl MlxBufferPool {
                 "scratch carry requires a reset, unrestricted arena".into(),
             ));
         }
+        if self.packed.is_some() {
+            // Any allocation fits in any root. What is there already counts.
+            return match self.in_use_count() {
+                0 => Ok(()),
+                _ => Err(MlxError::InvalidArgument("scratch carry requires a reset arena".into())),
+            };
+        }
         let mut untouched = [0; usize::BITS as usize];
         for (&bucket, roots) in &self.free {
             untouched[bucket.trailing_zeros() as usize] = roots.len();

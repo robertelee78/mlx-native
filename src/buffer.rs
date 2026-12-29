@@ -51,6 +51,13 @@ pub struct MlxBuffer {
     data_byte_len: usize,
 }
 
+pub(crate) struct Lent {
+    offset: usize,
+    byte_len: usize,
+    /// Tells the pool that a handle or view is still alive.
+    _alive: Arc<()>,
+}
+
 /// Owns a single Metal buffer allocation plus an optional residency-set
 /// membership guard.
 ///
@@ -76,6 +83,8 @@ pub(crate) struct MlxBufferStorage {
     residency_set: Option<ResidencySet>,
     file_backing: Option<Arc<Mmap>>,
     cpu_writable: bool,
+    /// The part of `inner` lent by a packed pool. Views of it keep this extent.
+    lent: Option<Lent>,
 }
 
 impl Drop for MlxBufferStorage {
@@ -142,6 +151,7 @@ impl MlxBuffer {
                 residency_set: None,
                 file_backing: None,
                 cpu_writable: true,
+                lent: None,
             }),
             dtype,
             shape,
@@ -183,6 +193,7 @@ impl MlxBuffer {
                 residency_set: Some(residency_set),
                 file_backing: None,
                 cpu_writable: true,
+                lent: None,
             }),
             dtype,
             shape,
@@ -217,6 +228,7 @@ impl MlxBuffer {
                 residency_set,
                 file_backing: Some(file_backing),
                 cpu_writable: false,
+                lent: None,
             }),
             dtype,
             shape,
@@ -482,12 +494,55 @@ impl MlxBuffer {
                 residency_set: None,
                 file_backing: None,
                 cpu_writable: true,
+                lent: None,
             }),
             dtype,
             shape,
             byte_offset: 0,
             data_byte_len,
         })
+    }
+
+    /// One allocation inside a larger root that a packed pool owns.
+    pub(crate) fn lent(
+        root: crate::root_authority::KnownRoot,
+        offset: usize,
+        byte_len: usize,
+        alive: Arc<()>,
+        dtype: DType,
+        shape: Vec<usize>,
+    ) -> Result<Self> {
+        root.check()?;
+        let (inner, origin) = root.into_parts();
+        Self {
+            data_byte_len: inner.length() as usize,
+            storage: Arc::new(MlxBufferStorage {
+                inner,
+                origin,
+                residency_set: None,
+                file_backing: None,
+                cpu_writable: true,
+                lent: Some(Lent {
+                    offset,
+                    byte_len,
+                    _alive: alive,
+                }),
+            }),
+            dtype,
+            shape: shape.clone(),
+            byte_offset: 0,
+        }
+        .data_view(offset, byte_len, dtype, shape)
+    }
+
+    /// Addresses that order tracking compares: the whole allocation this buffer
+    /// is a view of, but never its neighbors in a packed pool.
+    pub(crate) fn tracked_range(&self) -> (usize, usize) {
+        let base = self.contents_ptr() as usize;
+        match &self.storage.lent {
+            Some(lent) => (base + lent.offset, base + lent.offset + lent.byte_len),
+            None => (base, base + self.byte_len()),
+        }
     }
 
     /// Informational native lineage, not a physical-memory or import certificate.

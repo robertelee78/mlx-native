@@ -1131,8 +1131,7 @@ impl ConflictTracker {
     ) -> Option<(&'static str, usize, usize)> {
         // Check new reads against existing writes (RAW)
         for r in reads {
-            let r_start = r.contents_ptr() as usize;
-            let r_end = r_start + r.byte_len();
+            let (r_start, r_end) = r.tracked_range();
             for &(s, e, is_write) in &self.ranges {
                 if is_write && r_start < e && r_end > s {
                     return Some(("RAW", r_start, s));
@@ -1141,8 +1140,7 @@ impl ConflictTracker {
         }
         // Check new writes against existing reads and writes (WAR/WAW)
         for w in writes {
-            let w_start = w.contents_ptr() as usize;
-            let w_end = w_start + w.byte_len();
+            let (w_start, w_end) = w.tracked_range();
             for &(s, e, is_write) in &self.ranges {
                 if w_start < e && w_end > s {
                     let kind = if is_write { "WAW" } else { "WAR" };
@@ -1156,13 +1154,11 @@ impl ConflictTracker {
     /// Add read and write ranges to the current concurrent group.
     fn add(&mut self, reads: &[&MlxBuffer], writes: &[&MlxBuffer]) {
         for r in reads {
-            let start = r.contents_ptr() as usize;
-            let end = start + r.byte_len();
+            let (start, end) = r.tracked_range();
             self.ranges.push((start, end, false));
         }
         for w in writes {
-            let start = w.contents_ptr() as usize;
-            let end = start + w.byte_len();
+            let (start, end) = w.tracked_range();
             self.ranges.push((start, end, true));
         }
     }
@@ -2093,17 +2089,11 @@ impl<'a> GraphSession<'a> {
         if self.recording {
             let read_ranges: Vec<MemRange> = reads
                 .iter()
-                .map(|b| {
-                    let start = b.contents_ptr() as usize;
-                    (start, start + b.byte_len())
-                })
+                .map(|b| b.tracked_range())
                 .collect();
             let write_ranges: Vec<MemRange> = writes
                 .iter()
-                .map(|b| {
-                    let start = b.contents_ptr() as usize;
-                    (start, start + b.byte_len())
-                })
+                .map(|b| b.tracked_range())
                 .collect();
             self.encoder
                 .set_pending_buffer_ranges(read_ranges, write_ranges);
@@ -2173,17 +2163,11 @@ impl<'a> GraphSession<'a> {
         if self.recording {
             let read_ranges: Vec<MemRange> = reads
                 .iter()
-                .map(|b| {
-                    let start = b.contents_ptr() as usize;
-                    (start, start + b.byte_len())
-                })
+                .map(|b| b.tracked_range())
                 .collect();
             let write_ranges: Vec<MemRange> = writes
                 .iter()
-                .map(|b| {
-                    let start = b.contents_ptr() as usize;
-                    (start, start + b.byte_len())
-                })
+                .map(|b| b.tracked_range())
                 .collect();
             self.encoder
                 .annotate_last_dispatch_if_missing(read_ranges, write_ranges);

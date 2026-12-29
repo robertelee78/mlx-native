@@ -391,7 +391,7 @@ fn project(
     }
     let fixed_verify = matches!(mode, Decode)
         && (2..=6).contains(&rows)
-        && device.metal_device().name() == "Apple M5 Ultra";
+        && crate::tuned_m5(&device.metal_device().name());
     let fixed = |one, general, verify: &[&'static str; 5]| match rows {
         1 => one,
         _ if fixed_verify => verify[rows - 2],

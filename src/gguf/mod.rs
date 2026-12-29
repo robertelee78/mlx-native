@@ -1574,6 +1574,19 @@ impl GgufFile {
         Ok(buf)
     }
 
+    /// The stored bytes for the duration of a conversion. The allocator would
+    /// keep up to a gigabyte of such large blocks after a model has loaded; a
+    /// mapping returns to the system when it is dropped.
+    fn stored_bytes(&self, info: &TensorInfo) -> Result<memmap2::MmapMut> {
+        let source = self.tensor_source(&info.name)?;
+        let failed = |e| MlxError::IoError(format!("read tensor '{}': {e}", info.name));
+        let mut bytes = memmap2::MmapMut::map_anon(info.byte_len.max(1)).map_err(failed)?;
+        source
+            .read_exact_at(source.range().start, &mut bytes[..info.byte_len])
+            .map_err(failed)?;
+        Ok(bytes)
+    }
+
     /// Read one tensor's exact packed payload bytes without allocating a Metal
     /// buffer.
     ///
@@ -1753,7 +1766,8 @@ impl GgufFile {
             MlxError::GgufParseError(format!("tensor '{name}' not found in GGUF file"))
         })?;
 
-        let data = self.read_tensor_bytes(info)?;
+        let data = self.stored_bytes(info)?;
+        let data = &data[..info.byte_len];
 
         match info.ggml_type {
             GgmlType::F32 => {
@@ -1903,7 +1917,8 @@ impl GgufFile {
             rows.expand(buf.as_mut_slice()?)?;
             return Ok(buf);
         }
-        let data = self.read_tensor_bytes(info)?;
+        let data = self.stored_bytes(info)?;
+        let data = &data[..info.byte_len];
         let total_elements: usize = info.shape.iter().product();
 
         if total_elements == 0 {
