@@ -1037,6 +1037,7 @@ impl GraphExecutor {
             group_sizes: [0; 8],
             recording: false,
             metal_capture,
+            lanes: Vec::new(),
         })
     }
 
@@ -1071,6 +1072,7 @@ impl GraphExecutor {
             group_sizes: [0; 8],
             recording: true,
             metal_capture,
+            lanes: Vec::new(),
         })
     }
 
@@ -1185,6 +1187,8 @@ pub struct GraphSession<'a> {
     /// and ended in [`Self::finish`] / [`Self::commit`] BEFORE the
     /// CB is committed, so all enqueued CBs land inside the trace.
     metal_capture: Option<crate::metal_capture::MetalCapture>,
+    /// Sequences recorded by [`Self::begin_lane`], until they run together.
+    lanes: Vec<Vec<CapturedNode>>,
 }
 
 /// ADR-040 §25 — gated accumulator for time spent in `barrier_between`
@@ -2065,6 +2069,76 @@ impl<'a> GraphSession<'a> {
         self.tracker.reset();
         self.barrier_count += 1;
         self.dispatch_in_group = 0;
+    }
+
+    /// Record what is encoded next, up to [`Self::end_lane`], as one of several
+    /// sequences that do not touch each other's results. [`Self::run_lanes`]
+    /// then runs them side by side. Returns false where the session records
+    /// or observes everything itself; the work is then encoded as usual, and
+    /// the other two calls do nothing.
+    pub fn begin_lane(&mut self) -> bool {
+        if self.recording || self.encoder.is_capturing() || self.encoder.observation_enabled() {
+            return false;
+        }
+        if self.lanes.is_empty() {
+            self.barrier();
+        }
+        self.tracker.reset();
+        self.encoder.start_capture();
+        true
+    }
+
+    /// Finish the sequence that [`Self::begin_lane`] started.
+    pub fn end_lane(&mut self) {
+        if !self.recording {
+            self.lanes.extend(self.encoder.take_capture());
+        }
+    }
+
+    /// Run the recorded sequences side by side: the first stage of each, a
+    /// barrier, the second stage of each, and so on. Each one keeps its own
+    /// order, so it computes what it would have computed alone.
+    pub fn run_lanes(&mut self) {
+        if self.lanes.is_empty() {
+            return;
+        }
+        let mut lanes: Vec<_> = std::mem::take(&mut self.lanes)
+            .into_iter()
+            .map(|nodes| nodes.into_iter().peekable())
+            .collect();
+        loop {
+            let mut work = false;
+            for lane in &mut lanes {
+                while lane.next_if(|node| matches!(node, CapturedNode::Barrier)).is_some() {}
+                while let Some(CapturedNode::Dispatch {
+                    pipeline,
+                    bindings,
+                    threads_per_grid,
+                    threads_per_threadgroup,
+                    threadgroup_memory,
+                    dispatch_kind,
+                    op_kind,
+                    ..
+                }) = lane.next_if(|node| matches!(node, CapturedNode::Dispatch { .. }))
+                {
+                    self.encoder.set_op_kind(op_kind);
+                    self.encoder.replay_dispatch(
+                        &pipeline,
+                        &bindings,
+                        &threadgroup_memory,
+                        threads_per_grid,
+                        threads_per_threadgroup,
+                        dispatch_kind,
+                    );
+                    work = true;
+                }
+            }
+            if !work {
+                break;
+            }
+            self.barrier();
+        }
+        self.tracker.reset();
     }
 
     /// Smart barrier with conflict detection.
