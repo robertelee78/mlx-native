@@ -2145,12 +2145,17 @@ impl<'a> GraphSession<'a> {
         if stages.last().is_some_and(Vec::is_empty) {
             stages.pop();
         }
-        // Reads of the group before that nobody declared: wait for all of it.
-        self.waits |= after == 0
-            && stages.first().into_iter().flatten().any(|node| {
+        // Work that `barrier_between` has not seen, but which conflicts with
+        // the group before, or may: wait for that group.
+        if after == 0 {
+            let group = ReorderConflictTracker {
+                ranges: self.group.clone(),
+            };
+            self.waits |= stages.first().into_iter().flatten().any(|node| {
                 matches!(node, CapturedNode::Dispatch { reads, writes, .. }
-                    if reads.is_empty() || writes.is_empty())
+                    if reads.is_empty() || writes.is_empty() || group.conflicts(reads, writes))
             });
+        }
         // The caller's own barrier after its last work.
         self.fenced |= fenced;
         let end = after + stages.len();

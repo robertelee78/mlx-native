@@ -259,7 +259,7 @@ fn long_decode_matches_separate_direct_and_candidate_selection() {
     ] {
         assert!(!supports_deepseek41_long_publish(&device, &p));
     }
-    if device.name() != "Apple M5 Ultra" {
+    if !mlx_native::tuned_m5(&device.name()) {
         return;
     }
     for (rows, width, end) in [

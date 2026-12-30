@@ -219,7 +219,7 @@ fn check_combined_decode(dtype: DType, storage: DType) {
                 shape,
             )?;
             enc.commit_and_wait().unwrap();
-            let fuses = m == 1 || d.name() == "Apple M5 Ultra";
+            let fuses = m == 1 || mlx_native::tuned_m5(&d.name());
             if storage == DType::BF16 && fuses {
                 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_with_hc;
                 let fused_a = upload_as(storage, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);

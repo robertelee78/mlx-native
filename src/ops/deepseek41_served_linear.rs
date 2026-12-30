@@ -277,8 +277,9 @@ impl DeepSeek41DecodeWeights {
     /// weights also take up to [`JOINT_ROWS`] rows.
     /// For 2 or 4–12 rows on M5 Ultra, packed grouped O-A may write its rounded
     /// output directly to BF16 and packed O-B may read that BF16 matrix.
-    /// Finite inputs must not exceed 2^122 in magnitude: the products of a
-    /// block are summed before its scale is applied.
+    /// The products of a block are summed before its scale is applied. So
+    /// finite inputs must not exceed 2^122 in magnitude, and those below
+    /// 2^-64 may count for less than with BF16 weights, equally at any width.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
