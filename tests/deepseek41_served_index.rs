@@ -4,8 +4,9 @@
 use half::bf16;
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_served,
+    dispatch_deepseek41_indexer_into_served_beside,
     dispatch_deepseek41_served_index_radix, dispatch_deepseek41_served_index_register,
-    dispatch_deepseek41_served_index_scores, DeepSeek41IndexerParams,
+    dispatch_deepseek41_served_index_scores, DeepSeek41IndexerParams, ServedIndexQuery,
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -776,5 +777,124 @@ fn candidate_tiles_keep_exact_scores_original_positions_and_mask_failures() {
             };
             assert_eq!(score.to_bits(), want.to_bits(), "row={row} key={key}");
         }
+    }
+}
+
+// The main query projection needs no score, so it may share the first
+// selection pass: several passes below 16,384 keys, one group from there on.
+#[test]
+fn main_query_beside_the_selection_keeps_both_outputs() {
+    use mlx_native::ops::deepseek41_served_linear::{query, DeepSeek41DecodeWeights};
+    let device = MlxDevice::new().unwrap();
+    if !device.name().starts_with("Apple M5") {
+        return;
+    }
+    let mut registry = KernelRegistry::new();
+    let alloc = |dtype: DType, shape: &[usize]| -> MlxBuffer {
+        let size = shape.iter().product::<usize>() * dtype.size_of();
+        device.alloc_buffer(size, dtype, shape.to_vec()).unwrap()
+    };
+    let mut seed = 0x1214_u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 60) as i32 - 8) as f32 / 32.
+    };
+    let mut source = alloc(DType::F32, &[32768, 1280]);
+    source.as_mut_slice::<f32>().unwrap().fill_with(&mut random);
+    let bank = DeepSeek41DecodeWeights::try_pack(&mut registry, &device, &source)
+        .unwrap()
+        .unwrap()
+        .1;
+    let mut latent = alloc(DType::F32, &[6, 1280]);
+    latent.as_mut_slice::<f32>().unwrap().fill_with(&mut random);
+    let mut phases = alloc(DType::F32, &[6, 64]);
+    for (i, pair) in phases.as_mut_slice::<f32>().unwrap().chunks_exact_mut(2).enumerate() {
+        let (s, c) = (0.37 * (i + 1) as f32).sin_cos();
+        pair.copy_from_slice(&[c, s]);
+    }
+    for (rows, keys, start) in
+        [(1, 300, 599), (1, 5000, 9999), (3, 5000, 9990), (6, 16_384, 32_760), (1, 20_000, 39_999)]
+    {
+        let latent = latent.slice_view(0, rows * 1280).with_shape(vec![rows, 1280]).unwrap();
+        let phases = phases.slice_view(0, rows * 64).with_shape(vec![rows, 64]).unwrap();
+        let mut q = alloc(DType::BF16, &[1, rows, HEADS, DIM]);
+        q.as_mut_slice::<bf16>().unwrap().fill_with(|| bf16::from_f32(random()));
+        let mut kv = alloc(DType::BF16, &[1, keys, DIM]);
+        kv.as_mut_slice::<bf16>().unwrap().fill_with(|| bf16::from_f32(random()));
+        let mut weights = alloc(DType::F32, &[1, rows, HEADS]);
+        weights.as_mut_slice::<f32>().unwrap().fill_with(|| random().abs() + 0.125);
+        let params = DeepSeek41IndexerParams {
+            batch: 1,
+            query_len: rows as u32,
+            kv_len: keys as u32,
+            start_pos: start as u32,
+            ratio: 2,
+            heads: HEADS as u32,
+            head_dim: DIM as u32,
+            top_k: K as u32,
+            offset: OFFSET,
+        };
+        let size = deepseek41_indexer_topk_scratch_elements(1, rows, keys).unwrap() / rows;
+        let run = |beside: bool, registry: &mut KernelRegistry| {
+            let mut scores = alloc(DType::F32, &[1, rows, keys]);
+            scores.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            let workspace = alloc(DType::I32, &[1, rows, size]);
+            let mut ids = alloc(DType::I32, &[1, rows, STRIDE]);
+            ids.as_mut_slice::<i32>().unwrap().fill(-99);
+            let mut main = alloc(DType::BF16, &[1, rows, 64, 512]);
+            main.as_mut_slice::<u16>().unwrap().fill(0x7fc1);
+            let mut enc = device.command_encoder().unwrap();
+            if beside {
+                let main = ServedIndexQuery {
+                    latent: &latent,
+                    phases: &phases,
+                    weights: &bank,
+                    output: &main,
+                };
+                if keys >= 1280 {
+                    // The projection must not read what the index writes.
+                    let stale =
+                        scores.slice_view(0, rows * 1280).with_shape(vec![rows, 1280]).unwrap();
+                    assert!(dispatch_deepseek41_indexer_into_served_beside(
+                        &mut enc, registry, &device, &q, &kv, &weights, &scores, &workspace, &ids,
+                        STRIDE, COLUMN, &params,
+                        ServedIndexQuery { latent: &stale, ..main },
+                    )
+                    .is_err());
+                }
+                dispatch_deepseek41_indexer_into_served_beside(
+                    &mut enc, registry, &device, &q, &kv, &weights, &scores, &workspace, &ids,
+                    STRIDE, COLUMN, &params, main,
+                )
+                .unwrap();
+            } else {
+                dispatch_deepseek41_indexer_into_served(
+                    &mut enc, registry, &device, &q, &kv, &weights, &scores, &workspace, &ids,
+                    STRIDE, COLUMN, &params,
+                )
+                .unwrap();
+                enc.memory_barrier();
+                query::project_after_index(
+                    &mut enc, registry, &device, &latent, &phases, &bank, &main,
+                )
+                .unwrap();
+            }
+            enc.commit_and_wait().unwrap();
+            (scores, ids, main)
+        };
+        let expected = run(false, &mut registry);
+        let actual = run(true, &mut registry);
+        assert!(expected.0.as_slice::<u32>().unwrap() == actual.0.as_slice::<u32>().unwrap());
+        assert_eq!(
+            expected.1.as_slice::<i32>().unwrap(),
+            actual.1.as_slice::<i32>().unwrap(),
+            "rows={rows} keys={keys}"
+        );
+        assert!(expected.2.as_slice::<u16>().unwrap() == actual.2.as_slice::<u16>().unwrap());
+        let picked = &actual.1.as_slice::<i32>().unwrap()[COLUMN..COLUMN + K];
+        assert!(picked.iter().any(|&id| id >= OFFSET));
+        assert!(actual.2.as_slice::<u16>().unwrap().iter().all(|&bits| bits != 0x7fc1));
     }
 }

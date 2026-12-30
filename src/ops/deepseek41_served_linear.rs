@@ -447,7 +447,7 @@ fn project(
         if name != OUTPUT_ONE {
             return Err(error("HC expansion requires singleton packed O-B"));
         }
-        Some(hc.ranges(n, &[input, weights], &[dst])?)
+        Some(hc.ranges(rows, n, &[input, weights], &[dst])?)
     } else {
         None
     };

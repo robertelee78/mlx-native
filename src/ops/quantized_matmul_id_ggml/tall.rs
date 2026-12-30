@@ -323,6 +323,7 @@ pub(super) fn dispatch(
             compact_max_tiles(rows, u64::from(params.n_experts)),
             false,
             TILE_ROWS,
+            0,
         )?;
         scratch.record_schedule(encoder, ids, params, TILE_ROWS);
     }

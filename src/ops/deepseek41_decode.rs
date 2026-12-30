@@ -234,7 +234,7 @@ pub fn dispatch_deepseek41_decode_with_bank(
     let (kernel, threads, groups) = if region {
         (if bank.is_some() { BANK_REGION } else { REGION }, 256, 64)
     } else {
-        (if bank.is_some() { BANK_SPLIT } else { SPLIT }, 128, 4)
+        (if bank.is_some() { BANK_SPLIT } else { SPLIT }, 512, 4)
     };
     let split = pipeline(registry, device, kernel, threads)?.clone();
     let merge = pipeline(registry, device, MERGE, 256)?;

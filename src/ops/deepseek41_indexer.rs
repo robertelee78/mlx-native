@@ -263,6 +263,7 @@ pub fn dispatch_deepseek41_indexer_into(
         output_column_offset,
         params,
         DEEPSEEK41_INDEXER_SCORE_KERNEL,
+        None,
     )
 }
 
@@ -303,6 +304,7 @@ pub fn dispatch_deepseek41_indexer_into_bf16(
         output_column_offset,
         params,
         DEEPSEEK41_INDEXER_SCORE_RNE_KERNEL,
+        None,
     )
 }
 
@@ -347,6 +349,7 @@ pub fn dispatch_deepseek41_indexer_into_served(
         output_column_offset,
         params,
         kernel,
+        None,
     )
 }
 
@@ -382,6 +385,7 @@ pub fn dispatch_deepseek41_served_index_scores(
         0,
         params,
         DEEPSEEK41_SERVED_INDEX_DECODE,
+        None,
     )
 }
 
@@ -424,6 +428,7 @@ pub fn dispatch_deepseek41_served_index_register(
         output_column_offset,
         params,
         DEEPSEEK41_SERVED_INDEX_DECODE,
+        None,
     )
 }
 
@@ -458,6 +463,7 @@ pub fn dispatch_deepseek41_served_index_radix(
         output_column_offset,
         params,
         DEEPSEEK41_SERVED_INDEX_PREFILL,
+        None,
     )
 }
 
@@ -496,6 +502,56 @@ pub fn dispatch_deepseek41_indexer_into_mma(
         output_column_offset,
         params,
         DEEPSEEK41_INDEXER_SCORE_MMA_KERNEL,
+        None,
+    )
+}
+
+/// The main query projection of one to six decoded rows, for
+/// [`dispatch_deepseek41_indexer_into_served_beside`]: the operands of
+/// [`query::project_after_index`](super::deepseek41_served_linear::query::project_after_index).
+#[derive(Clone, Copy)]
+pub struct ServedIndexQuery<'a> {
+    pub latent: &'a MlxBuffer,
+    pub phases: &'a MlxBuffer,
+    pub weights: &'a super::deepseek41_served_linear::DeepSeek41DecodeWeights,
+    pub output: &'a MlxBuffer,
+}
+
+/// [`dispatch_deepseek41_indexer_into_served`] for one to six queries, with their
+/// main query projection launched beside the first selection pass, not after the
+/// last. The projection depends on no score, so both outputs keep their bits.
+/// Order the latent and phases before dispatch and the query after it.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_indexer_into_served_beside(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    q: &MlxBuffer,
+    kv: &MlxBuffer,
+    weights: &MlxBuffer,
+    scratch: &MlxBuffer,
+    topk_scratch: &MlxBuffer,
+    output: &MlxBuffer,
+    output_row_stride: usize,
+    output_column_offset: usize,
+    params: &DeepSeek41IndexerParams,
+    query: ServedIndexQuery<'_>,
+) -> Result<()> {
+    dispatch_deepseek41_indexer_into_with_score_kernel(
+        encoder,
+        registry,
+        device,
+        q,
+        kv,
+        weights,
+        scratch,
+        Selection::Banks(topk_scratch),
+        Some(output),
+        output_row_stride,
+        output_column_offset,
+        params,
+        DEEPSEEK41_SERVED_INDEX_DECODE,
+        Some(query),
     )
 }
 
@@ -555,6 +611,7 @@ pub fn dispatch_deepseek41_long_publish(
         0,
         params,
         DEEPSEEK41_SERVED_INDEX_DECODE,
+        None,
     )?;
     encoder.memory_barrier();
     Ok(())
@@ -628,6 +685,7 @@ pub fn dispatch_deepseek41_joint_publish_open(
         0,
         params,
         DEEPSEEK41_SERVED_INDEX_DECODE,
+        None,
     )
 }
 
@@ -646,6 +704,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     output_column_offset: usize,
     params: &DeepSeek41IndexerParams,
     score_kernel: &str,
+    beside: Option<ServedIndexQuery<'_>>,
 ) -> Result<()> {
     let (batch, queries, kv_len) = validate_params(params)?;
     let tail_end = output_column_offset
@@ -751,6 +810,29 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         used += 1;
     }
     query_tiles::no_alias(&ranges[..used])?;
+    if let Some(query) = &beside {
+        if queries > 6 || output.is_none() {
+            return Err(MlxError::InvalidArgument(
+                "deepseek41_indexer: a query projection rides beside one to six selected rows"
+                    .into(),
+            ));
+        }
+        let written = query_tiles::physical_range(query.output)?;
+        let read = [
+            query_tiles::physical_range(query.latent)?,
+            query_tiles::physical_range(query.phases)?,
+        ];
+        let overlaps = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
+        if ranges[..used].iter().any(|&range| overlaps(range, written))
+            || ranges[3..used]
+                .iter()
+                .any(|&range| read.iter().any(|&source| overlaps(range, source)))
+        {
+            return Err(MlxError::InvalidArgument(
+                "deepseek41_indexer: the query projection overlaps the index".into(),
+            ));
+        }
+    }
 
     let metal = device.metal_device();
     let served = matches!(
@@ -872,6 +954,21 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     let Some(output) = output else {
         return Ok(());
     };
+    // Independent of the scores: it shares the first selection pass, and its
+    // own barrier ends that pass.
+    let project = |encoder: &mut CommandEncoder,
+                   registry: &mut KernelRegistry,
+                   query: ServedIndexQuery<'_>| {
+        super::deepseek41_served_linear::query::project_after_index(
+            encoder,
+            registry,
+            device,
+            query.latent,
+            query.phases,
+            query.weights,
+            query.output,
+        )
+    };
 
     // Bulk rows amortize streaming radix. For short decode, use a single
     // register group when the complete row fits; keep the merge schedule
@@ -891,7 +988,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         if encoder.is_capturing() {
             encoder.set_pending_buffer_ranges(vec![buffer_range(scratch)], vec![buffer_range(output)]);
         }
-        return super::deepseek41_candidates::select_causal(
+        super::deepseek41_candidates::select_causal(
             encoder,
             registry,
             device,
@@ -900,13 +997,17 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
             [output_layout.row_stride, output_layout.column_offset],
             params,
             matches!(selection, Selection::Radix),
-        );
+        )?;
+        return beside.map_or(Ok(()), |query| project(encoder, registry, query));
     };
 
     if score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE
         && (1..=6).contains(&queries)
         && (131_073..=1_048_576).contains(&kv_len)
     {
+        if let Some(query) = beside {
+            project(encoder, registry, query)?;
+        }
         return super::deepseek41_candidates::select_long(
             encoder,
             registry,
@@ -959,7 +1060,10 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         MTLSize::new((batch * queries * block_count) as u64, 1, 1),
         MTLSize::new(TOPK_BLOCK_THREADS as u64, 1, 1),
     );
-    encoder.memory_barrier();
+    match beside {
+        Some(query) => project(encoder, registry, query)?,
+        None => encoder.memory_barrier(),
+    }
 
     let merge_pipeline =
         registry.get_pipeline(DEEPSEEK41_INDEXER_TOPK_MERGE_KERNEL, device.metal_device())?;

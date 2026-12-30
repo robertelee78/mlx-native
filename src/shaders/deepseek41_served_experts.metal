@@ -610,7 +610,7 @@ inline void ds41_down(device const X *x, device const uint *ids,
         if (!isfinite(y)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
         const float update = isfinite(y) ? y : 0;
         output[token * h + col] = update;
-        if constexpr (Expand) hc.store(col, h, update);
+        if constexpr (Expand) hc.store(token, col, h, update);
     }
 }
 
@@ -626,7 +626,9 @@ kernel void ds41_decode_down(
     ds41_down<W, X, false, Rows, Cols>(x, ids, down, shared, output, invalid, dims, tile, lane, slot, sums, {});
 }
 
-kernel void deepseek41_served_dense_decode_down_mx_compact_expand(
+// The same sums as ds41_decode_down, then each row's four streams.
+template<uint Rows, uint Cols, bool Interleave>
+kernel void ds41_decode_down_expand(
     device const bfloat *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
     device const uchar *down [[buffer(2)]], device const uchar *shared [[buffer(3)]],
     device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
@@ -634,10 +636,23 @@ kernel void deepseek41_served_dense_decode_down_mx_compact_expand(
     device const float *post [[buffer(8)]], device const float *comb [[buffer(9)]],
     device float *stream [[buffer(10)]], uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint slot [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sums[7][4];
-    ds41_down<uchar, bfloat, true, 1, 4>(x, ids, down, shared, output, invalid, dims, tile, lane,
-                                        slot, sums, {residual, post, comb, stream});
+    threadgroup float sums[7 * Rows][Cols];
+    if constexpr (Interleave) tile = uint2(tile.x >> 1, tile.x & 1);
+    ds41_down<uchar, bfloat, true, Rows, Cols>(x, ids, down, shared, output, invalid, dims, tile,
+                                              lane, slot, sums, {residual, post, comb, stream});
 }
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_expand")]]
+kernel decltype(ds41_decode_down_expand<1, 4, false>) ds41_decode_down_expand<1, 4, false>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_two_expand")]]
+kernel decltype(ds41_decode_down_expand<1, 4, true>) ds41_decode_down_expand<1, 4, true>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_three_expand")]]
+kernel decltype(ds41_decode_down_expand<3, 4, false>) ds41_decode_down_expand<3, 4, false>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_four_expand")]]
+kernel decltype(ds41_decode_down_expand<2, 8, true>) ds41_decode_down_expand<2, 8, true>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_five_expand")]]
+kernel decltype(ds41_decode_down_expand<5, 8, false>) ds41_decode_down_expand<5, 8, false>;
+template [[host_name("deepseek41_served_dense_decode_down_mx_compact_six_expand")]]
+kernel decltype(ds41_decode_down_expand<3, 8, true>) ds41_decode_down_expand<3, 8, true>;
 
 template [[host_name("deepseek41_served_dense_decode_down")]]
 kernel decltype(ds41_decode_down<float>) ds41_decode_down<float>;

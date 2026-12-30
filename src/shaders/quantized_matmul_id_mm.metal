@@ -2001,6 +2001,15 @@ kernel void hf2q_mul_mm_id_map0_impl<8>(
 //                            membership as the uniform-grid schedule. The
 //                            one padding entry per slice is never written.
 //
+// With `split_rows`, a tile of fewer rows goes to a second list instead, for
+// a consumer of narrower threadgroups: its tile count is word
+// `1 + 3 * max_tiles` and its descriptors follow, at most one per expert.
+// After those `1 + 3 * n_experts` words come the indirect grids of both
+// lists, `grids` per list, the first list's first. The host fills in x and
+// y; z receives the list's tile count, so that no consumer launches an empty
+// threadgroup. A poisoned schedule leaves one threadgroup to the first list
+// and none to the second.
+//
 // With `skip_masked`, an id equal to `n_experts` marks a masked route (the
 // DFlash2 verify-row mask writes it for every slot of an unselected row). A
 // masked route is neither validated, counted nor listed, so its row costs no
@@ -2038,6 +2047,8 @@ struct GgmlMatmulIdMm_Map0cParams {
     uint32_t n_experts;   // ne02
     uint32_t skip_masked; // 1: id == n_experts is a masked route, not an error
     uint32_t tile_rows;   // capacity of each output descriptor
+    uint32_t split_rows;  // 0, or the fewest rows of a tile of the first list
+    uint32_t grids;       // indirect grids per list, with split_rows
 };
 
 template<short ne20>
@@ -2109,7 +2120,12 @@ kernel void hf2q_mul_mm_id_map0c_impl(
         const uint count = e < n_experts
             ? atomic_load_explicit(&next[e], memory_order_relaxed) : 0u;
         const uint v_entry = e < n_experts ? count + 1u : 0u;
-        const uint v_tile  = (count + args.tile_rows - 1u) / args.tile_rows;
+        // The second list's count rides in the high half: the host keeps
+        // the first below 65536.
+        const uint rest = count % args.tile_rows;
+        const uint second = rest != 0u && rest < args.split_rows ? 1u : 0u;
+        const uint v_tile  = (count + args.tile_rows - 1u) / args.tile_rows - second
+            + (second << 16);
         const uint p_entry = simd_prefix_exclusive_sum(v_entry);
         const uint p_tile  = simd_prefix_exclusive_sum(v_tile);
         if (tiisg == 31) {
@@ -2133,11 +2149,22 @@ kernel void hf2q_mul_mm_id_map0c_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const bool split = args.split_rows != 0u;
+    const uint first_tiles = split ? carry_tile & 0xffffu : carry_tile;
     const bool poison =
-        atomic_load_explicit(invalid, memory_order_relaxed) != 0u || carry_tile > args.max_tiles;
+        atomic_load_explicit(invalid, memory_order_relaxed) != 0u || first_tiles > args.max_tiles;
+    device uint32_t * second_list = (device uint32_t *) htpe + 1 + 3 * args.max_tiles;
     if (tpitg == 0) {
         device uint32_t * word0 = (device uint32_t *) htpe;
-        word0[0] = poison ? 0x80000000u : carry_tile;
+        word0[0] = poison ? 0x80000000u : first_tiles;
+        if (split) {
+            second_list[0] = poison ? 0u : carry_tile >> 16;
+            device uint32_t * grid = second_list + 1 + 3 * n_experts;
+            for (uint i = 0; i < args.grids; i++) {
+                grid[3 * i + 2] = poison ? 1u : first_tiles;
+                grid[3 * (args.grids + i) + 2] = poison ? 0u : carry_tile >> 16;
+            }
+        }
     }
     if (poison) {
         return;
@@ -2147,12 +2174,16 @@ kernel void hf2q_mul_mm_id_map0c_impl(
     for (uint e = tpitg; e < n_experts; e += ntg) {
         const uint count = atomic_load_explicit(&masks[e], memory_order_relaxed);
         const uint first_entry = atomic_load_explicit(&next[e], memory_order_relaxed);
+        const uint first_tile = atomic_load_explicit(&masks[n_experts + e], memory_order_relaxed);
         device uint32_t * desc = (device uint32_t *) htpe + 1
-            + 3 * atomic_load_explicit(&masks[n_experts + e], memory_order_relaxed);
+            + 3 * (split ? first_tile & 0xffffu : first_tile);
         for (uint r = 0; r < count; r += args.tile_rows) {
-            desc[0] = e;
-            desc[1] = first_entry + r;
-            desc[2] = min(count - r, args.tile_rows);
+            const uint rows = min(count - r, args.tile_rows);
+            device uint32_t * tile =
+                rows < args.split_rows ? second_list + 1 + 3 * (first_tile >> 16) : desc;
+            tile[0] = e;
+            tile[1] = first_entry + r;
+            tile[2] = rows;
             desc += 3;
         }
     }

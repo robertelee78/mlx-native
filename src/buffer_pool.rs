@@ -122,13 +122,9 @@ impl MlxBufferPool {
         dtype: DType,
         shape: Vec<usize>,
     ) -> Result<MlxBuffer> {
-        let (buffer, added_residency) = self.alloc_inner(device, byte_len, dtype, shape, true)?;
-        if added_residency {
-            if let Some(set) = self.residency_set.as_ref() {
-                set.commit();
-            }
-        }
-        Ok(buffer)
+        // The next command submission commits a new buffer's residency, once
+        // for all buffers since the last one: each commit takes about 1 ms.
+        Ok(self.alloc_inner(device, byte_len, dtype, shape, true)?.0)
     }
 
     /// Allocate a buffer without clearing a fresh Metal allocation.
@@ -149,13 +145,7 @@ impl MlxBufferPool {
         dtype: DType,
         shape: Vec<usize>,
     ) -> Result<MlxBuffer> {
-        let (buffer, added_residency) = self.alloc_inner(device, byte_len, dtype, shape, false)?;
-        if added_residency {
-            if let Some(set) = self.residency_set.as_ref() {
-                set.commit();
-            }
-        }
-        Ok(buffer)
+        Ok(self.alloc_inner(device, byte_len, dtype, shape, false)?.0)
     }
 
     /// Allocate several buffers and commit residency-set updates once.

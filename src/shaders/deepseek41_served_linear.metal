@@ -329,7 +329,7 @@ inline void ds41_striped(constant DS41ServedLinearDims &dims,
             if (stripe == 0) {
                 const float update = ds41_linear_round(sum);
                 out[r * dims.columns + column] = update;
-                if constexpr (Expand) hc.store(column, dims.columns, update);
+                if constexpr (Expand) hc.store(r, column, dims.columns, update);
             }
         }
     }

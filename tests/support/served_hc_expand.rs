@@ -13,7 +13,7 @@ pub fn check(
         ServedHcExpand<'_>,
     ) -> Result<()>,
 ) {
-    let h = expected.shape()[1];
+    let (rows, h) = (expected.shape()[0], expected.shape()[1]);
     let tensor = |shape: &[usize], values: &[f32]| {
         let mut buf = device
             .alloc_buffer(shape.iter().product::<usize>() * 4, DType::F32, shape.to_vec())
@@ -23,12 +23,13 @@ pub fn check(
         }
         buf
     };
-    let residual = tensor(&[1, 4, h], &[1., -0., -1.00390625, 0.25, 0.0078125, -3., 0.5]);
-    let post = tensor(&[1, 4], &[-0., 0.5, -1., 1.00390625]);
-    let comb = tensor(&[1, 4, 4], &[1., -0.5, 0.25, 0.125, 1.0078125]);
-    let stream = tensor(&[1, 4, h], &[f32::NAN]);
-    let control = tensor(&[1, 4, h], &[0.]);
-    let raw = tensor(&[1, h], &[f32::NAN]);
+    // Every row gets its own coefficients: the patterns do not divide a row.
+    let residual = tensor(&[rows, 4, h], &[1., -0., -1.00390625, 0.25, 0.0078125, -3., 0.5]);
+    let post = tensor(&[rows, 4], &[-0., 0.5, -1., 1.00390625, 0.75]);
+    let comb = tensor(&[rows, 4, 4], &[1., -0.5, 0.25, 0.125, 1.0078125]);
+    let stream = tensor(&[rows, 4, h], &[f32::NAN]);
+    let control = tensor(&[rows, 4, h], &[0.]);
+    let raw = tensor(&[rows, h], &[f32::NAN]);
     let hc = ServedHcExpand {
         residual: &residual,
         post: &post,
@@ -37,7 +38,8 @@ pub fn check(
     };
     let mut enc = device.command_encoder().unwrap();
     dispatch_served_hc_post(
-        &mut enc, registry, device, expected, &residual, &post, &comb, &control, 1, h as u32,
+        &mut enc, registry, device, expected, &residual, &post, &comb, &control, rows as u32,
+        h as u32,
     )
     .unwrap();
     project(&mut enc, registry, &raw, hc).unwrap();
@@ -51,7 +53,9 @@ pub fn check(
     let mut enc = device.command_encoder().unwrap();
     let alias = ServedHcExpand { stream: &residual, ..hc };
     assert!(project(&mut enc, registry, &raw, alias).is_err());
-    let narrow = device.alloc_buffer(8 * h, DType::BF16, vec![1, 4, h]).unwrap();
+    let narrow = device
+        .alloc_buffer(rows * 8 * h, DType::BF16, vec![rows, 4, h])
+        .unwrap();
     let wrong = ServedHcExpand { stream: &narrow, ..hc };
     assert!(project(&mut enc, registry, &raw, wrong).is_err());
 }
