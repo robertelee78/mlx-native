@@ -121,7 +121,11 @@ pub fn dispatch_q5_k_rows(
         ],
         &[weight, input],
         &[output],
-        MTLSize::new(n.div_ceil(align) as u64, m.div_ceil(r) as u64, groups as u64),
+        MTLSize::new(
+            n.div_ceil(align) as u64,
+            m.div_ceil(r) as u64,
+            groups as u64,
+        ),
         MTLSize::new(32, 2, 1),
     );
     Ok(())

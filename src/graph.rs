@@ -1038,6 +1038,7 @@ impl GraphExecutor {
             recording: false,
             metal_capture,
             lanes: Vec::new(),
+            in_lane: false,
         })
     }
 
@@ -1073,6 +1074,7 @@ impl GraphExecutor {
             recording: true,
             metal_capture,
             lanes: Vec::new(),
+            in_lane: false,
         })
     }
 
@@ -1189,6 +1191,8 @@ pub struct GraphSession<'a> {
     metal_capture: Option<crate::metal_capture::MetalCapture>,
     /// Sequences recorded by [`Self::begin_lane`], until they run together.
     lanes: Vec<Vec<CapturedNode>>,
+    /// Whether [`Self::begin_lane`] is recording one now.
+    in_lane: bool,
 }
 
 /// ADR-040 §25 — gated accumulator for time spent in `barrier_between`
@@ -2077,7 +2081,12 @@ impl<'a> GraphSession<'a> {
     /// or observes everything itself; the work is then encoded as usual, and
     /// the other two calls do nothing.
     pub fn begin_lane(&mut self) -> bool {
-        if self.recording || self.encoder.is_capturing() || self.encoder.observation_enabled() {
+        if self.recording
+            || self.encoder.is_capturing()
+            || self.encoder.observation_enabled()
+            // Those barriers exist only while encoding, not in a recording.
+            || crate::encoder::auto_barrier_enabled()
+        {
             return false;
         }
         if self.lanes.is_empty() {
@@ -2085,12 +2094,13 @@ impl<'a> GraphSession<'a> {
         }
         self.tracker.reset();
         self.encoder.start_capture();
+        self.in_lane = true;
         true
     }
 
     /// Finish the sequence that [`Self::begin_lane`] started.
     pub fn end_lane(&mut self) {
-        if !self.recording {
+        if std::mem::take(&mut self.in_lane) {
             self.lanes.extend(self.encoder.take_capture());
         }
     }

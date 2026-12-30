@@ -686,7 +686,7 @@ fn assert_tg_size_multiple_of_32_if_hinted(tg: MTLSize, pipeline: &ComputePipeli
 /// Cached on first read via `OnceLock`.  Default OFF — production
 /// decode/prefill keeps its hand-placed `enc.memory_barrier()` calls
 /// until the migration to auto-barrier.
-fn auto_barrier_enabled() -> bool {
+pub(crate) fn auto_barrier_enabled() -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {

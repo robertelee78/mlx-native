@@ -34,6 +34,13 @@ static inline float q5_add(float a, float b) {
     return a + b;
 }
 
+// The nearest BF16 value, ties to even, without the bfloat type of Metal 3.1.
+static inline float q5_bf16(float v) {
+    const uint bits = as_type<uint>(v);
+    if ((bits & 0x7fffffff) > 0x7f800000) return v;
+    return as_type<float>((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+}
+
 // The fifth bit of four weights, where `mask` picks the sub-block.
 static inline uchar4 q5_high(uchar4 h, uchar mask) {
     return select(uchar4(0), uchar4(16), (h & mask) != 0);
@@ -108,7 +115,7 @@ kernel void q5_rows(device const uchar *weights [[buffer(0)]],
         v = q5_add(v, simd_shuffle_down(v, 1));
         if (lane == 0 && row < p.n && x0 + r < p.m) {
             out[long(group) * p.o_group + long(x0 + r) * p.o_row + row] =
-                p.round ? static_cast<float>(static_cast<bfloat>(v)) : v;
+                p.round ? q5_bf16(v) : v;
         }
     }
 }
