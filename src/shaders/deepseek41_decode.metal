@@ -179,42 +179,51 @@ kernel void ds41_split(
     threadgroup ulong tags[128];
     threadgroup float maxima[4][16], sums[4][16];
     threadgroup half2 weights[16 * 128];
-    tags[tid] = tid < count ? select_key(p, ids, group.y, end, width, first + tid, extra) : 0;
+    if (tid < 128)
+        tags[tid] = tid < count ? select_key(p, ids, group.y, end, width, first + tid, extra) : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     Lane lane(id);
     const uint offset = 32 * sg;
+    // Four of the sixteen SIMD groups score and weigh up to 128 keys. The
+    // others wait for the weights.
+    const bool scoring = sg < 4;
     float score[16] = {};
-    if (offset < count) scores<bfloat, false>(q + head * 512, cache, block,
-                                             tags + offset, lane, 1, score, donor);
+    if (scoring && offset < count) scores<bfloat, false>(q + head * 512, cache, block,
+                                                        tags + offset, lane, 1, score, donor);
     float maximum[2] = {-INFINITY, -INFINITY};
-    for (uint e = 0; e < 16; ++e) {
-        uint i = (e / 4) % 2;
-        if (tags[offset + lane.c(e)] >= 2) maximum[i] = max(maximum[i], score[e]);
-    }
-    for (uint i = 0; i < 2; ++i) {
-        float m = max(maximum[i], simd_shuffle_xor(maximum[i], 1));
-        m = max(m, simd_shuffle_xor(m, 8));
-        if (!lane.col) maxima[sg][lane.row + 8 * i] = m;
+    if (scoring) {
+        for (uint e = 0; e < 16; ++e) {
+            uint i = (e / 4) % 2;
+            if (tags[offset + lane.c(e)] >= 2) maximum[i] = max(maximum[i], score[e]);
+        }
+        for (uint i = 0; i < 2; ++i) {
+            float m = max(maximum[i], simd_shuffle_xor(maximum[i], 1));
+            m = max(m, simd_shuffle_xor(m, 8));
+            if (!lane.col) maxima[sg][lane.row + 8 * i] = m;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum[2] = {};
-    for (uint i = 0; i < 2; ++i) {
-        uint h = lane.row + 8 * i;
-        maximum[i] = scale * max(max(maxima[0][h], maxima[1][h]), max(maxima[2][h], maxima[3][h]));
-    }
-    for (uint e = 0; e < 16; ++e) {
-        uint i = (e / 4) % 2, k = offset + lane.c(e);
-        float w = tags[k] >= 2 ? fast::exp(fma(score[e], scale, -maximum[i])) : 0.0f;
-        half hi = half(w);
-        // Each 16-key block is already in the consuming tensor's lane order.
-        weights[(offset / 16 + e / 8) * 256 + id * 8 + e % 8] = half2(hi, half(w - float(hi)));
-        sum[i] += tags[k] == 1 || (tags[k] >= 2 && !isfinite(score[e])) ? NAN : w;
-    }
-    for (uint i = 0; i < 2; ++i) {
-        sum[i] += simd_shuffle_xor(sum[i], 1);
-        sum[i] += simd_shuffle_xor(sum[i], 8);
-        if (!lane.col) sums[sg][lane.row + 8 * i] = sum[i];
+    if (scoring) {
+        float sum[2] = {};
+        for (uint i = 0; i < 2; ++i) {
+            uint h = lane.row + 8 * i;
+            maximum[i] = scale * max(max(maxima[0][h], maxima[1][h]),
+                                     max(maxima[2][h], maxima[3][h]));
+        }
+        for (uint e = 0; e < 16; ++e) {
+            uint i = (e / 4) % 2, k = offset + lane.c(e);
+            float w = tags[k] >= 2 ? fast::exp(fma(score[e], scale, -maximum[i])) : 0.0f;
+            half hi = half(w);
+            // Each 16-key block is already in the consuming tensor's lane order.
+            weights[(offset / 16 + e / 8) * 256 + id * 8 + e % 8] = half2(hi, half(w - float(hi)));
+            sum[i] += tags[k] == 1 || (tags[k] >= 2 && !isfinite(score[e])) ? NAN : w;
+        }
+        for (uint i = 0; i < 2; ++i) {
+            sum[i] += simd_shuffle_xor(sum[i], 1);
+            sum[i] += simd_shuffle_xor(sum[i], 8);
+            if (!lane.col) sums[sg][lane.row + 8 * i] = sum[i];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!sg && !lane.col) {
@@ -225,52 +234,36 @@ kernel void ds41_split(
             scratch[base + 513] = sums[0][h] + sums[1][h] + sums[2][h] + sums[3][h];
         }
     }
-    // Share one key walk and probability load across two independent
-    // columns of tiles. Keep the high then residual product order in each.
+    // One 32-column tile per SIMD group, so the sixteen tiles of a split
+    // finish together. Keep the high then residual product order in each.
     constexpr auto pv = matmul2d_descriptor(16, 32, 16, false, false, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<pv, execution_simdgroup> op;
     auto high = op.get_left_input_cooperative_tensor<half, bfloat, float>();
     auto low = op.get_left_input_cooperative_tensor<half, bfloat, float>();
     auto b = op.get_right_input_cooperative_tensor<half, bfloat, float>();
-    for (uint col = sg * 128; col < (sg + 1) * 128; col += 64) {
-        // Keep initialization and stores separate per tile. Interleaving
-        // both accumulators costs throughput on the M5 Ultra.
-        auto left = op.get_destination_cooperative_tensor<
-            remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
-        for (uint e = 0; e < 16; ++e) left[e] = 0.0f;
-        auto right = op.get_destination_cooperative_tensor<
-            remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
-        for (uint e = 0; e < 16; ++e) right[e] = 0.0f;
-        for (uint k = 0; k < count; k += 16) {
-            auto lo = key(cache, block, tags[k + lane.row], donor);
-            auto hi = key(cache, block, tags[k + lane.row + 8], donor);
-            for (uint e = 0; e < 8; ++e) {
-                half2 w = weights[k * 16 + id * 8 + e];
-                high[e] = w.x;
-                low[e] = w.y;
-            }
-            for (uint e = 0; e < 16; ++e) {
-                auto v = (e & 4) ? hi : lo;
-                b[e] = v ? v[col + lane.c(e)] : bfloat(0);
-            }
-            op.run(high, b, left);
-            op.run(low, b, left);
-            for (uint e = 0; e < 16; ++e) {
-                auto v = (e & 4) ? hi : lo;
-                b[e] = v ? v[col + 32 + lane.c(e)] : bfloat(0);
-            }
-            op.run(high, b, right);
-            op.run(low, b, right);
+    const uint col = sg * 32;
+    auto tile = op.get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(high)>, remove_addrspace_t<decltype(b)>, float>();
+    for (uint e = 0; e < 16; ++e) tile[e] = 0.0f;
+    for (uint k = 0; k < count; k += 16) {
+        auto lo = key(cache, block, tags[k + lane.row], donor);
+        auto hi = key(cache, block, tags[k + lane.row + 8], donor);
+        for (uint e = 0; e < 8; ++e) {
+            half2 w = weights[k * 16 + id * 8 + e];
+            high[e] = w.x;
+            low[e] = w.y;
         }
         for (uint e = 0; e < 16; ++e) {
-            uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
-            scratch[base + col + lane.c(e)] = left[e];
+            auto v = (e & 4) ? hi : lo;
+            b[e] = v ? v[col + lane.c(e)] : bfloat(0);
         }
-        for (uint e = 0; e < 16; ++e) {
-            uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
-            scratch[base + col + 32 + lane.c(e)] = right[e];
-        }
+        op.run(high, b, tile);
+        op.run(low, b, tile);
+    }
+    for (uint e = 0; e < 16; ++e) {
+        uint base = ((head + lane.r(e)) * 8 + group.z) * 514;
+        scratch[base + col + lane.c(e)] = tile[e];
     }
 }
 
