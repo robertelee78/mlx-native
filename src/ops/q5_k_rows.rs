@@ -47,6 +47,7 @@ struct Args {
     x_group: i32,
     o_row: i32,
     o_group: i32,
+    round: i32,
 }
 
 /// Kernel, weight rows per threadgroup and input rows per threadgroup. Fewer
@@ -65,6 +66,7 @@ pub(crate) fn plan(k: usize, m: usize) -> Option<(&'static str, usize, usize)> {
 
 /// `groups` matrices `[n, k]`, one behind the other in `weight`, each times its
 /// own `k` values of every input row: `[m, groups * k]` to `[m, groups * n]`.
+/// `round_bf16` gives the results the values a BF16 output would hold.
 /// Order prior writes of the input before calling.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_q5_k_rows(
@@ -75,6 +77,7 @@ pub fn dispatch_q5_k_rows(
     weight: &MlxBuffer,
     output: &MlxBuffer,
     [m, groups, n, k]: [usize; 4],
+    round_bf16: bool,
 ) -> Result<()> {
     let error = |what: &str| MlxError::InvalidArgument(format!("q5_k_rows: {what}"));
     if input.dtype() != DType::F32 || output.dtype() != DType::F32 || weight.dtype() != DType::U8 {
@@ -105,6 +108,7 @@ pub fn dispatch_q5_k_rows(
         x_group: k as i32,
         o_row: (groups * n) as i32,
         o_group: n as i32,
+        round: i32::from(round_bf16),
     };
     let pipeline = registry.get_pipeline(name, device.metal_device())?.clone();
     encoder.dispatch_tracked_threadgroups_with_args(

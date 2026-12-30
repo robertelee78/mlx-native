@@ -14,7 +14,7 @@ struct Q5Block { half d; half dmin; uchar scales[12]; uchar qh[32]; uchar qs[128
 static_assert(sizeof(Q5Block) == 176, "wrong q5_K block size");
 
 // Strides in values. `groups` matrices of n rows lie one behind the other.
-struct Q5RowsArgs { int k, n, m, groups, x_row, x_group, o_row, o_group; };
+struct Q5RowsArgs { int k, n, m, groups, x_row, x_group, o_row, o_group, round; };
 
 static inline float4 q5_step(float4 w, float4 x, float4 sum) {
 #pragma clang fp contract(off)
@@ -107,7 +107,8 @@ kernel void q5_rows(device const uchar *weights [[buffer(0)]],
         v = q5_add(v, simd_shuffle_down(v, 2));
         v = q5_add(v, simd_shuffle_down(v, 1));
         if (lane == 0 && row < p.n && x0 + r < p.m) {
-            out[long(group) * p.o_group + long(x0 + r) * p.o_row + row] = v;
+            out[long(group) * p.o_group + long(x0 + r) * p.o_row + row] =
+                p.round ? static_cast<float>(static_cast<bfloat>(v)) : v;
         }
     }
 }

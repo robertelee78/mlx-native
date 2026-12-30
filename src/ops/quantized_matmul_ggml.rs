@@ -953,6 +953,7 @@ pub fn quantized_matmul_ggml_with_policy(
             weight,
             output,
             [params.m as usize, 1, params.n as usize, params.k as usize],
+            false,
         ),
         DenseAutoPlan::Q4kWidthMn => {
             debug_assert!(params.k % QK4_K == 0);
