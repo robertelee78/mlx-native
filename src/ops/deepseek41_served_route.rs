@@ -5,6 +5,7 @@
 //! invalid word after draining. Writable arguments must be disjoint from all
 //! other arguments, including across separately mapped views.
 
+use super::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS;
 use metal::{ComputePipelineState, MTLSize};
 
 use super::deepseek41::{validate, DeepSeek41Shape};
@@ -93,11 +94,45 @@ pub fn dispatch_deepseek41_served_gate(
     shape: DeepSeek41Shape,
     rows: usize,
 ) -> Result<()> {
+    let decode = rows <= 6;
+    gate(encoder, registry, device, x, gate_weight, logits, shape, rows, decode)
+}
+
+/// [`dispatch_deepseek41_served_gate`] for up to 12 rows of several agents.
+/// Each gets the logits that it would get alone.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_served_joint_gate(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    gate_weight: &MlxBuffer,
+    logits: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+) -> Result<()> {
+    if rows > DEEPSEEK41_SERVED_JOINT_ROWS {
+        return Err(error("joint gate requires 1..=12 rows"));
+    }
+    gate(encoder, registry, device, x, gate_weight, logits, shape, rows, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    x: &MlxBuffer,
+    gate_weight: &MlxBuffer,
+    logits: &MlxBuffer,
+    shape: DeepSeek41Shape,
+    rows: usize,
+    decode: bool,
+) -> Result<()> {
     if !(1..=16).contains(&rows) {
         return Err(error("short gate requires 1..=16 rows"));
     }
-    let decode =
-        matches!(shape, DeepSeek41Shape::Main) && rows <= 6 && gate_weight.dtype() == DType::BF16;
+    let decode = decode && matches!(shape, DeepSeek41Shape::Main) && gate_weight.dtype() == DType::BF16;
     let name = match gate_weight.dtype() {
         DType::F32 => GATE_F32,
         DType::BF16 if decode => DECODE_GATE,

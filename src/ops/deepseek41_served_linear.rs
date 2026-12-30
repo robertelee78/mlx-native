@@ -4,6 +4,7 @@ use metal::MTLSize;
 
 use super::deepseek41::validate;
 use super::deepseek41_served_hc::ServedHcExpand;
+use super::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS as JOINT_ROWS;
 use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -61,6 +62,10 @@ const ENGRAM: [&str; 6] = [
     "deepseek41_served_linear_engram_five",
     "deepseek41_served_linear_engram_six",
 ];
+const INPUT_JOINT: &str = "deepseek41_served_linear_input_mx_joint";
+const QUERY_JOINT: &str = "deepseek41_served_linear_query_mx_joint";
+const OUTPUT_MID_JOINT: &str = "deepseek41_served_linear_output_mid_joint";
+const ENGRAM_JOINT: &str = "deepseek41_served_linear_engram_joint";
 const OUTPUT_EXPAND: &str = "deepseek41_served_linear_output_mx_one_expand";
 const PAIR: [&str; 6] = [
     "deepseek41_served_linear_pair_one",
@@ -113,6 +118,10 @@ pub fn register(registry: &mut KernelRegistry) {
         QUERY_ONE,
         OUTPUT_ONE,
         OUTPUT_MID_TWO,
+        INPUT_JOINT,
+        QUERY_JOINT,
+        OUTPUT_MID_JOINT,
+        ENGRAM_JOINT,
         OUTPUT_EXPAND,
         HEADS_ONE,
         EARLY_LATENT,
@@ -264,9 +273,12 @@ impl DeepSeek41DecodeWeights {
 
     /// Same arithmetic and ordering as the corresponding BF16 linear or
     /// grouped projection. Grouped O-A consumes all 64 heads per row.
-    /// Engram KV accepts one row, or up to six on M5 Ultra.
-    /// For 2 or 4–6 rows on M5 Ultra, packed grouped O-A may write its rounded
+    /// Engram KV accepts one row, or up to six on M5 Ultra. There all these
+    /// weights also take up to [`JOINT_ROWS`] rows.
+    /// For 2 or 4–12 rows on M5 Ultra, packed grouped O-A may write its rounded
     /// output directly to BF16 and packed O-B may read that BF16 matrix.
+    /// Finite inputs must not exceed 2^122 in magnitude: the products of a
+    /// block are summed before its scale is applied.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
@@ -384,9 +396,14 @@ fn project(
         return Err(error("expected rank-two input and weight"));
     };
     let wide_control = matches!(mode, Control(true)) && (7..=15).contains(&rows);
-    if !wide_control && !(1..=6).contains(&rows) {
+    // The verified rows of several agents, on an M5 Ultra or Max.
+    let joint = matches!(mode, Decode)
+        && (7..=JOINT_ROWS).contains(&rows)
+        && expansion.is_none()
+        && crate::tuned_m5(&device.metal_device().name());
+    if !wide_control && !joint && !(1..=6).contains(&rows) {
         return Err(error(
-            "expected 1..=6 rows or up to 15 for rounded controls",
+            "expected 1..=6 rows, 12 for packed weights or 15 for rounded controls",
         ));
     }
     let fixed_verify = matches!(mode, Decode)
@@ -407,11 +424,15 @@ fn project(
         };
         (fixed(one, general, verify), columns, 128)
     };
-    let mid = fixed_verify
-        && matches!(rows, 2 | 4..=6)
+    let mid = (joint || (fixed_verify && matches!(rows, 2 | 4..=6)))
         && (k, n) == (8192, 5120)
         && x.dtype() == DType::BF16;
     let (name, columns, threads) = match (mode, k, n) {
+        (Decode, 1280, 32768) if joint => (QUERY_JOINT, 4, rows.div_ceil(4) as u64 * 64),
+        (Decode, 8192, 5120) if joint && mid => (OUTPUT_MID_JOINT, 2, rows.div_ceil(4) as u64 * 64),
+        (Decode, 5120, 1280 | 512) if joint => (INPUT_JOINT, 1, 640),
+        (Decode, 6144, 25600) if joint => (ENGRAM_JOINT, 2, 64),
+        _ if joint => return Err(error("unsupported projection of joint rows")),
         (Decode, 1280, 32768) => stripe(QUERY_ONE, QUERY_MX, &QUERY_VERIFY, 8),
         (Decode, 8192, 5120) if mid && rows == 2 => (OUTPUT_MID_TWO, 2, 64),
         (Decode, 8192, 5120) if mid => (OUTPUT_MID[rows - 4], if rows == 6 { 2 } else { 4 }, 128),
@@ -472,7 +493,13 @@ fn project(
         (2, KernelArg::Buffer(w)),
         (3, KernelArg::Buffer(out)),
     ];
-    let grid = MTLSize::new((n / columns) as u64, tiles as u64, 1);
+    let grid = if name == INPUT_JOINT || name == ENGRAM_JOINT {
+        // Columns last: groups of the same columns are neighbours.
+        let part = if name == INPUT_JOINT { 6 } else { 3 };
+        MTLSize::new(rows.div_ceil(part) as u64, (n / columns) as u64, 1)
+    } else {
+        MTLSize::new((n / columns) as u64, tiles as u64, 1)
+    };
     let group = MTLSize::new(threads, 1, 1);
     if let Some(hc) = expansion {
         let [a, b, c, d] = args;

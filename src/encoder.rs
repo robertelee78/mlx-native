@@ -1672,6 +1672,11 @@ impl CommandEncoder {
         self.live_fenced = true;
     }
 
+    /// Whether a barrier already follows everything encoded so far.
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.live_fenced
+    }
+
     /// A native op can finish with its own fence, outside GraphSession's
     /// conflict tracker. Preserve every explicit barrier and captured node.
     #[inline]

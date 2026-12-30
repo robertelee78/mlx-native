@@ -20,6 +20,15 @@ inline float4 unpack(uint code, uchar scale) {
     return float4(v) * as_type<float>((uint(scale) + 8u) << 23);
 }
 
+// The same codes without their scale, two at a time as halves. A sum of
+// products may be scaled once at its end: that is a power of two.
+inline float4 codes4(uint code) {
+    const half2 even = as_type<half2>(((code & 0x007f007fu) << 7) | ((code & 0x00800080u) << 8));
+    const half2 odd = as_type<half2>(((code >> 1) & 0x3f803f80u) | (code & 0x80008000u));
+    return float4(even.x, odd.x, even.y, odd.y);
+}
+inline float scale4(uint exponent) { return as_type<float>((exponent + 8u) << 23); }
+
 template<uint R, typename W>
 inline void vector_head(device const packed_float4 *x, device const W *w,
                         device const uchar *scales, uint stride, uint lane, threadgroup float *part) {
@@ -80,13 +89,14 @@ inline void verify(device const packed_float4 *input, device const uint4 *bank,
             for (uint c = 0; c < step; ++c) {
                 float4 weights[4];
                 #pragma unroll
-                for (uint i = 0; i < 4; ++i) weights[i] = unpack(codes[c][i], uchar(exponents[c]));
+                for (uint i = 0; i < 4; ++i) weights[i] = codes4(codes[c][i]);
                 #pragma unroll
                 for (uint d = 0; d < stripe; ++d) {
                     if (base + d >= R) continue;
                     float v = dot(inputs[d][0], weights[0]);
                     for (uint i = 1; i < 4; ++i) v += dot(inputs[d][i], weights[i]);
-                    const float sum = simd_sum(v);
+                    // Both halves of a lane's sixteen values share one scale.
+                    const float sum = simd_sum(v * scale4(exponents[c]));
                     const uint at = (base + d) * 8 + start + c;
                     if (lane == at % 32) parts[sg * count + at] = sum;
                 }
@@ -190,6 +200,31 @@ kernel void ds41_projection_verify(
         case 4: ds41_oa::verify<4>(x, w, out, tile, lane, sg, parts); break;
         case 5: ds41_oa::verify<5>(x, w, out, tile, lane, sg, parts); break;
         case 6: ds41_oa::verify<6>(x, w, out, tile, lane, sg, parts); break;
+    }
+}
+
+// Up to twelve rows: two neighbouring groups divide the rows of a tile, so
+// that the memory delivers its weights once.
+kernel void deepseek41_served_projection_mx_mid_joint(
+    constant ds41_oa::Params &p [[buffer(0)]],
+    device const packed_float4 *x [[buffer(1)]],
+    device const uint4 *w [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float parts[8 * 6 * 8];
+    const uint first = tile.x % 2 * 6;
+    tile.x /= 2;
+    x += first * ds41_oa::row;
+    out += first * 8192;
+    switch (min(6u, p.rows - first)) {
+        case 1: ds41_oa::verify<1>(x, w, out, tile, lane, sg, parts); break;
+        case 2: ds41_oa::verify<2>(x, w, out, tile, lane, sg, parts); break;
+        case 3: ds41_oa::verify<3>(x, w, out, tile, lane, sg, parts); break;
+        case 4: ds41_oa::verify<4>(x, w, out, tile, lane, sg, parts); break;
+        case 5: ds41_oa::verify<5>(x, w, out, tile, lane, sg, parts); break;
+        default: ds41_oa::verify<6>(x, w, out, tile, lane, sg, parts); break;
     }
 }
 
