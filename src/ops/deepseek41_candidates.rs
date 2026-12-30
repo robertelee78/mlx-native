@@ -500,6 +500,27 @@ pub fn dispatch_deepseek41_masked_topk_into(
     column_offset: usize,
     layout: DeepSeek41CandidateLayout,
 ) -> Result<()> {
+    dispatch_deepseek41_masked_topk_into_open(
+        encoder, registry, device, scores, candidates, output, row_stride, column_offset, layout,
+    )?;
+    encoder.memory_barrier();
+    Ok(())
+}
+
+/// Like [`dispatch_deepseek41_masked_topk_into`], without its final barrier.
+/// Only independent work may follow until the caller orders the output.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_deepseek41_masked_topk_into_open(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    scores: &MlxBuffer,
+    candidates: &MlxBuffer,
+    output: &MlxBuffer,
+    row_stride: usize,
+    column_offset: usize,
+    layout: DeepSeek41CandidateLayout,
+) -> Result<()> {
     if row_stride > u32::MAX as usize
         || column_offset
             .checked_add(DEEPSEEK41_INDEXER_TOP_K)
@@ -519,9 +540,7 @@ pub fn dispatch_deepseek41_masked_topk_into(
     }
     encode_masked(
         encoder, registry, device, scores, candidates, output, row_stride, column_offset, layout, false,
-    )?;
-    encoder.memory_barrier();
-    Ok(())
+    )
 }
 
 /// Both callers validate the logical and physical ranges (including the
