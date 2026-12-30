@@ -122,7 +122,7 @@ fn width_and_dense_mm_policy_knobs_bind_production_dispatch() {
     assert!(
         q5_canonical
             .iter()
-            .all(|label| label.contains("mul_mv_ext_q5_K") && label.contains("601:i8")),
+            .all(|label| label.contains("kernel_mul_mv_q5_K_rows")),
         "{q5_canonical:?}"
     );
 

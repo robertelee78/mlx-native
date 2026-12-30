@@ -228,7 +228,7 @@ fn trace_binds_actual_dense_routes_and_drains_failures() {
     assert_eq!(q5_canonical.dispatches.len(), 1);
     assert_eq!(
         q5_canonical.dispatches[0].pipeline.kernel_name,
-        "kernel_mul_mv_ext_q5_K_f32_r1_4"
+        "kernel_mul_mv_q5_K_rows4_g4"
     );
 
     let short_weight = device

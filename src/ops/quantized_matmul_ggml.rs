@@ -938,34 +938,22 @@ pub fn quantized_matmul_ggml_with_policy(
     // types now have a real mm path; the mm_supported guard is a
     // compatibility no-op kept for future "type not yet ported" cases.
     // Narrow continuous batches use one of two independently qualified
-    // weight-amortizing routes. Q5_K widths 1..=8 use the default-on canonical
-    // Q4x4 path, whose fixed lane partition is bit-identical to its independent
-    // r1=1 authority. Other admitted codecs may opt into the generic
+    // weight-amortizing routes. Q5_K widths 1..=8 use `q5_k_rows` by default,
+    // where a row has the same bits at every width. Other admitted codecs may opt into the generic
     // `mul_mv_ext` path at widths 2..=8; that path is not generally
     // bit-identical and therefore remains diagnostic/default-off. Q4_K and
     // Q6_K retain their default-on exact multi-column routes. Every route is
     // selected only after the canonical validation above.
     match plan_dense_auto_route(params.ggml_type, params.m, params.k, routing) {
-        DenseAutoPlan::Q5kCanonicalQ4x4 => {
-            debug_assert_eq!(params.ggml_type, GgmlType::Q5_K);
-            debug_assert!(params.k % QK5_K == 0);
-            let ext_params = crate::ops::mul_mv_ext::MulMvExtParams {
-                m: params.m,
-                n: params.n,
-                k: params.k,
-                batch: 1,
-                ggml_type: params.ggml_type,
-            };
-            crate::ops::mul_mv_ext::mul_mv_ext_dispatch(
-                encoder,
-                registry,
-                device,
-                weight,
-                input,
-                output,
-                &ext_params,
-            )
-        }
+        DenseAutoPlan::Q5kCanonicalQ4x4 => crate::ops::q5_k_rows::dispatch_q5_k_rows(
+            encoder,
+            registry,
+            device,
+            input,
+            weight,
+            output,
+            [params.m as usize, 1, params.n as usize, params.k as usize],
+        ),
         DenseAutoPlan::Q4kWidthMn => {
             debug_assert!(params.k % QK4_K == 0);
             if std::env::var("HF2Q_DECODE_MVN_TRACE").is_ok() {

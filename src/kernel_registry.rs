@@ -163,7 +163,7 @@ fn requires_precise_fp32_math(name: &str) -> bool {
 /// on the runtime-source path (`MLX_PRECOMPILED_METALLIB=0`) a registry that
 /// skipped the op's `register` call failed with `KernelNotFound`. Kernels a
 /// function registers that the constructor already carries are unaffected.
-const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 63] = [
+const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 64] = [
     crate::ops::activation_precision::register,
     crate::ops::add_bias_row_2d::register,
     crate::ops::bilinear_resize_2d::register,
@@ -176,6 +176,7 @@ const REGISTRATION_FALLBACKS: [fn(&mut KernelRegistry); 63] = [
     crate::ops::deepseek41_head::register,
     crate::ops::deepseek41_prefill::register,
     crate::ops::deepseek41_restore::register,
+    crate::ops::q5_k_rows::register,
     crate::ops::deepseek41_served_hc::register,
     crate::ops::glp_projection::register,
     crate::ops::deepseek41_served_dense::register,
@@ -611,8 +612,7 @@ impl KernelRegistry {
         sources.insert("kernel_mul_mv_ext_iq4_nl_f32_r1_4".into(), mul_mv_ext_src);
         sources.insert("kernel_mul_mv_ext_iq4_nl_f32_r1_5".into(), mul_mv_ext_src);
         // Q4_0 / Q5_0 / Q8_0 / Q4_K / Q5_K / Q6_K mv_ext.
-        // 6 types × 4 shared widths plus Q5_K r1=1 = 25 instantiations.
-        sources.insert("kernel_mul_mv_ext_q5_K_f32_r1_1".into(), mul_mv_ext_src);
+        // 6 types × 4 widths = 24 instantiations.
         for r1 in [2, 3, 4, 5].iter() {
             for ty in ["q4_0", "q5_0", "q8_0", "q4_K", "q5_K", "q6_K"].iter() {
                 let name = format!("kernel_mul_mv_ext_{ty}_f32_r1_{r1}");

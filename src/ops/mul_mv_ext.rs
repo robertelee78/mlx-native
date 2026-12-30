@@ -123,7 +123,6 @@ fn pick_r1ptg(m: u32) -> Result<i32> {
 /// Q5_K provides r1∈{1,2,3,4,5}; the other codecs provide r1∈{2,3,4,5}.
 fn kernel_name(ggml_type: GgmlType, r1ptg: i32) -> Result<&'static str> {
     Ok(match (ggml_type, r1ptg) {
-        (GgmlType::Q5_K, 1) => "kernel_mul_mv_ext_q5_K_f32_r1_1",
         (GgmlType::Q5_1, 2) => "kernel_mul_mv_ext_q5_1_f32_r1_2",
         (GgmlType::Q5_1, 3) => "kernel_mul_mv_ext_q5_1_f32_r1_3",
         (GgmlType::Q5_1, 4) => "kernel_mul_mv_ext_q5_1_f32_r1_4",
@@ -158,7 +157,7 @@ fn kernel_name(ggml_type: GgmlType, r1ptg: i32) -> Result<&'static str> {
         (GgmlType::Q6_K, 5) => "kernel_mul_mv_ext_q6_K_f32_r1_5",
         (other_type, other_r1) => {
             return Err(MlxError::InvalidArgument(format!(
-                "mul_mv_ext: no kernel for type {other_type:?} × r1ptg {other_r1} (Q5_K supports r1=1..=5; other codecs support r1=2..=5)"
+                "mul_mv_ext: no kernel for type {other_type:?} × r1ptg {other_r1} (r1=2..=5)"
             )));
         }
     })

@@ -121,6 +121,7 @@ mod mul_mv_mma;
 pub mod ordered_math;
 pub mod ordered_mm;
 pub mod q_gate_deinterleave;
+pub mod q5_k_rows;
 pub mod qkv_split;
 pub mod quantized_matmul;
 pub mod quantized_matmul_ggml;

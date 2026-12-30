@@ -272,22 +272,15 @@ fn validate_dense_dispatches(
                     "canonical Q5_K q4x4 route selected for a different codec".into(),
                 ));
             }
-            let r1 = match m {
-                1..=5 => m,
-                6 => 3,
-                7 | 8 => 4,
-                _ => {
-                    return Err(MlxError::InvalidArgument(
-                        "canonical Q5_K q4x4 trace requires M in 1..=8".into(),
-                    ))
-                }
-            };
-            let kernel = format!("kernel_mul_mv_ext_q5_K_f32_r1_{r1}");
+            let (kernel, align, r1) = crate::ops::q5_k_rows::plan(k as usize, m as usize)
+                .ok_or_else(|| {
+                    MlxError::InvalidArgument("the Q5_K trace takes 1 to 8 rows".into())
+                })?;
             require_dispatch(
                 dispatch,
-                &kernel,
-                &format!("{kernel}|600:i2|601:i8"),
-                [div_ceil_u64(n, 8), div_ceil_u64(m, u64::from(r1)), 1],
+                kernel,
+                kernel,
+                [div_ceil_u64(n, align as u64), div_ceil_u64(m, r1 as u64), 1],
                 [32, 2, 1],
                 &[],
             )?;
