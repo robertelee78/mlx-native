@@ -48,6 +48,13 @@ const COMPACT_DOWN_STRIPES: [&str; 5] = [
     "deepseek41_served_dense_decode_down_mx_compact_six",
 ];
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
+const COMPACT_DOWN_EXPAND: [&str; 5] = [
+    "deepseek41_served_dense_decode_down_mx_compact_two_expand",
+    "deepseek41_served_dense_decode_down_mx_compact_three_expand",
+    "deepseek41_served_dense_decode_down_mx_compact_four_expand",
+    "deepseek41_served_dense_decode_down_mx_compact_five_expand",
+    "deepseek41_served_dense_decode_down_mx_compact_six_expand",
+];
 
 // The kernels load whole words. GGUF aligns every tensor to at least eight bytes.
 fn bank(w: &MlxBuffer, experts: usize, n: usize, width: usize) -> Result<(usize, usize)> {
@@ -92,6 +99,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
     .into_iter()
     .chain(COMPACT_GATE_BY_ROWS)
     .chain(COMPACT_DOWN_STRIPES)
+    .chain(COMPACT_DOWN_EXPAND)
     {
         registry.register_source(name, source);
     }
@@ -495,8 +503,9 @@ pub fn dispatch_deepseek41_served_decode_experts<'a>(
 }
 
 /// As [`dispatch_deepseek41_served_decode_experts`], optionally expanding
-/// the rounded update in the same dispatch. Expansion requires one compact
-/// row. A fault sets the sticky flag and contributes a zero update.
+/// the rounded update in the same dispatch. Expansion requires compact rows:
+/// one, or two to six on M5 Ultra. A fault sets the sticky flag and
+/// contributes a zero update.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_deepseek41_served_decode_with_hc<'a>(
     encoder: &mut CommandEncoder,
@@ -637,10 +646,10 @@ fn decode(
         }
     }
     let (down_kernel, ranges) = if let Some(hc) = expansion {
-        if m != 1 || !compact {
-            return Err(error("HC expansion requires one compact row"));
+        if !compact || (m > 1 && !compact_ultra) {
+            return Err(error("HC expansion requires compact rows"));
         }
-        (DECODE_DOWN_EXPAND, Some(hc.ranges(h, &inputs, &writes)?))
+        (DECODE_DOWN_EXPAND, Some(hc.ranges(m, h, &inputs, &writes)?))
     } else {
         (down_kernel, None)
     };
@@ -655,13 +664,18 @@ fn decode(
     if compact_ultra && m > 1 {
         let stripes = if m % 2 == 0 { 2 } else { 1 };
         let rows = m / stripes;
-        let name = COMPACT_DOWN_STRIPES[m - 2];
+        let name = match expansion {
+            Some(_) => COMPACT_DOWN_EXPAND[m - 2],
+            None => COMPACT_DOWN_STRIPES[m - 2],
+        };
         let cols = if m >= 4 { 8 } else { 4 };
         let threads = (6 * rows + cols / 4) as u64 * 32;
         let p = registry.get_pipeline(name, metal)?;
         if p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= threads {
             let grid = MTLSize::new((h / cols * stripes) as u64, 1, 1);
             schedule = Some((name, grid, threads));
+        } else if expansion.is_some() {
+            return Err(error("unsupported SIMD geometry"));
         }
     }
     let (down_kernel, grid, threads) = if let Some(schedule) = schedule {

@@ -546,16 +546,17 @@ type Span = (usize, usize);
 impl ServedHcExpand<'_> {
     pub(crate) fn ranges(
         self,
+        rows: usize,
         hidden: usize,
         inputs: &[Span],
         outputs: &[Span],
     ) -> Result<[Span; 4]> {
         use super::deepseek41::validate;
         let ranges = [
-            validate(self.residual, DType::F32, &[1, 4, hidden], false)?,
-            validate(self.post, DType::F32, &[1, 4], false)?,
-            validate(self.comb, DType::F32, &[1, 4, 4], false)?,
-            validate(self.stream, DType::F32, &[1, 4, hidden], true)?,
+            validate(self.residual, DType::F32, &[rows, 4, hidden], false)?,
+            validate(self.post, DType::F32, &[rows, 4], false)?,
+            validate(self.comb, DType::F32, &[rows, 4, 4], false)?,
+            validate(self.stream, DType::F32, &[rows, 4, hidden], true)?,
         ];
         for (i, &(a, b)) in ranges.iter().enumerate() {
             if inputs

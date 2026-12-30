@@ -219,9 +219,10 @@ fn check_combined_decode(dtype: DType, storage: DType) {
                 shape,
             )?;
             enc.commit_and_wait().unwrap();
-            if storage == DType::BF16 && m == 1 {
+            let fuses = m == 1 || d.name() == "Apple M5 Ultra";
+            if storage == DType::BF16 && fuses {
                 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_with_hc;
-                let fused_a = upload_as(storage, vec![1, 7, n], &vec![f32::NAN; 7 * n]);
+                let fused_a = upload_as(storage, vec![m, 7, n], &vec![f32::NAN; m * 7 * n]);
                 expand::check(&d, &mut reg, &y, |encoder, reg, raw, hc| {
                     dispatch_deepseek41_served_decode_with_hc(
                         encoder, reg, &d, x, &ids, &scores, [&packed, &packed, &down], weights,
@@ -236,6 +237,8 @@ fn check_combined_decode(dtype: DType, storage: DType) {
                     fault.as_logical_slice::<u32>().unwrap(),
                     fused_fault.as_logical_slice::<u32>().unwrap()
                 );
+            }
+            if storage == DType::BF16 && m == 1 {
                 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::dispatch_deepseek41_served_decode_split;
                 let SharedWeights::Packed(codes) = weights else { unreachable!() };
                 let split_a = upload_as(storage, vec![1, 7, n], &vec![f32::NAN; 7 * n]);
