@@ -97,6 +97,14 @@ fn joint_rows_match_single_rows() {
             } else {
                 x.as_mut_slice::<f32>().unwrap().iter_mut().for_each(|v| *v = bf16::from_f32(random.unit()).to_f32());
             }
+            // Rows of tiny values: products may be lost, but the same ones.
+            for r in (1..m).step_by(3) {
+                let tiny = |i: usize| f32::from_bits(0x0081_0000 + ((i % 9) << 23) as u32);
+                match from {
+                    DType::BF16 => x.as_mut_slice::<bf16>().unwrap()[r * k..][..*k].iter_mut().enumerate().for_each(|(i, v)| *v = bf16::from_f32(tiny(i))),
+                    _ => x.as_mut_slice::<f32>().unwrap()[r * k..][..*k].iter_mut().enumerate().for_each(|(i, v)| *v = tiny(i)),
+                }
+            }
             let (joint, alone) = (empty(&d, *to, &[m, *columns]), empty(&d, *to, &[m, *columns]));
             let mut enc = d.command_encoder().unwrap();
             w.dispatch(&mut enc, &mut reg, &d, &x, &joint).unwrap();
@@ -107,6 +115,24 @@ fn joint_rows_match_single_rows() {
             }
             enc.commit_and_wait().unwrap();
             same(name, m, &joint, &alone);
+            // One row reads and writes F32. Rounded, it has the same bits.
+            for r in 0..m {
+                let (mut one, y) = (empty(&d, DType::F32, &[1, *k]), empty(&d, DType::F32, &[1, *columns]));
+                let wide = one.as_mut_slice::<f32>().unwrap();
+                match from {
+                    DType::BF16 => wide.iter_mut().zip(&x.as_slice::<bf16>().unwrap()[r * k..]).for_each(|(v, x)| *v = x.to_f32()),
+                    _ => wide.copy_from_slice(&x.as_slice::<f32>().unwrap()[r * k..][..*k]),
+                }
+                let mut enc = d.command_encoder().unwrap();
+                w.dispatch(&mut enc, &mut reg, &d, &one, &y).unwrap();
+                enc.commit_and_wait().unwrap();
+                let y = y.as_slice::<f32>().unwrap();
+                let equal = match to {
+                    DType::BF16 => joint.as_slice::<bf16>().unwrap()[r * columns..].iter().zip(y).all(|(a, b)| a.to_bits() == bf16::from_f32(*b).to_bits()),
+                    _ => joint.as_slice::<f32>().unwrap()[r * columns..].iter().zip(y).all(|(a, b)| bf16::from_f32(*a).to_bits() == bf16::from_f32(*b).to_bits()),
+                };
+                assert!(equal, "{name}: row {r} of {m} against one row");
+            }
         }
         let mut x = empty(&d, DType::BF16, &[m, h]);
         x.as_mut_slice::<bf16>().unwrap().iter_mut().for_each(|v| *v = bf16::from_f32(random.unit()));
@@ -114,7 +140,13 @@ fn joint_rows_match_single_rows() {
         // Neighbours share about half of their experts.
         for (i, id) in ids.as_mut_slice::<u32>().unwrap().iter_mut().enumerate() {
             let (r, k) = (i / 6, i % 6);
-            *id = (k * 50 + if (r + k) % 2 == 0 { 0 } else { r }) as u32;
+            // All rows share one, others two in three, and one row repeats two.
+            *id = match (r, k) {
+                (_, 0) => 7,
+                (1, 5) => 100,
+                (_, 2) => 100,
+                _ => (k * 50 + if (r + k) % 2 == 0 { 0 } else { r }) as u32,
+            };
         }
         let mut scores = empty(&d, DType::F32, &[m * 6]);
         scores.as_mut_slice::<f32>().unwrap().iter_mut().for_each(|v| *v = random.unit().abs());

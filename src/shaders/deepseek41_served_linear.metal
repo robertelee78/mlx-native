@@ -574,8 +574,9 @@ kernel void ds41_verify_query(
         float4 weights[4];
         #pragma unroll
         for (uint j = 0; j < 4; ++j)
-            weights[j] = ds41_mx_unpack(as_type<uchar4>(words[j]), scale);
-        ds41_linear_accumulate<4, 1280>(latent + first * 320 + t * 4, weights, count, acc);
+            weights[j] = ds41_mx_codes(words[j]);
+        ds41_linear_accumulate<4, 1280>(latent + first * 320 + t * 4, weights, count, acc,
+                                        ds41_mx_scale(scale));
     }
     #pragma unroll
     for (uint r = 0; r < count; ++r) {
@@ -619,11 +620,11 @@ inline void ds41_project_rotated_query(
             #pragma unroll
             for (uint j = 0; j < 4; ++j) {
                 const float4 a = cache[t * 4 + j];
-                const float4 w = ds41_mx_unpack(as_type<uchar4>(words[j]), scale);
+                const float4 w = ds41_mx_codes(words[j]);
                 #pragma unroll
                 for (uint i = 0; i < 4; ++i) part = fma(a[i], w[i], part);
             }
-            acc += part;
+            acc = fma(part, ds41_mx_scale(scale), acc);
         }
         for (ushort i = 8; i; i >>= 1) acc += simd_shuffle_xor(acc, i);
         ds41_store_query_pair(acc, phases, query, col, lane);

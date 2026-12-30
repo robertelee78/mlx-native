@@ -357,10 +357,13 @@ struct SameExpert {
 inline SameExpert same_expert(device const uint *ids, uint slot, uint rows) {
     SameExpert same;
     same.count = 0;
-    const uint id = ids[slot];
-    for (uint i = 0; i < slot; ++i) if (ids[i] == id) return same;
+    const uint id = ids[slot], row = slot / 6 * 6;
+    // Only a rejected route repeats an expert in one row. Such a slot works
+    // for itself, so that no result stays unwritten.
+    for (uint i = row; i < slot; ++i)
+        if (ids[i] == id) { same.slots[same.count++] = slot; return same; }
+    for (uint i = 0; i < row; ++i) if (ids[i] == id) return same;
     same.slots[same.count++] = slot;
-    // A row never chooses an expert twice.
     for (uint r = slot / 6 + 1; r < rows; ++r)
         for (uint i = 6 * r; i < 6 * r + 6; ++i)
             if (ids[i] == id) { same.slots[same.count++] = i; break; }
@@ -418,12 +421,30 @@ inline void routed_chunk(uint count, device const uchar *left, device const ucha
     }
 }
 
-// Any number of rows, at most six from one read of a block.
-inline void routed_rows(uint count, device const uchar *left, device const uchar *right,
-                        thread device const bfloat *const *x, uint first, uint step, uint blocks,
-                        thread float *lo, thread float *hi) {
-    for (uint r = 0; r < count; r += 6)
-        routed_chunk(min(count - r, 6u), left, right, x + r, first, step, blocks, lo + r, hi + r);
+// Up to `Capacity` rows, all from one read of each block.
+template<uint Capacity>
+inline void routed_all(uint count, device const uchar *left, device const uchar *right,
+                       thread device const bfloat *const *x, uint first, uint step, uint blocks,
+                       thread float *lo, thread float *hi) {
+    if constexpr (Capacity > 6) {
+        if (count > 6) {
+            for (uint i = first; i < blocks; i += step) {
+                const RoutedBlock l = load_routed_block(left + i * 17);
+                const RoutedBlock r = load_routed_block(right + i * 17);
+                packed_pairs<6>(l, r, x, 32 * i, lo, hi);
+                switch (count) {
+                    case 7: packed_pairs<1>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
+                    case 8: packed_pairs<2>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
+                    case 9: packed_pairs<3>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
+                    case 10: packed_pairs<4>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
+                    case 11: packed_pairs<5>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
+                    default: packed_pairs<6>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
+                }
+            }
+            return;
+        }
+    }
+    routed_chunk(count, left, right, x, first, step, blocks, lo, hi);
 }
 
 // Shared weights are stored as exact power-of-two scaled F32. Each group
@@ -570,7 +591,7 @@ inline void ds41_same_gate(device const X *x, device const uint *ids, device con
     device const bfloat *inputs[Capacity];
     for (uint r = 0; r < same.count; ++r) inputs[r] = x + same.slots[r] / 6 * h;
     float g[Capacity] = {}, u[Capacity] = {};
-    routed_rows(same.count, gate + row, up + row, inputs, lane, 32, h / 32, g, u);
+    routed_all<Capacity>(same.count, gate + row, up + row, inputs, lane, 32, h / 32, g, u);
     for (uint r = 0; r < same.count; ++r) {
         const uint slot = same.slots[r];
         const float a = simd_sum(g[r]), b = simd_sum(u[r]);
@@ -681,8 +702,8 @@ inline void ds41_same_down(device const bfloat *x, device const uint *ids, devic
     device const bfloat *inputs[Capacity];
     for (uint r = 0; r < same.count; ++r) inputs[r] = x + (same.slots[r] + same.slots[r] / 6) * d;
     float lo[Capacity] = {}, hi[Capacity] = {};
-    routed_rows(same.count, down + row, down + row + 4 * (d / 32) * 17, inputs, lane / 4, 8, d / 32,
-                lo, hi);
+    routed_all<Capacity>(same.count, down + row, down + row + 4 * (d / 32) * 17, inputs, lane / 4, 8,
+                         d / 32, lo, hi);
     for (uint r = 0; r < same.count; ++r) {
         const uint sum = same.slots[r] + same.slots[r] / 6;
         const float a = ds41_down_fold(id >= experts ? NAN : lo[r]);

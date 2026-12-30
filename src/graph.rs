@@ -1041,6 +1041,7 @@ impl GraphExecutor {
             in_lane: None,
             group: Vec::new(),
             waits: false,
+            fenced: false,
         })
     }
 
@@ -1079,6 +1080,7 @@ impl GraphExecutor {
             in_lane: None,
             group: Vec::new(),
             waits: false,
+            fenced: false,
         })
     }
 
@@ -1202,6 +1204,8 @@ pub struct GraphSession<'a> {
     group: Vec<(usize, usize, bool)>,
     /// Whether one of them must wait for that group.
     waits: bool,
+    /// Whether one of them ended with a barrier.
+    fenced: bool,
 }
 
 /// ADR-040 §25 — gated accumulator for time spent in `barrier_between`
@@ -2090,6 +2094,8 @@ impl<'a> GraphSession<'a> {
     /// it must not touch the results of any other. Returns false where the
     /// session records or observes everything itself: the work is then encoded
     /// as usual, in the order of the calls, and the other two do nothing.
+    /// As for [`Self::barrier_between`], what was encoded before must have
+    /// declared its ranges, or be followed by [`Self::barrier`].
     pub fn begin_lane(&mut self, after: usize) -> bool {
         if self.recording
             || self.encoder.is_capturing()
@@ -2121,7 +2127,9 @@ impl<'a> GraphSession<'a> {
             return 0;
         };
         let mut stages = vec![Vec::new()];
+        let mut fenced = false;
         for node in self.encoder.take_capture().unwrap_or_default() {
+            fenced = matches!(node, CapturedNode::Barrier);
             match node {
                 // A leading barrier: this work waits for what came before.
                 CapturedNode::Barrier => {
@@ -2137,6 +2145,14 @@ impl<'a> GraphSession<'a> {
         if stages.last().is_some_and(Vec::is_empty) {
             stages.pop();
         }
+        // Reads of the group before that nobody declared: wait for all of it.
+        self.waits |= after == 0
+            && stages.first().into_iter().flatten().any(|node| {
+                matches!(node, CapturedNode::Dispatch { reads, writes, .. }
+                    if reads.is_empty() || writes.is_empty())
+            });
+        // The caller's own barrier after its last work.
+        self.fenced |= fenced;
         let end = after + stages.len();
         self.lanes.push((after, stages));
         end
@@ -2200,7 +2216,7 @@ impl<'a> GraphSession<'a> {
             }
         }
         // What follows may join the last stage only if all its ranges are known.
-        if !known {
+        if !known | std::mem::take(&mut self.fenced) {
             self.barrier();
         }
     }
