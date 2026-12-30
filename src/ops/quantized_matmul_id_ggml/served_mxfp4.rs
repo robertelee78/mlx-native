@@ -105,6 +105,9 @@ struct WidePlan {
     max_tiles_per_slab: usize,
     threads: u64,
     down_cols: usize,
+    /// Nonzero for the compact schedule in two exact lists: tiles of fewer
+    /// rows go to the 64-row kernels. One leaves them all in the first.
+    split_rows: usize,
 }
 
 impl WidePlan {
@@ -115,6 +118,7 @@ impl WidePlan {
         max_tiles_per_slab: usize::MAX,
         threads: 32,
         down_cols: 32,
+        split_rows: 0,
     };
 
     fn for_tokens(tokens: usize, shape: DeepSeek41Shape, dtype: DType, device: &MlxDevice) -> Self {
@@ -129,12 +133,12 @@ impl WidePlan {
             return Self::DIRECT;
         }
         // A smaller tile stages less, so each core works on more of them at
-        // once. Beyond 4096 tokens too many experts fill several.
-        let tile_rows = if staged_ultra && dtype == DType::BF16 && tokens <= 4096 {
-            64
-        } else {
-            128
-        };
+        // once: most experts of a short prompt hold a few rows and wait for
+        // their weights. In a long one the experts that fill 128 rows do the
+        // same work past half as many rendezvous, and only the others, of at
+        // most 64 rows, take the smaller tile.
+        let compact = staged_ultra && dtype == DType::BF16;
+        let tile_rows = if compact && tokens <= 2560 { 64 } else { 128 };
         Self {
             gate: TILED_GATE,
             down: TILED_DOWN,
@@ -143,6 +147,11 @@ impl WidePlan {
             max_tiles_per_slab: if staged_ultra { 1 } else { 16 },
             threads: (tile_rows * 2) as u64,
             down_cols: 64,
+            split_rows: match (compact, tile_rows) {
+                (false, _) => 0,
+                (true, 64) => 1,
+                (true, _) => 65,
+            },
         }
     }
 }
@@ -315,10 +324,18 @@ fn dispatch<const GATE_ONLY: bool>(
     if !metal.name().starts_with("Apple M5") {
         return Err(error("requires M5 tensor layout"));
     }
-    for name in [plan.gate, plan.down] {
+    // The tiles of fewer than `split_rows` rows, on the 64-row kernels.
+    let rest = (plan.split_rows > 1).then(|| match product {
+        DType::BF16 => (SMALL_GATE, SMALL_DOWN_BF16),
+        _ => (SMALL_GATE, SMALL_DOWN),
+    });
+    for (name, threads) in [(plan.gate, plan.threads), (plan.down, plan.threads)]
+        .into_iter()
+        .chain(rest.into_iter().flat_map(|(gate, down)| [(gate, 128), (down, 128)]))
+    {
         let pipeline = registry.get_pipeline(name, metal)?;
         if pipeline.thread_execution_width() != 32
-            || pipeline.max_total_threads_per_threadgroup() < plan.threads
+            || pipeline.max_total_threads_per_threadgroup() < threads
         {
             return Err(error("unsupported SIMD width"));
         }
@@ -334,14 +351,29 @@ fn dispatch<const GATE_ONLY: bool>(
     };
     // Sum ceil(count[e] / tile_rows), at most one partial per expert.
     // The validated geometry bounds rows by 8192 * 6, experts by 384.
-    let tiles = rows.min(rows.div_ceil(plan.tile_rows) + e - 1);
+    let mut tiles = rows.min(rows.div_ceil(plan.tile_rows) + e - 1);
     // Finish nearby column groups for a bounded set of routes before
     // moving to the next slab. The direct kernel uses only x and y.
     let slab = tiles.min(plan.max_tiles_per_slab);
-    let desc_bytes = (1 + 3 * tiles) * 4;
+    // A split schedule: the tiles of fewer rows, one per expert at most, and
+    // the grids of both lists follow those of at least `split_rows`.
+    let mut desc_words = 1 + 3 * tiles;
+    if plan.split_rows != 0 {
+        tiles = tiles.min(rows / plan.split_rows).max(1);
+        desc_words = 1 + 3 * tiles + 1 + 3 * e + 3 * 2 * SPLIT_GRIDS;
+    }
     let list_bytes = (rows + e) * 4;
-    let desc = device.alloc_buffer(desc_bytes, DType::U32, vec![desc_bytes / 4])?;
+    let mut desc = device.alloc_buffer(desc_words * 4, DType::U32, vec![desc_words])?;
     let list = device.alloc_buffer(list_bytes, DType::U32, vec![list_bytes / 4])?;
+    let second = (1 + 3 * tiles) * 4;
+    let grids = second + (1 + 3 * e) * 4;
+    if plan.split_rows != 0 {
+        // The schedule completes each grid with its tile count.
+        let words = &mut desc.as_mut_slice::<u32>()?[grids / 4..];
+        for (grid, n) in words.chunks_exact_mut(3).zip([d / 32, h / plan.down_cols].repeat(2)) {
+            grid[..2].copy_from_slice(&[1, n as u32]);
+        }
+    }
     encoder.set_op_kind(CapturedOpKind::Other);
     encode_compact_map0_tiled(
         encoder,
@@ -354,38 +386,60 @@ fn dispatch<const GATE_ONLY: bool>(
         tiles as u64,
         false,
         plan.tile_rows as u32,
+        plan.split_rows as u32,
     )?;
-    for (name, src, weight, dst, slots, n, width, cols) in [
-        (plan.gate, input, gate, activated, k, d, h, 32),
-        (plan.down, activated, down, output, 1, h, d, plan.down_cols),
-    ] {
-        let pipeline = registry.get_pipeline(name, metal)?;
+    let table = validate(&desc, DType::U32, desc.shape(), false)?;
+    let indices = validate(&list, DType::U32, list.shape(), false)?;
+    let lists = [
+        Some((plan.gate, plan.down, plan.threads, desc.slice_view(0, 1 + 3 * tiles), tiles)),
+        rest.map(|(gate, down)| (gate, down, 128, desc.slice_view(second as u64, 1 + 3 * e), e)),
+    ];
+    for (stage, (src, weight, dst, slots, n, width, cols)) in [
+        (input, gate, activated, k, d, h, 32),
+        (activated, down, output, 1, h, d, plan.down_cols),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let args = [rows as u32, slots as u32, n as u32, width as u32];
-        encoder.set_op_kind(CapturedOpKind::Other);
-        if encoder.is_capturing() {
-            let table = validate(&desc, DType::U32, desc.shape(), false)?;
-            let indices = validate(&list, DType::U32, list.shape(), false)?;
-            if name == plan.gate {
-                encoder.set_pending_buffer_ranges(vec![table, indices, x, g, u, score], vec![a]);
-            } else {
-                encoder.set_pending_buffer_ranges(vec![table, indices, a, w], vec![y]);
+        // Neither list writes a row of the other: no barrier between them.
+        for (i, (gate, down, threads, schedule, bound)) in lists.iter().flatten().enumerate() {
+            let pipeline = registry.get_pipeline([gate, down][stage], metal)?;
+            encoder.set_op_kind(CapturedOpKind::Other);
+            if encoder.is_capturing() {
+                if stage == 0 {
+                    encoder
+                        .set_pending_buffer_ranges(vec![table, indices, x, g, u, score], vec![a]);
+                } else {
+                    encoder.set_pending_buffer_ranges(vec![table, indices, a, w], vec![y]);
+                }
             }
-        }
-        encoder.encode_threadgroups_with_args(
-            pipeline,
-            &[
+            let bindings = [
                 (0, KernelArg::Bytes(as_bytes(&args))),
                 (1, KernelArg::Buffer(src)),
                 (2, KernelArg::Buffer(weight)),
-                (3, KernelArg::Buffer(&desc)),
+                (3, KernelArg::Buffer(schedule)),
                 (4, KernelArg::Buffer(&list)),
                 (5, KernelArg::Buffer(dst)),
                 (6, KernelArg::Buffer(up)),
                 (7, KernelArg::Buffer(scores)),
-            ],
-            MTLSize::new(slab as u64, (n / cols) as u64, tiles.div_ceil(slab) as u64),
-            MTLSize::new(plan.threads, 1, 1),
-        );
+            ];
+            let columns = (n / cols) as u64;
+            let group = MTLSize::new(*threads, 1, 1);
+            if plan.split_rows != 0 {
+                encoder.encode_threadgroups_indirect_with_args(
+                    pipeline,
+                    &bindings,
+                    &desc,
+                    (grids + (i * SPLIT_GRIDS + stage) * 12) as u64,
+                    MTLSize::new(1, columns, *bound as u64),
+                    group,
+                );
+            } else {
+                let grid = MTLSize::new(slab as u64, columns, bound.div_ceil(slab) as u64);
+                encoder.encode_threadgroups_with_args(pipeline, &bindings, grid, group);
+            }
+        }
         encoder.memory_barrier();
         if GATE_ONLY {
             break;

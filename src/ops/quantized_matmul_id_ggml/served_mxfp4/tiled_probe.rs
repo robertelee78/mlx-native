@@ -179,6 +179,38 @@ impl Case {
             assert_eq!(x.to_f32().to_bits(), y.to_bits());
         }
         check_bits("compact raw down", &reference[1], &down, poison);
+        // Both exact schedules, whichever the public route took: every tile
+        // on its first list, then those under 65 rows on the 64-row kernels.
+        for (tile_rows, split_rows) in [(64, 1), (128, 65)] {
+            let plan = WidePlan {
+                gate: TILED_GATE,
+                down: TILED_DOWN,
+                tile_rows,
+                max_tiles_per_slab: 1,
+                threads: 2 * tile_rows as u64,
+                down_cols: 64,
+                split_rows,
+            };
+            let mut split = buffer(device, ty, &[m * k, self.shape.intermediate_dim()]);
+            let mut raw = buffer(device, DType::F32, &[m * k, h]);
+            if !poison {
+                split.as_logical_mut_slice::<bf16>().unwrap().fill(bf16::NAN);
+                raw.as_logical_mut_slice::<f32>().unwrap().fill(f32::NAN);
+            }
+            let mut enc = device.command_encoder().unwrap();
+            dispatch::<false>(
+                &mut enc, registry, device, &input, &self.ids, &self.scores, banks.each_ref(),
+                &split, &raw, self.shape, plan,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+            for (&x, &y) in split.as_logical_slice::<bf16>().unwrap().iter()
+                .zip(activated.as_logical_slice::<bf16>().unwrap())
+            {
+                assert_eq!(x.to_bits(), y.to_bits(), "split {split_rows} activation");
+            }
+            check_bits("split raw down", &down, &raw, poison);
+        }
 
         let mut enc = device.command_encoder().unwrap();
         dispatch_deepseek41_served_experts(

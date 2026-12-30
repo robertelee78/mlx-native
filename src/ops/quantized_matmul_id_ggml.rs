@@ -3765,6 +3765,9 @@ fn quantized_matmul_id_ggml_grouped_m8_impl(
     Ok(())
 }
 
+/// Indirect grids per list of a split compact schedule: one per consumer.
+const SPLIT_GRIDS: usize = 2;
+
 /// Host-side params for `kernel_mul_mm_id_map0c_ne20_<N>`; matches
 /// `GgmlMatmulIdMm_Map0cParams` in `quantized_matmul_id_mm.metal`.
 #[repr(C)]
@@ -3777,6 +3780,8 @@ struct GgmlIdMmMap0cGpuParams {
     n_experts: u32,
     skip_masked: u32, // 1: id == n_experts is a masked route, not an error
     tile_rows: u32,
+    split_rows: u32, // 0, or the fewest rows of a tile of the first list
+    grids: u32,      // indirect grids per list, with split_rows
 }
 
 /// Encode the compact `kernel_mul_mm_id_map0c_ne20_<top_k>` stage (ADR-063
@@ -3797,12 +3802,15 @@ fn encode_compact_map0(
     // An earlier product of this encoder may still read these buffers.
     encoder.memory_barrier();
     encode_compact_map0_tiled(
-        encoder, registry, device, ids, htpe, hids, params, max_tiles, skip_masked, 32,
+        encoder, registry, device, ids, htpe, hids, params, max_tiles, skip_masked, 32, 0,
     )
 }
 
 // The row list, validation, and poison word are independent of the consumer's
 // tile height. Only served wide MXFP4 uses descriptors larger than 32 rows.
+// With `split_rows`, tiles of fewer rows form a second list and `htpe` also
+// receives the tile counts of both in `SPLIT_GRIDS` indirect grids each; see
+// the kernel for that layout. `max_tiles` then bounds the first list.
 #[allow(clippy::too_many_arguments)]
 fn encode_compact_map0_tiled(
     encoder: &mut CommandEncoder,
@@ -3815,7 +3823,14 @@ fn encode_compact_map0_tiled(
     max_tiles: u64,
     skip_masked: bool,
     tile_rows: u32,
+    split_rows: u32,
 ) -> Result<()> {
+    // The kernel carries the first list's tile count in sixteen bits.
+    if split_rows != 0 && max_tiles >= 1 << 16 {
+        return Err(MlxError::InvalidArgument(
+            "dispatch_id_mm: too many tiles for a split schedule".into(),
+        ));
+    }
     let kernel_name = match params.top_k {
         1 => "kernel_mul_mm_id_map0c_ne20_1",
         3 => "kernel_mul_mm_id_map0c_ne20_3",
@@ -3863,6 +3878,8 @@ fn encode_compact_map0_tiled(
         n_experts: params.n_experts,
         skip_masked: u32::from(skip_masked),
         tile_rows,
+        split_rows,
+        grids: SPLIT_GRIDS as u32,
     };
     let shmem = shmem_bytes(simdgroups);
 
