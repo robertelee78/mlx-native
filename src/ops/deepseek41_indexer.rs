@@ -506,7 +506,7 @@ pub fn dispatch_deepseek41_indexer_into_mma(
     )
 }
 
-/// The main query projection of one decoded row, for
+/// The main query projection of one to six decoded rows, for
 /// [`dispatch_deepseek41_indexer_into_served_beside`]: the operands of
 /// [`query::project_after_index`](super::deepseek41_served_linear::query::project_after_index).
 #[derive(Clone, Copy)]
@@ -517,8 +517,8 @@ pub struct ServedIndexQuery<'a> {
     pub output: &'a MlxBuffer,
 }
 
-/// [`dispatch_deepseek41_indexer_into_served`] for one query, with its main
-/// query projection launched beside the first selection pass, not after the
+/// [`dispatch_deepseek41_indexer_into_served`] for one to six queries, with their
+/// main query projection launched beside the first selection pass, not after the
 /// last. The projection depends on no score, so both outputs keep their bits.
 /// Order the latent and phases before dispatch and the query after it.
 #[allow(clippy::too_many_arguments)]
@@ -811,9 +811,10 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     }
     query_tiles::no_alias(&ranges[..used])?;
     if let Some(query) = &beside {
-        if queries != 1 || output.is_none() {
+        if queries > 6 || output.is_none() {
             return Err(MlxError::InvalidArgument(
-                "deepseek41_indexer: a query projection rides beside one selected row".into(),
+                "deepseek41_indexer: a query projection rides beside one to six selected rows"
+                    .into(),
             ));
         }
         let written = query_tiles::physical_range(query.output)?;

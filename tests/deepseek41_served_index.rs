@@ -807,23 +807,27 @@ fn main_query_beside_the_selection_keeps_both_outputs() {
         .unwrap()
         .unwrap()
         .1;
-    let mut latent = alloc(DType::F32, &[1, 1280]);
+    let mut latent = alloc(DType::F32, &[6, 1280]);
     latent.as_mut_slice::<f32>().unwrap().fill_with(&mut random);
-    let mut phases = alloc(DType::F32, &[1, 64]);
+    let mut phases = alloc(DType::F32, &[6, 64]);
     for (i, pair) in phases.as_mut_slice::<f32>().unwrap().chunks_exact_mut(2).enumerate() {
         let (s, c) = (0.37 * (i + 1) as f32).sin_cos();
         pair.copy_from_slice(&[c, s]);
     }
-    for (keys, start) in [(300, 599), (5000, 9999), (16_384, 32_767), (20_000, 39_999)] {
-        let mut q = alloc(DType::BF16, &[1, 1, HEADS, DIM]);
+    for (rows, keys, start) in
+        [(1, 300, 599), (1, 5000, 9999), (3, 5000, 9990), (6, 16_384, 32_760), (1, 20_000, 39_999)]
+    {
+        let latent = latent.slice_view(0, rows * 1280).with_shape(vec![rows, 1280]).unwrap();
+        let phases = phases.slice_view(0, rows * 64).with_shape(vec![rows, 64]).unwrap();
+        let mut q = alloc(DType::BF16, &[1, rows, HEADS, DIM]);
         q.as_mut_slice::<bf16>().unwrap().fill_with(|| bf16::from_f32(random()));
         let mut kv = alloc(DType::BF16, &[1, keys, DIM]);
         kv.as_mut_slice::<bf16>().unwrap().fill_with(|| bf16::from_f32(random()));
-        let mut weights = alloc(DType::F32, &[1, 1, HEADS]);
+        let mut weights = alloc(DType::F32, &[1, rows, HEADS]);
         weights.as_mut_slice::<f32>().unwrap().fill_with(|| random().abs() + 0.125);
         let params = DeepSeek41IndexerParams {
             batch: 1,
-            query_len: 1,
+            query_len: rows as u32,
             kv_len: keys as u32,
             start_pos: start as u32,
             ratio: 2,
@@ -832,14 +836,14 @@ fn main_query_beside_the_selection_keeps_both_outputs() {
             top_k: K as u32,
             offset: OFFSET,
         };
-        let size = deepseek41_indexer_topk_scratch_elements(1, 1, keys).unwrap();
+        let size = deepseek41_indexer_topk_scratch_elements(1, rows, keys).unwrap() / rows;
         let run = |beside: bool, registry: &mut KernelRegistry| {
-            let mut scores = alloc(DType::F32, &[1, 1, keys]);
+            let mut scores = alloc(DType::F32, &[1, rows, keys]);
             scores.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
-            let workspace = alloc(DType::I32, &[1, 1, size]);
-            let mut ids = alloc(DType::I32, &[1, 1, STRIDE]);
+            let workspace = alloc(DType::I32, &[1, rows, size]);
+            let mut ids = alloc(DType::I32, &[1, rows, STRIDE]);
             ids.as_mut_slice::<i32>().unwrap().fill(-99);
-            let mut main = alloc(DType::BF16, &[1, 1, 64, 512]);
+            let mut main = alloc(DType::BF16, &[1, rows, 64, 512]);
             main.as_mut_slice::<u16>().unwrap().fill(0x7fc1);
             let mut enc = device.command_encoder().unwrap();
             if beside {
@@ -851,7 +855,8 @@ fn main_query_beside_the_selection_keeps_both_outputs() {
                 };
                 if keys >= 1280 {
                     // The projection must not read what the index writes.
-                    let stale = scores.slice_view(0, 1280).with_shape(vec![1, 1280]).unwrap();
+                    let stale =
+                        scores.slice_view(0, rows * 1280).with_shape(vec![rows, 1280]).unwrap();
                     assert!(dispatch_deepseek41_indexer_into_served_beside(
                         &mut enc, registry, &device, &q, &kv, &weights, &scores, &workspace, &ids,
                         STRIDE, COLUMN, &params,
@@ -885,7 +890,7 @@ fn main_query_beside_the_selection_keeps_both_outputs() {
         assert_eq!(
             expected.1.as_slice::<i32>().unwrap(),
             actual.1.as_slice::<i32>().unwrap(),
-            "keys={keys}"
+            "rows={rows} keys={keys}"
         );
         assert!(expected.2.as_slice::<u16>().unwrap() == actual.2.as_slice::<u16>().unwrap());
         let picked = &actual.1.as_slice::<i32>().unwrap()[COLUMN..COLUMN + K];
