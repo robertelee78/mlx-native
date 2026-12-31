@@ -99,6 +99,22 @@ pub fn dispatch_q5_k_rows(
     {
         return Err(error("a buffer is too small"));
     }
+    let range = |buf: &MlxBuffer, align: usize| {
+        let start = (buf.contents_ptr() as usize).checked_add(buf.byte_offset() as usize);
+        start
+            .filter(|start| buf.contents_ptr() as usize != 0 && start % align == 0)
+            .and_then(|start| Some((start, start.checked_add(buf.data_byte_len())?)))
+            .ok_or_else(|| error("a buffer is not aligned to its values"))
+    };
+    let written = range(output, 4)?;
+    for read in [range(weight, 2)?, range(input, 4)?] {
+        if read.0 < written.1 && written.0 < read.1 {
+            return Err(error("the output overlaps an input"));
+        }
+    }
+    if output.is_file_backed() || !output.is_cpu_writable() {
+        return Err(error("the output is read-only"));
+    }
     let args = Args {
         k: k as i32,
         n: n as i32,

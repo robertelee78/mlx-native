@@ -2675,6 +2675,11 @@ impl CommandEncoder {
         threads_per_threadgroup: MTLSize,
         dispatch_kind: DispatchKind,
     ) {
+        // It would run at once, before what the open recording holds.
+        assert!(
+            self.capture.is_none(),
+            "a recording cannot be replayed while another is made"
+        );
         if !std::mem::take(&mut self.observation_replay_bound) {
             if let Some(observer) = &mut self.observation {
                 observer.bind_replay(None, None);
