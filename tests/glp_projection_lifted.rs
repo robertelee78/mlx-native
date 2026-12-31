@@ -10,21 +10,26 @@
 //! folded = folded - contribution + edited_contribution
 //! ```
 //!
-//! With several directions each reads the unedited contribution.
+//! With several directions each reads the unedited contribution. A file that
+//! asks for `preserve_norm` gets `edited_contribution` back at the length of
+//! `flat_contribution`; that step is hf2q's reading of the format, whose author
+//! publishes it for the folded state.
 //! Run separately with MLX_PRECOMPILED_METALLIB=1 and =0.
 #![cfg(target_vendor = "apple")]
 use half::bf16;
 use mlx_native::graph::{GraphExecutor, GraphSession};
 use mlx_native::ops::glp_projection::{
-    dispatch_glp_projection_lifted, GLP_PROJECTION_LIFTED_KERNEL,
+    dispatch_glp_projection_lifted, dispatch_glp_projection_lifted_keep_norm,
+    GLP_PROJECTION_LIFTED_KERNEL, GLP_PROJECTION_LIFTED_NORM_KERNELS,
 };
 use mlx_native::{DType, KernelPipelineOrigin, KernelRegistry, MlxBuffer, MlxDevice, Result};
 
 /// Largest accepted distance between a computed and a reference row, relative
 /// to the lengths of the state and of the contribution. Fixed before the
-/// first run. The part for BF16 allows for rounding the stored values.
+/// first run. BF16 keeps eight significant bits, so storing one value moves it by
+/// up to 1/256 of itself; the narrowest rows here have only four values.
 const F32_TOLERANCE: f64 = 4e-6;
-const BF16_TOLERANCE: f64 = 1. / 512. + F32_TOLERANCE;
+const BF16_TOLERANCE: f64 = 1. / 256. + F32_TOLERANCE;
 
 struct Lcg(u64);
 impl Lcg {
@@ -82,6 +87,7 @@ struct Case {
     rows: usize,
     width: usize,
     relu: bool,
+    keep_norm: bool,
     folded: Vec<f32>,
     attn_out: Vec<f32>,
     post_mix: Vec<f32>,
@@ -106,6 +112,7 @@ impl Case {
             rows,
             width,
             relu,
+            keep_norm: false,
             folded,
             attn_out: random.fill(rows * width, 2.),
             post_mix: random.fill(rows * 4, 1.),
@@ -147,7 +154,12 @@ impl Case {
     ) -> Result<()> {
         let (rows, width, rank) = (self.rows, self.width, self.bias.len());
         let up = |shape, values: &[f32]| upload(device, DType::F32, shape, values);
-        dispatch_glp_projection_lifted(
+        let dispatch = if self.keep_norm {
+            dispatch_glp_projection_lifted_keep_norm
+        } else {
+            dispatch_glp_projection_lifted
+        };
+        dispatch(
             session,
             registry,
             device,
@@ -179,6 +191,7 @@ impl Case {
             contribution.extend(attn_out.iter().map(|value| weight * value));
         }
         let mut edited = contribution.clone();
+        let mut acts = false;
         for j in 0..self.bias.len() {
             let probe = wide(&self.probes[j * joined..][..joined]);
             let direction = wide(&self.directions[j * joined..][..joined]);
@@ -187,12 +200,18 @@ impl Case {
             if self.relu && coeff < 0. {
                 coeff = 0.;
             }
+            acts |= f64::from(self.alpha[j]) * coeff != 0.;
             for (value, d) in edited.iter_mut().zip(&direction) {
                 *value -= f64::from(self.alpha[j]) * coeff * d;
             }
         }
         let length = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let scale = length(&folded) + length(&contribution);
+        let (old, new) = (length(&contribution), length(&edited));
+        // The edited contribution may be longer: a bias alone moves it.
+        let scale = length(&folded) + old + new;
+        if self.keep_norm && acts && old > 1e-6 && new > 1e-6 {
+            edited.iter_mut().for_each(|v| *v *= old / new);
+        }
         let row = (0..joined)
             .map(|i| folded[i] - contribution[i] + edited[i])
             .collect();
@@ -227,8 +246,11 @@ fn an_attention_output_is_projected_as_the_format_defines_it() {
         // Widths around the blocks the kernel reads, and the served one.
         for width in [1, 31, 255, 256, 257, 2047, 2049, 5120] {
             for (rows, rank) in [(1, 1), (5, 1), (3, 3)] {
-                for relu in [false, true] {
+                for (relu, keep_norm) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
                     let mut case = Case::random(&mut random, rows, width, rank, relu);
+                    case.keep_norm = keep_norm;
                     if dtype == DType::BF16 {
                         let round = |v: &mut f32| *v = bf16::from_f32(*v).to_f32();
                         case.folded.iter_mut().for_each(round);
@@ -245,8 +267,14 @@ fn an_attention_output_is_projected_as_the_format_defines_it() {
         Ok("0" | "false" | "off") => KernelPipelineOrigin::RuntimeSource,
         _ => KernelPipelineOrigin::PrecompiledMetallib,
     };
-    let identity = registry.pipeline_identity(GLP_PROJECTION_LIFTED_KERNEL);
-    assert_eq!(identity.unwrap().origin, expected);
+    for name in [GLP_PROJECTION_LIFTED_KERNEL]
+        .into_iter()
+        .chain(GLP_PROJECTION_LIFTED_NORM_KERNELS)
+    {
+        let identity = registry.pipeline_identity(name).unwrap();
+        assert!(identity.precise_fp32_math);
+        assert_eq!(identity.origin, expected);
+    }
 }
 
 #[test]
@@ -259,6 +287,7 @@ fn small_numbers_worked_out_by_hand() {
             rows: 1,
             width: 1,
             relu,
+            keep_norm: false,
             folded: vec![10., 20., 30., 40.],
             attn_out: vec![2.],
             post_mix: vec![1., 2., 3., 4.],
@@ -277,6 +306,28 @@ fn small_numbers_worked_out_by_hand() {
     assert_eq!(run(5., 1., true), [10., 20., 30., 40.]);
 }
 
+/// The contribution is 3, 4, 0, 0 and loses its 3; the 4 grows to 5.
+#[test]
+fn the_contribution_gets_its_length_back_and_the_rest_stays() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let case = Case {
+        rows: 1,
+        width: 1,
+        relu: true,
+        keep_norm: true,
+        folded: vec![10., 20., 30., 40.],
+        attn_out: vec![1.],
+        post_mix: vec![3., 4., 0., 0.],
+        directions: vec![1., 0., 0., 0.],
+        probes: vec![1., 0., 0., 0.],
+        bias: vec![0.],
+        alpha: vec![1.],
+    };
+    let after = read(&case.run(&device, &mut registry, DType::F32));
+    assert_eq!(after, [7., 21., 30., 40.]);
+}
+
 #[test]
 fn a_bias_is_not_lost_between_large_sums() {
     let device = MlxDevice::new().unwrap();
@@ -285,6 +336,7 @@ fn a_bias_is_not_lost_between_large_sums() {
         rows: 1,
         width: 1,
         relu: false,
+        keep_norm: false,
         folded: vec![0.; 4],
         attn_out: vec![1.],
         post_mix: vec![1.; 4],
@@ -368,8 +420,14 @@ fn without_strength_every_bit_stays() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
     let mut random = Lcg(7);
-    for dtype in [DType::F32, DType::BF16] {
+    for (dtype, keep_norm) in [
+        (DType::F32, false),
+        (DType::BF16, false),
+        (DType::F32, true),
+        (DType::BF16, true),
+    ] {
         let mut case = Case::random(&mut random, 3, 300, 2, false);
+        case.keep_norm = keep_norm;
         case.alpha = vec![0.; 2];
         case.folded[0] = f32::NAN;
         case.folded[1] = -0.;
@@ -383,16 +441,19 @@ fn without_strength_every_bit_stays() {
 fn a_row_does_not_depend_on_its_neighbours() {
     let device = MlxDevice::new().unwrap();
     let mut registry = KernelRegistry::new();
-    let case = Case::random(&mut Lcg(11), 6, 5120, 2, false);
-    let together = bits(&case.run(&device, &mut registry, DType::F32));
-    for row in 0..case.rows {
-        let mut single = case.clone();
-        single.rows = 1;
-        single.folded = case.folded[row * 20480..][..20480].to_vec();
-        single.attn_out = case.attn_out[row * 5120..][..5120].to_vec();
-        single.post_mix = case.post_mix[row * 4..][..4].to_vec();
-        let alone = bits(&single.run(&device, &mut registry, DType::F32));
-        assert_eq!(alone, together[row * 20480..][..20480], "row {row}");
+    for keep_norm in [false, true] {
+        let mut case = Case::random(&mut Lcg(11), 6, 5120, 2, false);
+        case.keep_norm = keep_norm;
+        let together = bits(&case.run(&device, &mut registry, DType::F32));
+        for row in 0..case.rows {
+            let mut single = case.clone();
+            single.rows = 1;
+            single.folded = case.folded[row * 20480..][..20480].to_vec();
+            single.attn_out = case.attn_out[row * 5120..][..5120].to_vec();
+            single.post_mix = case.post_mix[row * 4..][..4].to_vec();
+            let alone = bits(&single.run(&device, &mut registry, DType::F32));
+            assert_eq!(alone, together[row * 20480..][..20480], "row {row}");
+        }
     }
 }
 

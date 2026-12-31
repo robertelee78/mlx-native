@@ -74,10 +74,63 @@ kernel void glp_apply(constant GlpProjection &p [[buffer(0)]],
         state[index] = T(float(state[index])-update);
     }
 }
+// Old length over new length, from their squares. A length of 1e-6 or less has
+// no direction worth restoring. Squares beyond F32 (a length above 1.8e19) leave
+// the projected row as it is.
+static inline float glp_length_ratio(float2 squares) {
+    const bool restore = all(squares > 1e-12f) && all(isfinite(squares));
+    return restore ? sqrt(squares.x) / sqrt(squares.y) : 1.0f;
+}
+// As glp_apply, then every changed row of a stream gets its old length back:
+// GLP's preserve_norm. One group owns one row of one stream. Rows without an
+// active direction are not read again, converted or stored.
+template<typename T>
+kernel void glp_apply_norm(constant GlpProjection &p [[buffer(0)]],
+    device T *state [[buffer(1)]], device const float *directions [[buffer(2)]],
+    device const float *coeff [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    device const float *c = coeff + ulong(group.y)*p.rank;
+    bool active = false;
+    for (uint j = 0; j < p.rank; ++j) active = active || c[j] != 0.0f;
+    if (!active) return;
+    device T *x = state + (ulong(group.y)*p.streams+group.x)*p.width;
+    float2 squares = 0.0f;
+    for (ulong col = tid; col < p.width; col += 256) {
+        float update = 0.0f;
+        for (uint j = 0; j < p.rank; ++j) {
+            if (c[j] != 0.0f) update = fma(c[j], directions[ulong(j)*p.width+col], update);
+        }
+        const float2 v = float2(float(x[col]), float(x[col])-update);
+        squares = fma(v, v, squares);
+    }
+    threadgroup float2 partial[8];
+    threadgroup float shared_scale;
+    squares = simd_sum(squares);
+    if (lane == 0) partial[sg] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float2 total = 0.0f;
+        for (uint i = 0; i < 8; ++i) total += partial[i];
+        shared_scale = glp_length_ratio(total);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = shared_scale;
+    for (ulong col = tid; col < p.width; col += 256) {
+        float update = 0.0f;
+        for (uint j = 0; j < p.rank; ++j) {
+            if (c[j] != 0.0f) update = fma(c[j], directions[ulong(j)*p.width+col], update);
+        }
+        x[col] = T((float(x[col])-update)*scale);
+    }
+}
 template [[host_name("glp_projection_coeff_f32")]] kernel decltype(glp_coeff<float>) glp_coeff<float>;
 template [[host_name("glp_projection_coeff_bf16")]] kernel decltype(glp_coeff<bfloat>) glp_coeff<bfloat>;
 template [[host_name("glp_projection_apply_f32")]] kernel decltype(glp_apply<float>) glp_apply<float>;
 template [[host_name("glp_projection_apply_bf16")]] kernel decltype(glp_apply<bfloat>) glp_apply<bfloat>;
+template [[host_name("glp_projection_apply_norm_f32")]] kernel decltype(glp_apply_norm<float>) glp_apply_norm<float>;
+template [[host_name("glp_projection_apply_norm_bf16")]] kernel decltype(glp_apply_norm<bfloat>) glp_apply_norm<bfloat>;
 // The coefficients of an output that its caller spreads over four streams:
 // probe . [post[0]*x, post[1]*x, post[2]*x, post[3]*x]. The probe spans the
 // four streams, x is one stream wide. The spread row itself is never written.
@@ -128,3 +181,56 @@ kernel void glp_projection_coeff_lifted_f32(constant GlpProjection &p [[buffer(0
         coeff[ulong(row)*p.rank+j] = dose*z;
     }
 }
+// The second half of a lifted projection that gives the contribution its old
+// length back. `state` already holds the contribution post[s]*x, so it gets
+// scale*(contribution - update) - contribution. One group owns one row of all
+// four streams. The length is that of the four parts together.
+template<typename T>
+kernel void glp_apply_lifted_norm(constant GlpProjection &p [[buffer(0)]],
+    device T *state [[buffer(1)]], device const float *directions [[buffer(2)]],
+    device const float *coeff [[buffer(3)]], device const float *output [[buffer(4)]],
+    device const float *post [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    device const float *c = coeff + ulong(row)*p.rank;
+    bool active = false;
+    for (uint j = 0; j < p.rank; ++j) active = active || c[j] != 0.0f;
+    if (!active) return;
+    const ulong width = p.width, joined = 4*width;
+    device T *x = state + ulong(row)*joined;
+    device const float *y = output + ulong(row)*width;
+    device const float *w = post + ulong(row)*4;
+    float2 squares = 0.0f;
+    for (ulong col = tid; col < joined; col += 256) {
+        float update = 0.0f;
+        for (uint j = 0; j < p.rank; ++j) {
+            if (c[j] != 0.0f) update = fma(c[j], directions[ulong(j)*joined+col], update);
+        }
+        const float part = w[col/width]*y[col%width];
+        const float2 v = float2(part, part-update);
+        squares = fma(v, v, squares);
+    }
+    threadgroup float2 partial[8];
+    threadgroup float shared_scale;
+    squares = simd_sum(squares);
+    if (lane == 0) partial[sg] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float2 total = 0.0f;
+        for (uint i = 0; i < 8; ++i) total += partial[i];
+        shared_scale = glp_length_ratio(total);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = shared_scale;
+    for (ulong col = tid; col < joined; col += 256) {
+        float update = 0.0f;
+        for (uint j = 0; j < p.rank; ++j) {
+            if (c[j] != 0.0f) update = fma(c[j], directions[ulong(j)*joined+col], update);
+        }
+        const float part = w[col/width]*y[col%width];
+        x[col] = T(float(x[col]) + fma(scale-1.0f, part, -scale*update));
+    }
+}
+template [[host_name("glp_projection_apply_lifted_norm_f32")]] kernel decltype(glp_apply_lifted_norm<float>) glp_apply_lifted_norm<float>;
+template [[host_name("glp_projection_apply_lifted_norm_bf16")]] kernel decltype(glp_apply_lifted_norm<bfloat>) glp_apply_lifted_norm<bfloat>;
