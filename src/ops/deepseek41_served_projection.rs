@@ -3,6 +3,7 @@
 use metal::MTLSize;
 
 use super::deepseek41::validate;
+use super::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS;
 use crate::encoder::{as_bytes, CapturedOpKind, CommandEncoder, KernelArg};
 use crate::error::{MlxError, Result};
 use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -11,6 +12,7 @@ const VECTOR: &str = "deepseek41_served_projection_vector";
 const MX_VECTOR: &str = "deepseek41_served_projection_mx_vector";
 const MX_VERIFY: &str = "deepseek41_served_projection_mx_verify";
 const MX_MID: &str = "deepseek41_served_projection_mx_mid";
+const MX_MID_JOINT: &str = "deepseek41_served_projection_mx_mid_joint";
 pub const DEEPSEEK41_SERVED_PROJECTION_KERNELS: [&str; 1] = [VECTOR];
 pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
     include_str!("../shaders/deepseek41_served_projection.metal");
@@ -18,7 +20,7 @@ pub static DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE: &str =
 pub fn register(registry: &mut KernelRegistry) {
     for name in DEEPSEEK41_SERVED_PROJECTION_KERNELS
         .into_iter()
-        .chain([MX_VECTOR, MX_VERIFY, MX_MID])
+        .chain([MX_VECTOR, MX_VERIFY, MX_MID, MX_MID_JOINT])
     {
         registry.register_source(name, DEEPSEEK41_SERVED_PROJECTION_SHADER_SOURCE);
     }
@@ -59,8 +61,12 @@ pub(super) fn project(
     const HEADS: usize = 64;
     const DIM: usize = 512;
     let rows = input.shape().first().copied().unwrap_or(0);
-    if !(1..=6).contains(&rows) {
-        return Err(error("expected 1..=6 rows"));
+    let joint = packed
+        && (7..=DEEPSEEK41_SERVED_JOINT_ROWS).contains(&rows)
+        && output.dtype() == DType::BF16
+        && crate::tuned_m5(&device.name());
+    if !joint && !(1..=6).contains(&rows) {
+        return Err(error("expected 1..=6 rows, or 12 for packed weights"));
     }
     let k = if packed {
         4096
@@ -91,7 +97,7 @@ pub(super) fn project(
         validate(weight, DType::BF16, weight.shape(), false)?
     };
     let verify = packed && rows >= 2 && crate::tuned_m5(&device.name());
-    let narrow = verify && matches!(rows, 2 | 4..=6) && output.dtype() == DType::BF16;
+    let narrow = verify && (joint || matches!(rows, 2 | 4..=6)) && output.dtype() == DType::BF16;
     let dtype = if narrow { DType::BF16 } else { DType::F32 };
     let out = validate(output, dtype, &[rows, width], true)?;
     for ((a, b), (c, d)) in [(x, w), (x, out), (w, out)] {
@@ -101,7 +107,9 @@ pub(super) fn project(
     }
 
     let metal = device.metal_device();
-    let kernel = if narrow {
+    let kernel = if joint {
+        MX_MID_JOINT
+    } else if narrow {
         MX_MID
     } else if verify {
         MX_VERIFY
@@ -131,7 +139,7 @@ pub(super) fn project(
             (2, KernelArg::Buffer(weight)),
             (3, KernelArg::Buffer(output)),
         ],
-        MTLSize::new((rank / columns) as u64, groups as u64, 1),
+        MTLSize::new((rank / columns * (1 + usize::from(joint))) as u64, groups as u64, 1),
         MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();

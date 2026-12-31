@@ -249,7 +249,7 @@ fn joint_publication_matches_both_rankings_at_ragged_octets_and_capacity() {
         dispatch_deepseek41_joint_publish, supports_deepseek41_joint_publish,
     };
     let device = MlxDevice::new().unwrap();
-    if device.name() != "Apple M5 Ultra" {
+    if !mlx_native::tuned_m5(&device.name()) {
         return;
     }
     let mut reg = KernelRegistry::new();

@@ -239,7 +239,7 @@ fn tracked_splits_order_dependent_expansion_at_every_verify_width() {
     };
     let scale = make(&[3]);
     let bias = make(&[24]);
-    for rows in 2..=7 {
+    for rows in 2..=13 {
         let mixes = make(&[rows, 24]);
         let streams = make(&[rows, 4, 32]);
         let update = make(&[rows, 32]);
@@ -271,7 +271,7 @@ fn tracked_splits_order_dependent_expansion_at_every_verify_width() {
                 rows as u32,
                 ffn,
             );
-            if rows == 7 {
+            if rows == 13 {
                 assert!(split.is_err());
                 continue;
             }

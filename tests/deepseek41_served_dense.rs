@@ -15,7 +15,7 @@ fn buffer(device: &MlxDevice, dtype: DType, shape: &[usize]) -> MlxBuffer {
 #[test]
 fn ultra_ragged_projection_tiles_match_the_square_bf16_product() {
     let device = MlxDevice::new().unwrap();
-    if device.name() != "Apple M5 Ultra" {
+    if !mlx_native::tuned_m5(&device.name()) {
         return;
     }
     let mut registry = KernelRegistry::new();
@@ -194,7 +194,7 @@ fn compact_output_rounds_halfway_values_once() {
 #[test]
 fn ultra_attention_suffix_matches_widened_output_bitwise() {
     let device = MlxDevice::new().unwrap();
-    if device.name() != "Apple M5 Ultra" {
+    if !mlx_native::tuned_m5(&device.name()) {
         return;
     }
     let mut registry = KernelRegistry::new();
@@ -262,7 +262,7 @@ fn compact_output_requires_supported_disjoint_bf16_matrices() {
 #[test]
 fn ultra_compact_suffix_preserves_joined_partitions_and_ragged_rows() {
     let device = MlxDevice::new().unwrap();
-    if device.name() != "Apple M5 Ultra" {
+    if !mlx_native::tuned_m5(&device.name()) {
         return;
     }
     let mut registry = KernelRegistry::new();

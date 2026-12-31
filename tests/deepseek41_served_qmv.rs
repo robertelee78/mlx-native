@@ -103,7 +103,7 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
                 result.as_mut_slice::<f32>().unwrap().fill(f32::NAN);
                 let mut encoder = device.command_encoder().unwrap();
                 let dispatch = packed.dispatch(&mut encoder, &mut registry, &device, &x, &result);
-                if m == 1 || device.name() == "Apple M5 Ultra" {
+                if m == 1 || mlx_native::tuned_m5(&device.name()) {
                     dispatch.unwrap();
                     encoder.commit_and_wait().unwrap();
                     assert_eq!(
@@ -144,8 +144,8 @@ fn short_products_preserve_fragment_group_lane_and_rounding_boundaries() {
         }
         if let Some(packed) = engram {
             let mut encoder = device.command_encoder().unwrap();
-            let input = matrix(&device, DType::F32, 7, k);
-            let output = matrix(&device, DType::F32, 7, n);
+            let input = matrix(&device, DType::F32, 13, k);
+            let output = matrix(&device, DType::F32, 13, n);
             assert!(packed
                 .dispatch(&mut encoder, &mut registry, &device, &input, &output)
                 .is_err());

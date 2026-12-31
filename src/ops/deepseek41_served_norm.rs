@@ -177,7 +177,7 @@ pub fn dispatch_deepseek41_served_collapse_norm_into(
     Ok(())
 }
 
-/// Short target FFN consumes 1..=6 rows of width 5120, with eight SIMD
+/// Short target FFN consumes 1..=12 rows of width 5120, with eight SIMD
 /// groups each accumulating up to three batches of eight adjacent values.
 pub fn dispatch_deepseek41_served_ffn_norm(
     encoder: &mut CommandEncoder,
@@ -188,9 +188,9 @@ pub fn dispatch_deepseek41_served_ffn_norm(
     output: &MlxBuffer,
     epsilon: f32,
 ) -> Result<()> {
-    if !matches!(input.shape(), [1..=6, 5120]) {
+    if !matches!(input.shape(), [1..=12, 5120]) {
         return Err(MlxError::InvalidArgument(
-            "expected 1..=6 FFN rows of width 5120".into(),
+            "expected 1..=12 FFN rows of width 5120".into(),
         ));
     }
     norm(

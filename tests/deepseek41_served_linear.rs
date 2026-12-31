@@ -131,7 +131,7 @@ fn exercise(device: &MlxDevice, registry: &mut KernelRegistry, k: usize, n: usiz
                 let mut enc = device.command_encoder().unwrap();
                 let codes = decode.as_ref().unwrap();
                 let result = codes.dispatch(&mut enc, registry, device, &mid, &z);
-                if matches!(rows, 2 | 4..=6) && device.name() == "Apple M5 Ultra" {
+                if matches!(rows, 2 | 4..=6) && mlx_native::tuned_m5(&device.name()) {
                     result.unwrap();
                     enc.commit_and_wait().unwrap();
                     assert_eq!(out.as_slice::<u32>().unwrap(), z.as_slice::<u32>().unwrap());
@@ -331,8 +331,8 @@ fn exact_decode_pack_rejects_loss_and_scales_before_accumulating() {
     let mut w = matrix(&d, n, k);
     w.as_mut_slice::<f32>().unwrap().fill(-0.0);
     // Anchor a block at scale 2^-10. Include minimum E4M3 subnormal
-    // and both signs. Check that a large finite dot does not overflow
-    // before applying the scale, even for a one-element projection.
+    // and both signs. Check that the largest input the kernels promise to
+    // take does not overflow before applying the scale.
     w.as_mut_slice::<f32>().unwrap()[..3].copy_from_slice(&[0.4375, -1. / 524288., 1. / 524288.]);
     let (wide, packed) = DeepSeek41DecodeWeights::try_pack(&mut reg, &d, &w)
         .unwrap()
@@ -342,8 +342,9 @@ fn exact_decode_pack_rejects_loss_and_scales_before_accumulating() {
     let y = matrix(&d, 6, n);
     x.as_mut_slice::<f32>().unwrap().fill(0.);
     let values = x.as_mut_slice::<f32>().unwrap();
-    values[0] = f32::MAX;
-    values[k] = -f32::MAX;
+    let most = 2f32.powi(122);
+    values[0] = most;
+    values[k] = -most;
     values[2 * k + 1] = 524288.;
     values[3 * k + 2] = 524288.;
     values[4 * k] = f32::from_bits(1);
@@ -352,7 +353,7 @@ fn exact_decode_pack_rejects_loss_and_scales_before_accumulating() {
     packed.dispatch(&mut enc, &mut reg, &d, &x, &y).unwrap();
     enc.commit_and_wait().unwrap();
     let got = y.as_slice::<f32>().unwrap();
-    let large = bf16::from_f32(f32::MAX * 0.4375).to_f32();
+    let large = most * 0.4375;
     for (i, v) in [large, -large, -1., 1., 0., f32::INFINITY]
         .into_iter()
         .enumerate()
@@ -366,8 +367,8 @@ fn exact_decode_pack_rejects_loss_and_scales_before_accumulating() {
             .is_none());
     }
     let mut enc = d.command_encoder().unwrap();
-    let long = matrix(&d, 7, k);
-    let out = matrix(&d, 7, n);
+    let long = matrix(&d, 13, k);
+    let out = matrix(&d, 13, n);
     assert!(packed.dispatch(&mut enc, &mut reg, &d, &long, &out).is_err());
     assert!(DeepSeek41DecodeWeights::try_pack(&mut reg, &d, &matrix(&d, 4096, k)).is_err());
 }

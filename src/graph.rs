@@ -1037,6 +1037,11 @@ impl GraphExecutor {
             group_sizes: [0; 8],
             recording: false,
             metal_capture,
+            lanes: Vec::new(),
+            in_lane: None,
+            group: Vec::new(),
+            waits: false,
+            fenced: false,
         })
     }
 
@@ -1071,6 +1076,11 @@ impl GraphExecutor {
             group_sizes: [0; 8],
             recording: true,
             metal_capture,
+            lanes: Vec::new(),
+            in_lane: None,
+            group: Vec::new(),
+            waits: false,
+            fenced: false,
         })
     }
 
@@ -1185,6 +1195,17 @@ pub struct GraphSession<'a> {
     /// and ended in [`Self::finish`] / [`Self::commit`] BEFORE the
     /// CB is committed, so all enqueued CBs land inside the trace.
     metal_capture: Option<crate::metal_capture::MetalCapture>,
+    /// Sequences recorded by [`Self::begin_lane`], until they run together:
+    /// the first stage and the stages of each.
+    lanes: Vec<(usize, Vec<Vec<CapturedNode>>)>,
+    /// The first stage of the one being recorded.
+    in_lane: Option<usize>,
+    /// What the group before the first one reads and writes.
+    group: Vec<(usize, usize, bool)>,
+    /// Whether one of them must wait for that group.
+    waits: bool,
+    /// Whether one of them ended with a barrier.
+    fenced: bool,
 }
 
 /// ADR-040 §25 — gated accumulator for time spent in `barrier_between`
@@ -2067,6 +2088,147 @@ impl<'a> GraphSession<'a> {
         self.dispatch_in_group = 0;
     }
 
+    /// Record what is encoded next, up to [`Self::end_lane`], as one sequence
+    /// of several that run side by side. It may use what is encoded before the
+    /// first of them, and the results of sequences that end by stage `after`;
+    /// it must not touch the results of any other. Returns false where the
+    /// session records or observes everything itself: the work is then encoded
+    /// as usual, in the order of the calls, and the other two do nothing.
+    /// As for [`Self::barrier_between`], what was encoded before must have
+    /// declared its ranges, or be followed by [`Self::barrier`].
+    pub fn begin_lane(&mut self, after: usize) -> bool {
+        if self.recording
+            || self.encoder.is_capturing()
+            || self.encoder.observation_enabled()
+            // Those barriers exist only while encoding, not in a recording.
+            || crate::encoder::auto_barrier_enabled()
+        {
+            return false;
+        }
+        if self.lanes.is_empty() {
+            if self.encoder.is_fenced() {
+                self.tracker.reset();
+            }
+            self.group = std::mem::take(&mut self.tracker.ranges);
+        }
+        self.tracker.reset();
+        if after == 0 {
+            self.tracker.ranges.extend_from_slice(&self.group);
+        }
+        self.encoder.start_capture();
+        self.in_lane = Some(after);
+        true
+    }
+
+    /// Finish the sequence that [`Self::begin_lane`] started. Returns the stage
+    /// at which its results are there.
+    pub fn end_lane(&mut self) -> usize {
+        let Some(after) = self.in_lane.take() else {
+            return 0;
+        };
+        let mut stages = vec![Vec::new()];
+        let mut fenced = false;
+        for node in self.encoder.take_capture().unwrap_or_default() {
+            fenced = matches!(node, CapturedNode::Barrier);
+            match node {
+                // A leading barrier: this work waits for what came before.
+                CapturedNode::Barrier => {
+                    if stages.len() == 1 && stages[0].is_empty() && after == 0 {
+                        self.waits = true;
+                    } else if stages.last().is_some_and(|stage| !stage.is_empty()) {
+                        stages.push(Vec::new());
+                    }
+                }
+                node => stages.last_mut().expect("a stage").push(node),
+            }
+        }
+        if stages.last().is_some_and(Vec::is_empty) {
+            stages.pop();
+        }
+        // Work that `barrier_between` has not seen, but which conflicts with
+        // the group before, or may: wait for that group.
+        if after == 0 {
+            let group = ReorderConflictTracker {
+                ranges: self.group.clone(),
+            };
+            self.waits |= stages.first().into_iter().flatten().any(|node| {
+                matches!(node, CapturedNode::Dispatch { reads, writes, .. }
+                    if reads.is_empty() || writes.is_empty() || group.conflicts(reads, writes))
+            });
+        }
+        // The caller's own barrier after its last work.
+        self.fenced |= fenced;
+        let end = after + stages.len();
+        self.lanes.push((after, stages));
+        end
+    }
+
+    /// Run the recorded sequences side by side: every stage of the same number
+    /// together, a barrier between one number and the next. Each sequence
+    /// keeps its own order, so it computes what it would have computed alone.
+    pub fn run_lanes(&mut self) {
+        if self.lanes.is_empty() {
+            return;
+        }
+        let mut stages: Vec<Vec<CapturedNode>> = Vec::new();
+        for (after, lane) in std::mem::take(&mut self.lanes) {
+            stages.resize_with(stages.len().max(after + lane.len()), Vec::new);
+            for (stage, nodes) in stages[after..].iter_mut().zip(lane) {
+                stage.extend(nodes);
+            }
+        }
+        // Every stage but the first follows a barrier. If nothing was recorded
+        // for that one, the next takes its place and needs one as well.
+        self.waits |= stages.first().is_some_and(Vec::is_empty);
+        self.tracker.ranges = std::mem::take(&mut self.group);
+        if std::mem::take(&mut self.waits) {
+            self.barrier();
+        }
+        let mut first = true;
+        let mut known = true;
+        for stage in stages.into_iter().filter(|stage| !stage.is_empty()) {
+            if !std::mem::take(&mut first) {
+                self.barrier();
+                known = true;
+            }
+            for node in stage {
+                let CapturedNode::Dispatch {
+                    pipeline,
+                    bindings,
+                    threads_per_grid,
+                    threads_per_threadgroup,
+                    threadgroup_memory,
+                    dispatch_kind,
+                    op_kind,
+                    reads,
+                    writes,
+                } = node
+                else {
+                    continue;
+                };
+                known &= !reads.is_empty() && !writes.is_empty();
+                let ranges = &mut self.tracker.ranges;
+                ranges.extend(reads.iter().map(|&(start, end)| (start, end, false)));
+                ranges.extend(writes.iter().map(|&(start, end)| (start, end, true)));
+                self.dispatch_in_group += 1;
+                self.total_dispatches += 1;
+                self.encoder.set_op_kind(op_kind);
+                self.encoder.replay_dispatch(
+                    &pipeline,
+                    &bindings,
+                    &threadgroup_memory,
+                    threads_per_grid,
+                    threads_per_threadgroup,
+                    dispatch_kind,
+                );
+            }
+        }
+        // What follows may join the last stage only if all its ranges are known.
+        if !known | std::mem::take(&mut self.fenced) {
+            self.barrier();
+        }
+    }
+
     /// Smart barrier with conflict detection.
     ///
     /// Checks if the next dispatch (with the given read and write buffers)
@@ -2086,7 +2248,7 @@ impl<'a> GraphSession<'a> {
         };
         // In capture mode, stash the read/write ranges so the next captured
         // dispatch node carries them for the reorder pass (Phase 4e.3).
-        if self.recording {
+        if self.recording || self.in_lane.is_some() {
             let read_ranges: Vec<MemRange> = reads
                 .iter()
                 .map(|b| b.tracked_range())

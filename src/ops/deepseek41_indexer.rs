@@ -841,7 +841,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     );
     let bulk = score_kernel == DEEPSEEK41_SERVED_INDEX_PREFILL && queries >= 128;
     let short =
-        score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (16384..=131072).contains(&kv_len);
+        score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (1..=131072).contains(&kv_len);
     let register = matches!(selection, Selection::Register);
     let merge = if bulk || short || register || output.is_none() {
         None
@@ -858,9 +858,11 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
         ));
     }
     let (groups_x, groups_y, threads) = match score_kernel {
-        // Four SIMD groups stream disjoint sets of 16 keys, reusing Q
-        // across iterations for long contexts.
-        DEEPSEEK41_SERVED_INDEX_DECODE => (queries, kv_len.div_ceil(64).min(256), 128),
+        // One SIMD group per row. A group streams disjoint sets of 16 keys,
+        // reusing Q across iterations for long contexts.
+        DEEPSEEK41_SERVED_INDEX_DECODE => {
+            (kv_len.div_ceil(16).min(320), 1, 32 * queries as u64)
+        }
         DEEPSEEK41_SERVED_INDEX_PREFILL => {
             let rows = if queries <= 16 { 16 } else { 32 };
             (queries.div_ceil(rows), kv_len.div_ceil(32), 2 * rows as u64)

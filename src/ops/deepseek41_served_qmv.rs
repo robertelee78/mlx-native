@@ -39,6 +39,9 @@ const THREADS: u64 = 64;
 /// The most rows one writing step holds: a pending token and five guesses,
 /// or several agents' tokens packed into one graph.
 pub const DEEPSEEK41_SERVED_WRITING_ROWS: usize = 6;
+/// Rows of several agents that one graph checks together on an M5 Ultra or
+/// Max. Each still gets the bits it would get alone.
+pub const DEEPSEEK41_SERVED_JOINT_ROWS: usize = 12;
 
 /// Which contract the caller needs. All of them share the geometry checks.
 #[derive(Clone, Copy, PartialEq, Eq)]

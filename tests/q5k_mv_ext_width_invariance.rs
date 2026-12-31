@@ -321,3 +321,76 @@ fn q5k_canonical_route_captures_real_dependencies() {
         CapturedNode::Barrier => panic!("expected one tracked Q5_K dispatch"),
     }
 }
+
+/// Grouped rows, rounded as they are written, against each group's own rows
+/// one at a time, rounded on the CPU.
+#[test]
+fn q5k_grouped_rounded_rows_match_single_rows() {
+    use mlx_native::ops::q5_k_rows::dispatch_q5_k_rows;
+    let device = MlxDevice::new().expect("Metal device");
+    let mut registry = KernelRegistry::new();
+    let mut state = 0x5135_4752_4f55_5053;
+    for (groups, n, k) in [
+        (8, 1024, 4096),
+        (1, 5120, 8192),
+        (1, 4096, 1280),
+        (1, 2304, 5120),
+    ] {
+        let size = groups * n * (k / 256) * BLOCK_Q5_K_BYTES;
+        let mut weight = device
+            .alloc_buffer(size, DType::U8, vec![size])
+            .expect("weight");
+        fill_q5k(&mut weight, &mut state);
+        for m in 1..=8usize {
+            let floats = |count| {
+                device
+                    .alloc_buffer(count * 4, DType::F32, vec![count])
+                    .expect("rows")
+            };
+            let mut input = floats(m * groups * k);
+            fill_f32(&mut input, &mut state);
+            let joint = floats(m * groups * n);
+            let single = floats(m * groups * n);
+            let mut encoder = device.command_encoder().expect("encoder");
+            dispatch_q5_k_rows(
+                &mut encoder,
+                &mut registry,
+                &device,
+                &input,
+                &weight,
+                &joint,
+                [m, groups, n, k],
+                true,
+            )
+            .expect("joint rows");
+            for row in 0..m {
+                for group in 0..groups {
+                    let at = row * groups + group;
+                    let bytes = size / groups;
+                    dispatch_q5_k_rows(
+                        &mut encoder,
+                        &mut registry,
+                        &device,
+                        &input.slice_view((at * k * 4) as u64, k),
+                        &weight.slice_view((group * bytes) as u64, bytes),
+                        &single.slice_view((at * n * 4) as u64, n),
+                        [1, 1, n, k],
+                        false,
+                    )
+                    .expect("one row");
+                }
+            }
+            encoder.commit_and_wait().expect("execution");
+            let joint = joint.as_slice::<f32>().expect("joint");
+            let single = single.as_slice::<f32>().expect("single");
+            for (i, (got, want)) in joint.iter().zip(single).enumerate() {
+                let want = half::bf16::from_f32(*want).to_f32();
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "groups={groups} n={n} k={k} m={m} value={i}"
+                );
+            }
+        }
+    }
+}

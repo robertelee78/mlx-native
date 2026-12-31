@@ -1,6 +1,7 @@
 //! Flash-1017 served HC. Wide four-stream activations may use BF16 or
 //! F32 storage; controls, collapsed values and sublayer updates stay F32.
 use super::deepseek41_hc::{prepare, prepare_typed};
+use super::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS;
 use crate::encoder::{as_bytes, KernelArg};
 use crate::{
     CommandEncoder, DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice, MlxError, Result,
@@ -152,7 +153,7 @@ fn decode_geometry(x: &MlxBuffer, epsilon: f32) -> Result<(usize, usize)> {
     let &[rows, 4, width] = x.shape() else {
         return Err(invalid());
     };
-    if width != 5120 || !(1..=6).contains(&rows) || !epsilon.is_finite() || epsilon <= 0. {
+    if width != 5120 || !(1..=DEEPSEEK41_SERVED_JOINT_ROWS).contains(&rows) || !epsilon.is_finite() || epsilon <= 0. {
         return Err(invalid());
     }
     Ok((rows, width))
@@ -179,7 +180,7 @@ pub fn dispatch_served_hc_decode_input(
     // per column for the other widths, plus one independent collapse.
     let (name, groups) = match rows {
         2 | 4 if crate::tuned_m5(&device.name()) => (DECODE_PAIR, 13),
-        3 | 5 | 6 if crate::tuned_m5(&device.name()) => (DECODE_FIXED, 25),
+        3 | 5.. if crate::tuned_m5(&device.name()) => (DECODE_FIXED, 25),
         _ => (DECODE_INPUT, 25),
     };
     let kernel = prepare(
@@ -217,7 +218,7 @@ pub fn dispatch_served_hc_decode_input(
     Ok(())
 }
 
-/// Short target control projection for 1..=6 rows of four 5120-wide streams.
+/// Short target control projection for 1..=12 rows of four 5120-wide streams.
 /// FFN and attention partition each stream into 128 and 256 element chunks respectively.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_served_hc_decode_dot(
@@ -281,7 +282,7 @@ pub fn dispatch_served_hc_split_one(
     )
 }
 
-/// Split 1..=6 target rows. Only independent projections may overlap the
+/// Split 1..=12 target rows. Only independent projections may overlap the
 /// split. Track every dependent read or reuse with `barrier_between`, or
 /// fence the session before untracked access.
 #[allow(clippy::too_many_arguments)]
@@ -298,9 +299,9 @@ pub fn dispatch_served_hc_split_tracked(
     rows: u32,
     ffn: bool,
 ) -> Result<()> {
-    if !(1..=6).contains(&rows) {
+    if !(1..=DEEPSEEK41_SERVED_JOINT_ROWS as u32).contains(&rows) {
         return Err(MlxError::InvalidArgument(
-            "expected 1..=6 HC split rows".into(),
+            "expected 1..=12 HC split rows".into(),
         ));
     }
     let kernel = if ffn {
@@ -338,8 +339,8 @@ pub fn dispatch_served_hc_ffn_split(
     comb: &MlxBuffer,
     n_tokens: u32,
 ) -> Result<()> {
-    if !(1..=6).contains(&n_tokens) {
-        return Err(MlxError::InvalidArgument("expected 1..=6 FFN rows".into()));
+    if !(1..=DEEPSEEK41_SERVED_JOINT_ROWS as u32).contains(&n_tokens) {
+        return Err(MlxError::InvalidArgument("expected 1..=12 FFN rows".into()));
     }
     super::deepseek41_hc::encode_split_sinkhorn(
         DECODE_SPLIT,

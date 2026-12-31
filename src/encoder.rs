@@ -686,7 +686,7 @@ fn assert_tg_size_multiple_of_32_if_hinted(tg: MTLSize, pipeline: &ComputePipeli
 /// Cached on first read via `OnceLock`.  Default OFF — production
 /// decode/prefill keeps its hand-placed `enc.memory_barrier()` calls
 /// until the migration to auto-barrier.
-fn auto_barrier_enabled() -> bool {
+pub(crate) fn auto_barrier_enabled() -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -1670,6 +1670,11 @@ impl CommandEncoder {
             issue_metal_buffer_barrier(encoder);
         }
         self.live_fenced = true;
+    }
+
+    /// Whether a barrier already follows everything encoded so far.
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.live_fenced
     }
 
     /// A native op can finish with its own fence, outside GraphSession's
@@ -2670,6 +2675,11 @@ impl CommandEncoder {
         threads_per_threadgroup: MTLSize,
         dispatch_kind: DispatchKind,
     ) {
+        // It would run at once, before what the open recording holds.
+        assert!(
+            self.capture.is_none(),
+            "a recording cannot be replayed while another is made"
+        );
         if !std::mem::take(&mut self.observation_replay_bound) {
             if let Some(observer) = &mut self.observation {
                 observer.bind_replay(None, None);
@@ -3347,6 +3357,22 @@ impl CommandEncoder {
     /// Returns `MlxError::CommandBufferError` if the GPU reports an error.
     pub fn wait_until_completed(&self) -> Result<()> {
         completed_status(self.wait_observed(), &self.cmd_buf)
+    }
+
+    /// Like [`wait_until_completed`](Self::wait_until_completed), but the
+    /// thread stays awake for up to `limit`. The end is seen a little sooner,
+    /// and the work after it starts on a CPU that has not slowed down. Only for
+    /// a command that is about to end.
+    pub fn watch_until_completed(&self, limit: std::time::Duration) -> Result<()> {
+        let start = std::time::Instant::now();
+        while !matches!(
+            self.cmd_buf.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) && start.elapsed() < limit
+        {
+            std::hint::spin_loop();
+        }
+        self.wait_until_completed()
     }
 
     /// Borrow the underlying Metal command buffer.

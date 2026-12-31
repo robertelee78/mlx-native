@@ -325,7 +325,7 @@ fn arrival_router_resets_counter_and_preserves_gate_and_selection() {
         dispatch_deepseek41_served_route_with_safe_ids, dispatch_served_hc_decode_route,
     };
     let d = MlxDevice::new().unwrap();
-    if d.name() != "Apple M5 Ultra" {
+    if !mlx_native::tuned_m5(&d.name()) {
         return;
     }
     let mut reg = KernelRegistry::new();

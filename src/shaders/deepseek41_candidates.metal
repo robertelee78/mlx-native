@@ -387,6 +387,8 @@ inline void register_select(thread uint (&keys)[S], threadgroup atomic_uint *bin
                 // Match candidate_select: earliest gaps win any missing -inf ties.
                 const uint key = uint(mask[pos / 8]) * 8 + pos % 8;
                 out[min(key, rank + 512 - end)] = int(key) + offset;
+            } else if (selected == nullptr) {
+                out[rank] = int(pos) + offset;
             } else {
                 out[rank] = selected[pos / 8] * 8 + int(pos % 8) + offset;
             }
@@ -667,3 +669,82 @@ kernel void deepseek41_gathered_register_i32(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     register_select<16, false>(keys, bins, scan, nullptr, out, p.offset, tid, sg, lane, mask);
 }
+
+// A whole row of at most 1024 * S keys in registers: one selection pass, no
+// list of octets. Same winners, ties and order as the wider paths.
+template <uint S>
+kernel void dense_register(constant CandidateParams &p [[buffer(0)]],
+                           device const uint *scores [[buffer(1)]],
+                           device int *out [[buffer(2)]],
+                           constant uint2 &layout [[buffer(3)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    const uint valid = candidate_reachable(p, row);
+    scores += ulong(row) * p.width;
+    out += ulong(row) * layout.x + layout.y;
+    uint keys[S];
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint pos = tid * S + i;
+        keys[i] = pos < valid ? served_rank(scores[pos]) : 0;
+    }
+    register_select<S, false>(keys, bins, scan, nullptr, out, p.offset, tid, sg, lane);
+}
+template [[host_name("deepseek41_dense_register_4")]]
+kernel decltype(dense_register<4>) dense_register<4>;
+template [[host_name("deepseek41_dense_register_8")]]
+kernel decltype(dense_register<8>) dense_register<8>;
+template [[host_name("deepseek41_dense_register_16")]]
+kernel decltype(dense_register<16>) dense_register<16>;
+
+// The masked selection over dense scores of at most 1024 * S listed keys.
+// Position `tid * S + i` counts in the mask, which holds `capacity` octets.
+template <uint S>
+kernel void masked_register(constant CandidateParams &p [[buffer(0)]],
+                            device const uint *scores [[buffer(1)]],
+                            device const int *candidates [[buffer(2)]],
+                            device int *output [[buffer(3)]],
+                            constant uint &stride [[buffer(4)]],
+                            constant uint &column [[buffer(5)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint bins[2048];
+    threadgroup uint2 scan[33];
+    const uint valid = candidate_reachable(p, row);
+    device const int *mask = candidates + ulong(row) * p.capacity;
+    scores += ulong(row) * p.width;
+    device int *out = output + ulong(row) * stride + column;
+    bool bad = false;
+    uint keys[S];
+    int block = -1;
+    #pragma unroll
+    for (uint i = 0; i < S; ++i) {
+        const uint slot = tid * S + i, index = slot / 8;
+        if (i == 0 || slot % 8 == 0) {
+            block = index < p.capacity ? mask[index] : -1;
+            if (index < p.capacity) bad |= bad_candidate(mask, index, block, (valid + 7) / 8);
+        }
+        const uint pos = uint(block) * 8 + slot % 8;
+        keys[i] = block >= 0 && pos < valid ? candidate_key(scores[pos]) : 0;
+    }
+    const bool group_bad = simd_any(bad);
+    if (!lane) scan[sg].x = uint(group_bad);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool invalid = simd_any(scan[lane].x != 0);
+    if (tid < 512) out[tid] = !invalid && tid < valid ? int(tid) + p.offset : -1;
+    if (invalid || valid <= 512) return;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    register_select<S, false>(keys, bins, scan, nullptr, out, p.offset, tid, sg, lane, mask);
+}
+template [[host_name("deepseek41_masked_register_4")]]
+kernel decltype(masked_register<4>) masked_register<4>;
+template [[host_name("deepseek41_masked_register_8")]]
+kernel decltype(masked_register<8>) masked_register<8>;
+template [[host_name("deepseek41_masked_register_16")]]
+kernel decltype(masked_register<16>) masked_register<16>;
