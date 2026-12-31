@@ -328,6 +328,29 @@ fn the_contribution_gets_its_length_back_and_the_rest_stays() {
     assert_eq!(after, [7., 21., 30., 40.]);
 }
 
+/// All but a small part of the contribution goes, and that part grows 2^26 times.
+#[test]
+fn the_removed_part_stays_removed_when_the_rest_grows_far() {
+    let device = MlxDevice::new().unwrap();
+    let mut registry = KernelRegistry::new();
+    let large = 67_108_864.;
+    let case = Case {
+        rows: 1,
+        width: 1,
+        relu: false,
+        keep_norm: true,
+        folded: vec![large, 1., 0., 0.],
+        attn_out: vec![1.],
+        post_mix: vec![large, 1., 0., 0.],
+        directions: vec![1., 0., 0., 0.],
+        probes: vec![1., 0., 0., 0.],
+        bias: vec![0.],
+        alpha: vec![1.],
+    };
+    let after = read(&case.run(&device, &mut registry, DType::F32));
+    assert_eq!(after, [0., large, 0., 0.]);
+}
+
 #[test]
 fn a_bias_is_not_lost_between_large_sums() {
     let device = MlxDevice::new().unwrap();

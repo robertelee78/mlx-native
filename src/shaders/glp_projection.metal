@@ -229,7 +229,7 @@ kernel void glp_apply_lifted_norm(constant GlpProjection &p [[buffer(0)]],
             if (c[j] != 0.0f) update = fma(c[j], directions[ulong(j)*joined+col], update);
         }
         const float part = w[col/width]*y[col%width];
-        x[col] = T(float(x[col]) + fma(scale-1.0f, part, -scale*update));
+        x[col] = T(float(x[col]) + fma(scale, part-update, -part));
     }
 }
 template [[host_name("glp_projection_apply_lifted_norm_f32")]] kernel decltype(glp_apply_lifted_norm<float>) glp_apply_lifted_norm<float>;
