@@ -841,7 +841,7 @@ fn dispatch_deepseek41_indexer_into_with_score_kernel(
     );
     let bulk = score_kernel == DEEPSEEK41_SERVED_INDEX_PREFILL && queries >= 128;
     let short =
-        score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (16384..=131072).contains(&kv_len);
+        score_kernel == DEEPSEEK41_SERVED_INDEX_DECODE && (1..=131072).contains(&kv_len);
     let register = matches!(selection, Selection::Register);
     let merge = if bulk || short || register || output.is_none() {
         None

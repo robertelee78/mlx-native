@@ -3354,6 +3354,22 @@ impl CommandEncoder {
         completed_status(self.wait_observed(), &self.cmd_buf)
     }
 
+    /// Like [`wait_until_completed`](Self::wait_until_completed), but the
+    /// thread stays awake for up to `limit`. The end is seen a little sooner,
+    /// and the work after it starts on a CPU that has not slowed down. Only for
+    /// a command that is about to end.
+    pub fn watch_until_completed(&self, limit: std::time::Duration) -> Result<()> {
+        let start = std::time::Instant::now();
+        while !matches!(
+            self.cmd_buf.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) && start.elapsed() < limit
+        {
+            std::hint::spin_loop();
+        }
+        self.wait_until_completed()
+    }
+
     /// Borrow the underlying Metal command buffer.
     ///
     /// The caller can attach Objective-C properties (including labels), so

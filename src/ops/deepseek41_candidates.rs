@@ -22,6 +22,17 @@ const GATHERED: &str = "deepseek41_candidate_gathered_topk_i32";
 const GATHERED_REGISTER: &str = "deepseek41_gathered_register_i32";
 const CAUSAL: &str = "deepseek41_served_index_topk_i32";
 const STRIPES: &str = "deepseek41_served_stripes_i32";
+// One register per key of a whole short row: 4096, 8192 or 16384 keys.
+const DENSE_REGISTER: [&str; 3] = [
+    "deepseek41_dense_register_4",
+    "deepseek41_dense_register_8",
+    "deepseek41_dense_register_16",
+];
+const MASKED_REGISTER: [&str; 3] = [
+    "deepseek41_masked_register_4",
+    "deepseek41_masked_register_8",
+    "deepseek41_masked_register_16",
+];
 const REGISTER_5: &str = "deepseek41_served_register_5";
 const REGISTER_16: &str = "deepseek41_served_register_16";
 const PUBLISH_9: &str = "deepseek41_served_publish_9";
@@ -58,7 +69,11 @@ pub fn register(registry: &mut KernelRegistry) {
     }
     registry.register_source(GATHERED, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     registry.register_source(GATHERED_REGISTER, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
-    for name in DEEPSEEK41_CANDIDATE_KERNELS {
+    for name in DEEPSEEK41_CANDIDATE_KERNELS
+        .into_iter()
+        .chain(DENSE_REGISTER)
+        .chain(MASKED_REGISTER)
+    {
         registry.register_source(name, DEEPSEEK41_CANDIDATES_SHADER_SOURCE);
     }
 }
@@ -199,6 +214,17 @@ fn pipeline<'a>(
     Ok(pipeline)
 }
 
+/// The registers per thread that hold a short row, as an index into
+/// `DENSE_REGISTER` and `MASKED_REGISTER`.
+fn short_registers(keys: u32) -> Option<usize> {
+    match keys {
+        ..=4096 => Some(0),
+        ..=8192 => Some(1),
+        ..=16384 => Some(2),
+        _ => None,
+    }
+}
+
 /// The indexer has checked the single row, output extents and all aliases.
 pub(super) fn publish_causal(
     encoder: &mut CommandEncoder,
@@ -253,7 +279,10 @@ pub(super) fn select_causal(
         offset: index.offset,
     };
     let (kernel, threads) = match (p.queries, p.width) {
-        (1..=6, ..=40960) => (REGISTER_5, 1024),
+        (1..=6, ..=40960) => (
+            short_registers(p.width).map_or(REGISTER_5, |size| DENSE_REGISTER[size]),
+            1024,
+        ),
         (1..=6, _) => (REGISTER_16, 1024),
         // Only the four measured tiles of a 2048-query group. A padded
         // width alone says nothing about each row's causal extent.
@@ -559,10 +588,17 @@ pub(super) fn encode_masked(
     compact: bool,
 ) -> Result<()> {
     let p = &layout.params;
+    let metal_m5 = device.metal_device().name().starts_with("Apple M5");
     // Only the compact gather caller supplies exactly 2048 octets per row.
     let (kernel, threads) = match (compact, p.queries) {
         (true, 1..=6) => (GATHERED_REGISTER, 1024),
         (true, _) => (GATHERED, THREADS),
+        (false, 1..=6) if p.block_size == 8 && metal_m5 => {
+            match short_registers(p.capacity * p.block_size) {
+                Some(size) => (MASKED_REGISTER[size], 1024),
+                None => (MASKED, THREADS),
+            }
+        }
         (false, _) => (MASKED, THREADS),
     };
     let masked = pipeline(registry, device, kernel)?;
