@@ -2177,6 +2177,9 @@ impl<'a> GraphSession<'a> {
                 stage.extend(nodes);
             }
         }
+        // Every stage but the first follows a barrier. If nothing was recorded
+        // for that one, the next takes its place and needs one as well.
+        self.waits |= stages.first().is_some_and(Vec::is_empty);
         self.tracker.ranges = std::mem::take(&mut self.group);
         if std::mem::take(&mut self.waits) {
             self.barrier();

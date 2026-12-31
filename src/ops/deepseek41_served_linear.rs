@@ -280,6 +280,8 @@ impl DeepSeek41DecodeWeights {
     /// The products of a block are summed before its scale is applied. So
     /// finite inputs must not exceed 2^122 in magnitude, and those below
     /// 2^-64 may count for less than with BF16 weights, equally at any width.
+    /// Nor does a sum overflow here that only the scaled products would let
+    /// overflow on the way: the equality holds where no such sum does.
     pub fn dispatch(
         &self,
         encoder: &mut CommandEncoder,
