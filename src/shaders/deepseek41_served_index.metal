@@ -13,9 +13,10 @@ struct Params {
     int offset;
 };
 
-// A nonfinite dot must invalidate its key even under ReLU or a zero weight.
+// A nonfinite dot must invalidate its key even under ReLU or a zero weight:
+// zero for the bits of finite negative values only.
 inline float positive(float v) {
-    return v < 0.0f && isfinite(v) ? 0.0f : v;
+    return as_type<uint>(v) - 0x80000001u < 0x7f7fffffu ? 0.0f : v;
 }
 
 inline uint visible(constant Params &p, uint row) {
@@ -31,7 +32,6 @@ inline uint decode_pack(uint step, uint pair) {
 
 // Short batches: place the 32 heads on the column axis so every matrix
 // element does useful work even when only one query is present.
-template <bool gather>
 inline void served_index_decode(
         constant served_index::Params &p,
         device const packed_bfloat4 *queries, device const packed_bfloat4 *keys,
@@ -41,10 +41,9 @@ inline void served_index_decode(
     const uint limit = served_index::visible(p, row);
     const uint stride = grid.y * 64;
     uint base = group.y * 64 + sg * 16;
-    const uint width = gather ? 2048 * 8 : p.keys;
-    const uint end = gather ? width : limit;
+    const uint width = 2048 * 8;
     device float *out = scores + ulong(row) * width;
-    if (base < end) {
+    if (base < width) {
         constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
             matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<spec, execution_simdgroup> mm;
@@ -64,15 +63,13 @@ inline void served_index_decode(
                 q[i][j] = queries[(row * 32 + r + 8 * j) * 32 + pack];
         }
 
-        for (; base < end; base += stride) {
+        for (; base < width; base += stride) {
             // Each half-tile follows one eight-key candidate. Check the ID
             // before multiplication, even for masks rejected by selection.
-            uint block[2] = {base, base + 8};
-            if (gather) {
-                for (uint j = 0; j < 2; ++j) {
-                    const uint id = uint(mask[row * 2048 + base / 8 + j]);
-                    block[j] = id < (limit + 7) / 8 ? id * 8 : limit;
-                }
+            uint block[2];
+            for (uint j = 0; j < 2; ++j) {
+                const uint id = uint(mask[row * 2048 + base / 8 + j]);
+                block[j] = id < (limit + 7) / 8 ? id * 8 : limit;
             }
             #pragma unroll
             for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
@@ -81,7 +78,7 @@ inline void served_index_decode(
                 const uint pack = served_index::decode_pack(step, pair);
                 for (uint j = 0; j < 2; ++j) {
                     const uint pos = block[j] + r;
-                    const uint key = gather ? (pos < limit ? pos : 0) : min(pos, limit - 1);
+                    const uint key = pos < limit ? pos : 0;
                     const bfloat4 v = keys[ulong(key) * 32 + pack];
                     for (uint i = 0; i < 4; ++i) left[j * 4 + i] = v[i];
                 }
@@ -109,22 +106,91 @@ inline void served_index_decode(
             }
         }
     }
-    // No tensor or weight loads for the wholly future portion of a stream.
-    for (; base < width; base += stride)
-        if (lane < 16 && base + lane < width) out[base + lane] = -INFINITY;
 }
 
+// Decode over all keys. Every SIMD group of a threadgroup takes another row
+// over the same 16 keys, so that a key comes from memory once for all rows.
+// The query operands stay in their tensors. The scores are those of
+// `served_index_decode`: the same products, added in the same order.
 kernel void deepseek41_served_index_decode(
         constant served_index::Params &p [[buffer(0)]],
         device const packed_bfloat4 *queries [[buffer(1)]],
         device const packed_bfloat4 *keys [[buffer(2)]],
         device const float *weights [[buffer(3)]],
         device float *scores [[buffer(4)]],
-        uint2 group [[threadgroup_position_in_grid]],
-        uint2 grid [[threadgroups_per_grid]],
-        uint sg [[simdgroup_index_in_threadgroup]],
+        uint group [[threadgroup_position_in_grid]],
+        uint groups [[threadgroups_per_grid]],
+        uint row [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    served_index_decode<false>(p, queries, keys, weights, scores, nullptr, group, grid, sg, lane);
+    if (row >= p.queries) return;
+    const uint limit = served_index::visible(p, row);
+    const uint stride = groups * 16;
+    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint pair = (lane & 1) | ((lane >> 2) & 2);
+    device float *out = scores + ulong(row) * p.keys;
+    uint base = group * 16;
+    if (base < limit) {
+        constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<spec, execution_simdgroup> mm;
+        auto left = mm.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        device const packed_bfloat4 *query = queries + (row * 32 + r) * 32 + pair * 2;
+        float w[8];
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i)
+            w[i] = weights[row * 32 + pair * 4 + (i / 4) * 16 + i % 4];
+        // The size of a cooperative tensor is not a constant expression, so
+        // there can be no array of them.
+#define SERVED_INDEX_STEPS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define SERVED_INDEX_QUERY(S) \
+        auto q##S = mm.get_right_input_cooperative_tensor<bfloat, bfloat, float>(); \
+        for (uint j = 0; j < 4; ++j) { \
+            const bfloat4 v = query[j * 256 + served_index::decode_pack(S, 0)]; \
+            for (uint i = 0; i < 4; ++i) q##S[j * 4 + i] = v[i]; \
+        }
+        SERVED_INDEX_STEPS(SERVED_INDEX_QUERY)
+        for (; base < limit; base += stride) {
+            // A lane past the last visible key reads that key; its score is
+            // not stored.
+            device const packed_bfloat4 *a =
+                keys + ulong(min(base + r, limit - 1)) * 32 + pair * 2;
+            device const packed_bfloat4 *b =
+                keys + ulong(min(base + r + 8, limit - 1)) * 32 + pair * 2;
+            auto dots = mm.get_destination_cooperative_tensor<remove_addrspace_t<decltype(left)>,
+                remove_addrspace_t<decltype(q0)>, float>();
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) dots[i] = 0.0f;
+#define SERVED_INDEX_RUN(S) { \
+            const bfloat4 x = a[served_index::decode_pack(S, 0)]; \
+            const bfloat4 y = b[served_index::decode_pack(S, 0)]; \
+            for (uint i = 0; i < 4; ++i) { left[i] = x[i]; left[4 + i] = y[i]; } \
+            mm.run(left, q##S, dots); \
+        }
+            SERVED_INDEX_STEPS(SERVED_INDEX_RUN)
+            float2 sum = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const uint j = (i / 4) * 8 + i % 4;
+                sum += w[i] * float2(served_index::positive(dots[j]),
+                                    served_index::positive(dots[j + 4]));
+            }
+            sum += simd_shuffle_xor(sum, 1);
+            sum += simd_shuffle_xor(sum, 8);
+            if (pair == 0) {
+                for (uint i = 0; i < 2; ++i) {
+                    const uint key = base + r + i * 8;
+                    if (key < p.keys)
+                        out[key] = key < limit && isfinite(sum[i]) ? sum[i] : -INFINITY;
+                }
+            }
+        }
+#undef SERVED_INDEX_RUN
+#undef SERVED_INDEX_QUERY
+#undef SERVED_INDEX_STEPS
+    }
+    // No tensor or weight loads for the wholly future portion of a stream.
+    for (; base < p.keys; base += stride)
+        if (lane < 16 && base + lane < p.keys) out[base + lane] = -INFINITY;
 }
 
 kernel void deepseek41_served_index_gather(
@@ -138,7 +204,7 @@ kernel void deepseek41_served_index_gather(
         uint2 grid [[threadgroups_per_grid]],
         uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    served_index_decode<true>(p, queries, keys, weights, scores, mask, group, grid, sg, lane);
+    served_index_decode(p, queries, keys, weights, scores, mask, group, grid, sg, lane);
 }
 
 // Prefill: share 32 keys across one or two 16-query SIMD groups. Keep the
