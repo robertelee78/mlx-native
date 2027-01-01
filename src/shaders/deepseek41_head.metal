@@ -128,19 +128,10 @@ kernel void deepseek41_head_fast(
     }
 }
 
-// Striped dots visit every eighth 128-input block. Within a block the
-// four quarters each supply four consecutive inputs to one 16-wide MMA.
-// Grouped dots instead traverse each contiguous K partition in order.
-template <bool Striped>
-inline ulong head41_k(ulong step, uint j) {
-    if constexpr (Striped) {
-        return (step / 8) * 128 + (step % 8) * 4 + (j / 4) * 32 + (j % 4);
-    }
-    return step * 16 + j;
-}
-
-template <bool Striped>
-kernel void head41_tensor(
+// More rows than the scalar kernel can take in one read of the weights: one
+// SIMD group multiplies a 32x32 tile with the matrix units. Each lane loads
+// four neighbouring inputs and codes of four rows and columns at a time.
+kernel void deepseek41_head_wide(
         constant Head41Dims &p         [[buffer(0)]],
         device const float *x          [[buffer(1)]],
         device const uchar *codes      [[buffer(2)]],
@@ -148,79 +139,66 @@ kernel void head41_tensor(
         device const bfloat *biases    [[buffer(4)]],
         device atomic_uint *invalid    [[buffer(5)]],
         device float *output           [[buffer(6)]],
-        uint2 block                    [[threadgroup_position_in_grid]],
-        uint sg                        [[simdgroup_index_in_threadgroup]]) {
-    const uint col = block.x * 32, row = block.y * 16;
-    if (col >= p.n || row >= p.m) return;
-    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true,
+        uint tile                      [[threadgroup_position_in_grid]],
+        uint sg                        [[simdgroup_index_in_threadgroup]],
+        uint lane                      [[thread_index_in_simdgroup]]) {
+    constexpr auto desc = matmul2d_descriptor(32, 32, 16, false, true, true,
                                                matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto sum = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>, remove_addrspace_t<decltype(b)>, float>();
+    // Two tiles of columns beside each other use the same inputs.
+    constexpr uint Tiles = 2;
+    float sums[Tiles][32] = {};
+    const uint first = (tile * p.groups + sg) * 32 * Tiles;
+    const uint r = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint pack = (lane & 1) | ((lane >> 2) & 2);
+    // Lanes past the end read the last row; their sums are not stored.
+    ulong rows[4], cols[Tiles * 4];
     #pragma unroll
-    for (ushort j = 0; j < sum.get_capacity(); ++j) sum[j] = 0.0f;
-
-    const uint span = Striped ? 8 : p.k / (16 * p.groups);
-    const uint end = Striped ? ((p.k - 1) / 128 + 1) * 8 : span * (sg + 1);
-    for (uint start = sg * span; start < end; start += span * p.groups) {
-        for (uint f = 0; f < span; ++f) {
-            const uint step = start + f;
+    for (uint j = 0; j < 4; ++j) rows[j] = ulong(min(r + 8 * j, p.m - 1)) * p.k;
+    #pragma unroll
+    for (uint j = 0; j < Tiles * 4; ++j) cols[j] = ulong(min(first + r + 8 * j, p.n - 1)) * p.k;
+    for (uint group = 0; group < p.k; group += 64) {
+        float s[Tiles * 4], o[Tiles * 4];
+        #pragma unroll
+        for (uint j = 0; j < Tiles * 4; ++j) {
+            s[j] = float(scales[(cols[j] + group) / 64]);
+            o[j] = float(biases[(cols[j] + group) / 64]);
+        }
+        #pragma unroll
+        for (uint k = group + pack * 4; k < group + 64; k += 16) {
             #pragma unroll
-            for (ushort j = 0; j < a.get_capacity(); ++j) {
-                if (!a.is_valid_element(j)) continue;
-                const auto pos = a.get_multidimensional_index(j);
-                const ulong k = head41_k<Striped>(step, pos[0]);
-                const uint r = row + pos[1];
-                a[j] = r < p.m && k < p.k ? bfloat(x[ulong(r) * p.k + k]) : bfloat(0);
+            for (uint j = 0; j < 4; ++j) {
+                const bfloat4 in = bfloat4(*reinterpret_cast<device const packed_float4 *>(x + rows[j] + k));
+                #pragma unroll
+                for (uint e = 0; e < 4; ++e) a[j * 4 + e] = in[e];
             }
             #pragma unroll
-            for (ushort j = 0; j < b.get_capacity(); ++j) {
-                if (!b.is_valid_element(j)) continue;
-                const auto pos = b.get_multidimensional_index(j);
-                const ulong k = head41_k<Striped>(step, pos[0]);
-                const uint c = col + pos[1];
-                if (c < p.n && k < p.k) {
-                    const ulong offset = ulong(c) * p.k + k;
-                    b[j] = bfloat(fma(float(scales[offset / 64]), float(codes[offset]),
-                                      float(biases[offset / 64])));
-                } else {
-                    b[j] = bfloat(0);
+            for (uint t = 0; t < Tiles; ++t) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint c = t * 4 + j;
+                    const float4 q = float4(*reinterpret_cast<device const uchar4 *>(codes + cols[c] + k));
+                    const bfloat4 w = bfloat4(fma(s[c], q, o[c]));
+                    #pragma unroll
+                    for (uint e = 0; e < 4; ++e) b[j * 4 + e] = w[e];
                 }
-            }
-            op.run(a, b, sum);
-        }
-    }
-
-    // Fold in ascending partition order in the first group, leaving no
-    // intermediate Metal buffers and no BF16 rounding between partitions.
-    threadgroup float partial[(Striped ? 7 : 3) * 512];
-    if (p.groups > 1) {
-        if (sg != 0) {
-            #pragma unroll
-            for (ushort j = 0; j < sum.get_capacity(); ++j) {
-                if (!sum.is_valid_element(j)) continue;
-                const auto pos = sum.get_multidimensional_index(j);
-                partial[(sg - 1) * 512 + pos[1] * 32 + pos[0]] = sum[j];
+                #pragma unroll
+                for (ushort i = 0; i < 32; ++i) sum[i] = sums[t][i];
+                op.run(a, b, sum);
+                #pragma unroll
+                for (ushort i = 0; i < 32; ++i) sums[t][i] = sum[i];
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (sg != 0) return;
     #pragma unroll
-    for (ushort j = 0; j < sum.get_capacity(); ++j) {
-        if (!sum.is_valid_element(j)) continue;
-        const auto pos = sum.get_multidimensional_index(j);
-        const uint r = row + pos[1], c = col + pos[0];
-        if (r >= p.m || c >= p.n) continue;
-        float value = sum[j];
-        for (uint g = 1; g < p.groups; ++g) {
-            value += partial[(g - 1) * 512 + pos[1] * 32 + pos[0]];
+    for (uint t = 0; t < Tiles; ++t) {
+        for (ushort j = 0; j < 32; ++j) {
+            const auto pos = sum.get_multidimensional_index(j);
+            const uint row = pos[1], col = first + t * 32 + pos[0];
+            if (row < p.m && col < p.n) head41_write(output + ulong(row) * p.n + col, invalid, sums[t][j]);
         }
-        head41_write(output + ulong(r) * p.n + c, invalid, value);
     }
 }
-
-typedef decltype(head41_tensor<true>) Head41Tensor;
-template [[host_name("deepseek41_head_striped")]] kernel Head41Tensor head41_tensor<true>;
-template [[host_name("deepseek41_head_grouped")]] kernel Head41Tensor head41_tensor<false>;
