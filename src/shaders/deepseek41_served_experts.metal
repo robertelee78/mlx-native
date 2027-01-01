@@ -348,7 +348,8 @@ inline float packed_dot(RoutedBlock block, device const X *x, float sum) {
 }
 
 // The slots of all rows that chose one expert. Its first slot computes them
-// all, from one read of the weights; the others leave the work to it.
+// all, from one read of the weights; the others leave the work to it. Up to
+// twelve rows, see `joint_expert`.
 struct SameExpert {
     uint slots[12];
     uint count;
@@ -419,32 +420,6 @@ inline void routed_chunk(uint count, device const uchar *left, device const ucha
         case 5: routed_rows<5>(left, right, x, first, step, blocks, lo, hi); break;
         default: routed_rows<6>(left, right, x, first, step, blocks, lo, hi); break;
     }
-}
-
-// Up to `Capacity` rows, all from one read of each block.
-template<uint Capacity>
-inline void routed_all(uint count, device const uchar *left, device const uchar *right,
-                       thread device const bfloat *const *x, uint first, uint step, uint blocks,
-                       thread float *lo, thread float *hi) {
-    if constexpr (Capacity > 6) {
-        if (count > 6) {
-            for (uint i = first; i < blocks; i += step) {
-                const RoutedBlock l = load_routed_block(left + i * 17);
-                const RoutedBlock r = load_routed_block(right + i * 17);
-                packed_pairs<6>(l, r, x, 32 * i, lo, hi);
-                switch (count) {
-                    case 7: packed_pairs<1>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
-                    case 8: packed_pairs<2>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
-                    case 9: packed_pairs<3>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
-                    case 10: packed_pairs<4>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
-                    case 11: packed_pairs<5>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
-                    default: packed_pairs<6>(l, r, x + 6, 32 * i, lo + 6, hi + 6); break;
-                }
-            }
-            return;
-        }
-    }
-    routed_chunk(count, left, right, x, first, step, blocks, lo, hi);
 }
 
 // Shared weights are stored as exact power-of-two scaled F32. Each group
@@ -579,7 +554,7 @@ kernel void deepseek41_served_dense_decode_shared_one(
 }
 
 // The gate and up products of one expert, for every row that chose it.
-template<typename X, uint Capacity>
+template<typename X>
 inline void ds41_same_gate(device const X *x, device const uint *ids, device const float *scores,
         device const uchar *gate, device const uchar *up, device X *output, uint4 dims, uint rows,
         uint first, uint col, uint lane) {
@@ -588,10 +563,10 @@ inline void ds41_same_gate(device const X *x, device const uint *ids, device con
     if (same.count == 0) return;
     const uint id = ids[first];
     const ulong row = ulong(min(id, experts - 1) * d + col) * (h / 32) * 17;
-    device const bfloat *inputs[Capacity];
+    device const bfloat *inputs[6];
     for (uint r = 0; r < same.count; ++r) inputs[r] = x + same.slots[r] / 6 * h;
-    float g[Capacity] = {}, u[Capacity] = {};
-    routed_all<Capacity>(same.count, gate + row, up + row, inputs, lane, 32, h / 32, g, u);
+    float g[6] = {}, u[6] = {};
+    routed_chunk(same.count, gate + row, up + row, inputs, lane, 32, h / 32, g, u);
     for (uint r = 0; r < same.count; ++r) {
         const uint slot = same.slots[r];
         const float a = simd_sum(g[r]), b = simd_sum(u[r]);
@@ -624,7 +599,7 @@ kernel void ds41_decode_gate_up(
         return;
     }
     if constexpr (FixedRows >= 2) {
-        ds41_same_gate<X, 6>(x, ids, scores, gate, up, output, dims, rows, tile.y, col, lane);
+        ds41_same_gate<X>(x, ids, scores, gate, up, output, dims, rows, tile.y, col, lane);
         return;
     }
     const uint token = tile.y / 6;
@@ -642,26 +617,6 @@ kernel void ds41_decode_gate_up(
     g = simd_sum(g);
     u = simd_sum(u);
     if (lane == 0) output[(tile.y + token) * d + col] = X(activate(g, u, weight));
-}
-
-// Up to twelve rows of several agents. The shared expert takes six per slot.
-kernel void deepseek41_served_dense_decode_gate_up_mx_compact_joint(
-    device const bfloat *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
-    device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
-    device const uchar *up [[buffer(4)]], device const uchar *sg [[buffer(5)]],
-    device const uchar *su [[buffer(6)]], device bfloat *output [[buffer(7)]],
-    constant uint4 &dims [[buffer(8)]], uint tile [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    const uint h = dims.x, d = dims.y, rows = dims.w;
-    const uint slots = 6 * rows + (rows + 5) / 6;
-    const uint col = tile / slots, slot = tile % slots;
-    if (slot >= 6 * rows) {
-        const uint first = (slot - 6 * rows) * 6;
-        ds41_shared_gate<uchar, uint2>(x + first * h, sg, su, output + first * 7 * d, h, d,
-                                       min(6u, rows - first), col, lane);
-        return;
-    }
-    ds41_same_gate<bfloat, 12>(x, ids, scores, gate, up, output, dims, rows, slot, col, lane);
 }
 
 template [[host_name("deepseek41_served_dense_decode_gate_up")]]
@@ -691,7 +646,6 @@ inline float ds41_down_fold(float partial) {
 }
 
 // Eight columns of one expert's down products, for every row that chose it.
-template<uint Capacity>
 inline void ds41_same_down(device const bfloat *x, device const uint *ids, device const uchar *down,
         uint h, uint d, uint experts, uint rows, uint first, uint base, uint lane,
         threadgroup float (*sums)[8]) {
@@ -699,10 +653,10 @@ inline void ds41_same_down(device const bfloat *x, device const uint *ids, devic
     if (same.count == 0) return;
     const uint id = ids[first];
     const ulong row = ulong(min(id, experts - 1) * h + base + lane % 4) * (d / 32) * 17;
-    device const bfloat *inputs[Capacity];
+    device const bfloat *inputs[6];
     for (uint r = 0; r < same.count; ++r) inputs[r] = x + (same.slots[r] + same.slots[r] / 6) * d;
-    float lo[Capacity] = {}, hi[Capacity] = {};
-    routed_all<Capacity>(same.count, down + row, down + row + 4 * (d / 32) * 17, inputs, lane / 4, 8,
+    float lo[6] = {}, hi[6] = {};
+    routed_chunk(same.count, down + row, down + row + 4 * (d / 32) * 17, inputs, lane / 4, 8,
                          d / 32, lo, hi);
     for (uint r = 0; r < same.count; ++r) {
         const uint sum = same.slots[r] + same.slots[r] / 6;
@@ -727,7 +681,7 @@ inline void ds41_down(device const X *x, device const uint *ids,
     constexpr uint Workers = Rows == 6 ? 30 : 6 * Rows;
     if constexpr (Cols == 8) {
         for (uint at = simd; simd < Workers && at < 6 * Rows; at += Workers) {
-            ds41_same_down<6>(x, ids, down, h, d, experts, Rows, at, base, lane, sums);
+            ds41_same_down(x, ids, down, h, d, experts, Rows, at, base, lane, sums);
         }
     }
     if (Cols == 4 && simd < Workers) {
@@ -798,49 +752,6 @@ kernel void ds41_decode_down_expand(
     ds41_down<uchar, bfloat, true, Rows, Cols>(x, ids, down, shared, output, invalid, dims, tile,
                                               lane, slot, sums, {residual, post, comb, stream});
 }
-// Up to twelve rows of several agents in one group of 32 SIMDs: thirty for
-// the experts in turn, two for the shared one.
-kernel void deepseek41_served_dense_decode_down_mx_compact_joint(
-    device const bfloat *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
-    device const uchar *down [[buffer(2)]], device const uchar *shared [[buffer(3)]],
-    device float *output [[buffer(4)]], device atomic_uint *invalid [[buffer(5)]],
-    constant uint4 &dims [[buffer(6)]], uint tile [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sums[7 * 12][8];
-    const uint h = dims.x, d = dims.y, experts = dims.z, rows = dims.w, base = tile * 8;
-    if (simd < 30) {
-        for (uint at = simd; at < 6 * rows; at += 30)
-            ds41_same_down<12>(x, ids, down, h, d, experts, rows, at, base, lane, sums);
-    } else {
-        const uint offset = 4 * (simd - 30) + lane % 4;
-        for (uint first = 0; first < rows; first += 3) {
-            const uint count = min(3u, rows - first);
-            float partial[3] = {};
-            for (uint i = lane / 4; i < d / 32; i += 8) {
-                const uint start = (base + offset) * d + 32 * i;
-                const uchar scale = shared[h * d + start / 32];
-                device const bfloat *v = x + (first * 7 + 6) * d + 32 * i;
-                switch (count) {
-                    case 1: shared_dots<1>(shared + start, v, 7 * d, partial, scale); break;
-                    case 2: shared_dots<2>(shared + start, v, 7 * d, partial, scale); break;
-                    default: shared_dots<3>(shared + start, v, 7 * d, partial, scale); break;
-                }
-            }
-            for (uint r = 0; r < count; ++r) {
-                const float value = ds41_down_fold(partial[r]);
-                if (lane < 4) sums[(first + r) * 7 + 6][offset] = value;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd < rows && lane < 8) {
-        float total = 0;
-        for (uint j = 0; j < 7; ++j) total += sums[simd * 7 + j][lane];
-        const float y = float(bfloat(total));
-        if (!isfinite(y)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
-        output[simd * h + base + lane] = isfinite(y) ? y : 0;
-    }
-}
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_expand")]]
 kernel decltype(ds41_decode_down_expand<1, 4>) ds41_decode_down_expand<1, 4>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_two_expand")]]
@@ -872,6 +783,190 @@ template [[host_name("deepseek41_served_dense_decode_down_mx_compact_five")]]
 kernel decltype(ds41_decode_down<uchar, bfloat, 5, 8>) ds41_decode_down<uchar, bfloat, 5, 8>;
 template [[host_name("deepseek41_served_dense_decode_down_mx_compact_six")]]
 kernel decltype(ds41_decode_down<uchar, bfloat, 6, 8>) ds41_decode_down<uchar, bfloat, 6, 8>;
+
+// Seven to twelve rows of several agents. Every SIMD works on one expert and
+// waits for no other: the gate and up rows of one column, or eight rows of
+// down. A last small pass adds each row's seven products.
+constant constexpr uint JointH = 5120, JointD = 2304;
+
+// As `same_expert`, but the lanes compare the ids together.
+inline SameExpert joint_expert(device const uint *ids, uint slot, uint rows, uint lane) {
+    const uint id = ids[slot], row = slot / 6, all = 6 * rows;
+    uint3 hits;
+#pragma unroll
+    for (uint j = 0; j < 3; ++j) {
+        const uint at = lane + 32 * j;
+        hits[j] = uint(at < all && ids[min(at, all - 1)] == id) << lane;
+    }
+    hits = simd_or(hits);
+    SameExpert same;
+    same.count = 0;
+    bool taken = false;
+    uint last = rows;
+    for (uint j = 0; j < 3; ++j) {
+        for (uint left = hits[j]; left != 0; left &= left - 1) {
+            const uint at = 32 * j + ctz(left);
+            if (at / 6 < row) {
+                taken = true;
+            } else if (at < slot) {
+                // Repeated in its own row: it works for itself.
+                same.slots[0] = slot;
+                same.count = 1;
+                return same;
+            } else if (at / 6 != last) {
+                last = at / 6;
+                same.slots[same.count++] = at;
+            }
+        }
+    }
+    if (taken) same.count = 0;
+    return same;
+}
+
+template<uint N>
+inline void joint_gate_rows(device const uchar *gate, device const uchar *up,
+                            thread device const bfloat *const *x, thread const uint *slots,
+                            device const float *scores, device bfloat *output, uint col, bool valid,
+                            uint lane) {
+    float g[N] = {}, u[N] = {};
+#pragma unroll
+    for (uint i = 0; i < JointH / 1024; ++i) {
+        const uint block = lane + 32 * i;
+        packed_pairs<N>(load_routed_block(gate + block * 17), load_routed_block(up + block * 17), x,
+                        32 * block, g, u);
+    }
+#pragma unroll
+    for (uint r = 0; r < N; ++r) {
+        const uint slot = slots[r];
+        const float a = simd_sum(g[r]), b = simd_sum(u[r]);
+        const float weight = valid ? scores[slot] : NAN;
+        if (lane == 0) output[(slot + slot / 6) * JointD + col] = bfloat(activate(a, b, weight));
+    }
+}
+
+kernel void deepseek41_served_dense_joint_gate_up(
+    device const bfloat *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
+    device const float *scores [[buffer(2)]], device const uchar *gate [[buffer(3)]],
+    device const uchar *up [[buffer(4)]], device const uchar *sg [[buffer(5)]],
+    device const uchar *su [[buffer(6)]], device bfloat *output [[buffer(7)]],
+    constant uint4 &dims [[buffer(8)]], uint tile [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint simds [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint experts = dims.z, rows = dims.w;
+    // The shared expert takes six rows per slot.
+    const uint slots = 6 * rows + 2;
+    const uint slot = tile % slots, col = tile / slots * simds + simd;
+    if (slot >= 6 * rows) {
+        const uint first = (slot - 6 * rows) * 6;
+        ds41_shared_gate<uchar, uint2>(x + first * JointH, sg, su, output + first * 7 * JointD, JointH,
+                                       JointD, min(6u, rows - first), col, lane);
+        return;
+    }
+    const SameExpert same = joint_expert(ids, slot, rows, lane);
+    if (same.count == 0) return;
+    const uint id = ids[slot];
+    const bool valid = id < experts;
+    const ulong row = ulong(min(id, experts - 1) * JointD + col) * (JointH / 32 * 17);
+    device const bfloat *inputs[12];
+    for (uint r = 0; r < same.count; ++r) inputs[r] = x + same.slots[r] / 6 * JointH;
+    // Reading the weights again for the next four rows is a cache hit.
+    for (uint at = 0; at < same.count; at += 4) {
+        thread device const bfloat *const *in = inputs + at;
+        thread const uint *to = same.slots + at;
+        switch (same.count - at) {
+            case 1: joint_gate_rows<1>(gate + row, up + row, in, to, scores, output, col, valid, lane); break;
+            case 2: joint_gate_rows<2>(gate + row, up + row, in, to, scores, output, col, valid, lane); break;
+            case 3: joint_gate_rows<3>(gate + row, up + row, in, to, scores, output, col, valid, lane); break;
+            default: joint_gate_rows<4>(gate + row, up + row, in, to, scores, output, col, valid, lane); break;
+        }
+    }
+}
+
+template<uint N>
+inline void joint_down_rows(device const uchar *low, device const uchar *high,
+                            thread device const bfloat *const *x, thread const uint *slots,
+                            device float *sums, bool valid, uint lane) {
+    float lo[N] = {}, hi[N] = {};
+#pragma unroll
+    for (uint i = 0; i < JointD / 256; ++i) {
+        const uint block = lane / 4 + 8 * i;
+        packed_pairs<N>(load_routed_block(low + block * 17), load_routed_block(high + block * 17), x,
+                        32 * block, lo, hi);
+    }
+#pragma unroll
+    for (uint r = 0; r < N; ++r) {
+        const float a = ds41_down_fold(valid ? lo[r] : NAN);
+        const float b = ds41_down_fold(valid ? hi[r] : NAN);
+        device float *to = sums + (slots[r] + slots[r] / 6) * JointH + lane;
+        if (lane < 4) { to[0] = a; to[4] = b; }
+    }
+}
+
+kernel void deepseek41_served_dense_joint_down(
+    device const bfloat *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
+    device const uchar *down [[buffer(2)]], device const uchar *shared [[buffer(3)]],
+    device float *sums [[buffer(4)]], constant uint4 &dims [[buffer(5)]],
+    uint tile [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint experts = dims.z, rows = dims.w;
+    // The shared expert takes three rows per slot.
+    const uint slots = 6 * rows + 4;
+    const uint slot = tile % slots, base = (tile / slots * simds + simd) * 8;
+    if (slot >= 6 * rows) {
+        const uint first = (slot - 6 * rows) * 3;
+        if (first >= rows) return;
+        const uint count = min(3u, rows - first);
+        for (uint col = base + lane % 4; col < base + 8; col += 4) {
+            float partial[3] = {};
+            for (uint i = lane / 4; i < JointD / 32; i += 8) {
+                const uint start = col * JointD + 32 * i;
+                const uchar scale = shared[JointH * JointD + start / 32];
+                device const bfloat *v = x + (first * 7 + 6) * JointD + 32 * i;
+                switch (count) {
+                    case 1: shared_dots<1>(shared + start, v, 7 * JointD, partial, scale); break;
+                    case 2: shared_dots<2>(shared + start, v, 7 * JointD, partial, scale); break;
+                    default: shared_dots<3>(shared + start, v, 7 * JointD, partial, scale); break;
+                }
+            }
+            for (uint r = 0; r < count; ++r) {
+                const float value = ds41_down_fold(partial[r]);
+                if (lane < 4) sums[((first + r) * 7 + 6) * JointH + col] = value;
+            }
+        }
+        return;
+    }
+    const SameExpert same = joint_expert(ids, slot, rows, lane);
+    if (same.count == 0) return;
+    const uint id = ids[slot];
+    const bool valid = id < experts;
+    device const uchar *low =
+        down + ulong(min(id, experts - 1) * JointH + base + lane % 4) * (JointD / 32 * 17);
+    device const uchar *high = low + 4 * (JointD / 32 * 17);
+    device const bfloat *inputs[12];
+    for (uint r = 0; r < same.count; ++r) inputs[r] = x + (same.slots[r] + same.slots[r] / 6) * JointD;
+    sums += base;
+    for (uint at = 0; at < same.count; at += 4) {
+        thread device const bfloat *const *in = inputs + at;
+        thread const uint *to = same.slots + at;
+        switch (same.count - at) {
+            case 1: joint_down_rows<1>(low, high, in, to, sums, valid, lane); break;
+            case 2: joint_down_rows<2>(low, high, in, to, sums, valid, lane); break;
+            case 3: joint_down_rows<3>(low, high, in, to, sums, valid, lane); break;
+            default: joint_down_rows<4>(low, high, in, to, sums, valid, lane); break;
+        }
+    }
+}
+
+kernel void deepseek41_served_dense_joint_sum(
+    device const float *sums [[buffer(0)]], device float *output [[buffer(1)]],
+    device atomic_uint *invalid [[buffer(2)]], uint at [[thread_position_in_grid]]) {
+    const uint row = at / JointH, col = at % JointH;
+    float total = 0;
+    for (uint j = 0; j < 7; ++j) total += sums[(row * 7 + j) * JointH + col];
+    const float y = float(bfloat(total));
+    if (!isfinite(y)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    output[at] = isfinite(y) ? y : 0;
+}
 
 // Unsorted Flash verification and DSpark gather. Each lane accumulates a
 // quartet at a time, applies the block exponent once per lane fragment,

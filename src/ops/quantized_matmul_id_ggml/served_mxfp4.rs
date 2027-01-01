@@ -5,8 +5,11 @@ use super::*;
 use crate::ops::deepseek41::{mxfp4_bank, validate, DeepSeek41Shape};
 use crate::ops::deepseek41_served_hc::ServedHcExpand;
 use crate::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
-use crate::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS;
+use crate::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_WRITING_ROWS;
 use metal::MTLSize;
+
+mod joint;
+pub use joint::dispatch_deepseek41_served_joint_experts;
 
 const GATE: &str = "deepseek41_served_dense_gate_up";
 const DOWN: &str = "deepseek41_served_dense_down";
@@ -48,8 +51,6 @@ const COMPACT_DOWN_STRIPES: [&str; 5] = [
     "deepseek41_served_dense_decode_down_mx_compact_five",
     "deepseek41_served_dense_decode_down_mx_compact_six",
 ];
-const DECODE_GATE_JOINT: &str = "deepseek41_served_dense_decode_gate_up_mx_compact_joint";
-const DECODE_DOWN_JOINT: &str = "deepseek41_served_dense_decode_down_mx_compact_joint";
 const DECODE_DOWN_EXPAND: &str = "deepseek41_served_dense_decode_down_mx_compact_expand";
 const COMPACT_DOWN_EXPAND: [&str; 5] = [
     "deepseek41_served_dense_decode_down_mx_compact_two_expand",
@@ -98,8 +99,9 @@ pub(crate) fn register(registry: &mut KernelRegistry) {
         DECODE_SHARED_ONE,
         DECODE_DOWN_MX_COMPACT,
         DECODE_DOWN_EXPAND,
-        DECODE_GATE_JOINT,
-        DECODE_DOWN_JOINT,
+        joint::GATE_UP,
+        joint::DOWN,
+        joint::SUM,
     ]
     .into_iter()
     .chain(COMPACT_GATE_BY_ROWS)
@@ -475,8 +477,7 @@ impl<'a> From<[&'a MlxBuffer; 3]> for SharedWeights<'a> {
     }
 }
 
-/// Fused text decode for 1..=6 target rows, or 12 with packed companions and
-/// BF16 storage on an M5 Ultra or Max. IDs, scores and packed gate/up/down
+/// Fused text decode for 1..=6 target rows. IDs, scores and packed gate/up/down
 /// banks follow [`dispatch_deepseek41_served_experts`]. Shared
 /// gate/up/down weights are either dense `[out, in]` (all F32 or all
 /// BF16) or three verified MXFP8 companions, in the same order.
@@ -580,13 +581,13 @@ fn decode(
 ) -> Result<()> {
     let error = |s: &str| MlxError::InvalidArgument(format!("served decode experts: {s}"));
     let m = input.shape().first().copied().unwrap_or_default();
-    if !(1..=DEEPSEEK41_SERVED_JOINT_ROWS).contains(&m)
+    if !(1..=DEEPSEEK41_SERVED_WRITING_ROWS).contains(&m)
         || !matches!(
             shape,
             DeepSeek41Shape::Main | DeepSeek41Shape::SyntheticMain
         )
     {
-        return Err(error("expected one to twelve target rows"));
+        return Err(error("expected one to six target rows"));
     }
     let (h, d, e) = (
         shape.hidden_dim(),
@@ -599,10 +600,6 @@ fn decode(
         return Err(error("split decode requires one packed BF16 row"));
     }
     let compact_ultra = compact && crate::tuned_m5(&device.metal_device().name());
-    let joint = m > 6;
-    if joint && (!compact_ultra || expansion.is_some()) {
-        return Err(error("more than six rows require packed BF16 weights and no expansion"));
-    }
     let (shared, dtype, gate_kernel, down_kernel) = match shared {
         SharedWeights::Dense(weights) => match weights[0].dtype() {
             DType::F32 => (weights, DType::F32, DECODE_GATE, DECODE_DOWN),
@@ -612,9 +609,7 @@ fn decode(
         SharedWeights::Packed(weights) if compact => (
             weights.map(DeepSeek41DecodeWeights::packed),
             DType::U8,
-            if joint {
-                DECODE_GATE_JOINT
-            } else if compact_ultra {
+            if compact_ultra {
                 COMPACT_GATE_BY_ROWS[m - 1]
             } else {
                 DECODE_GATE_MX_COMPACT
@@ -677,7 +672,6 @@ fn decode(
     if compact_ultra && m > 1 {
         let name = match expansion {
             Some(_) => COMPACT_DOWN_EXPAND[m - 2],
-            None if joint => DECODE_DOWN_JOINT,
             None => COMPACT_DOWN_STRIPES[m - 2],
         };
         let cols = 8;
@@ -725,7 +719,7 @@ fn decode(
         encoder.memory_barrier();
     }
     // Spread the shared expert's multirow work across the packed gate launch.
-    let slots = (6 * m + if joint { 2 } else { usize::from(!split) }) as u64;
+    let slots = (6 * m + usize::from(!split)) as u64;
     let gate_grid = if dtype == DType::U8 && m > 1 {
         MTLSize::new(d as u64 * slots, 1, 1)
     } else {

@@ -10,10 +10,9 @@ use crate::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const QUANTIZE: &str = "deepseek41_head_quantize";
 const FAST: &str = "deepseek41_head_fast";
-const STRIPED: &str = "deepseek41_head_striped";
-const GROUPED: &str = "deepseek41_head_grouped";
+const WIDE: &str = "deepseek41_head_wide";
 
-pub const DEEPSEEK41_HEAD_KERNELS: [&str; 4] = [QUANTIZE, FAST, STRIPED, GROUPED];
+pub const DEEPSEEK41_HEAD_KERNELS: [&str; 3] = [QUANTIZE, FAST, WIDE];
 pub static DEEPSEEK41_HEAD_SHADER_SOURCE: &str = include_str!("../shaders/deepseek41_head.metal");
 
 pub fn register(registry: &mut KernelRegistry) {
@@ -128,25 +127,11 @@ pub fn dispatch_deepseek41_head_quantize(
     Ok(())
 }
 
-// A full vocabulary already fills the grid. Smaller aligned heads use up
-// to four contiguous partitions with >=256 inputs each, targeting at most
-// 256 groups of 64 output columns on the reference Ultra.
-fn grouped_partitions(n: usize, k: usize) -> u32 {
-    if n % 64 == 0 {
-        for parts in [4, 2] {
-            if (n / 64) * parts <= 256 && k % (64 * parts) == 0 && k / parts >= 256 {
-                return parts as u32;
-            }
-        }
-    }
-    1
-}
-
 /// Project F32 `[M,K]` through the packed head produced by
 /// [`dispatch_deepseek41_head_quantize`]. Input and completed logits are
 /// rounded to BF16; output is widened F32 `[M,N]`. No activation quantizer.
 /// One through six rows share the same factored affine dot. Larger batches
-/// use striped (7–16) and contiguous (17–24) tensor reductions.
+/// use the matrix units, whose sums round differently.
 /// Nonfinite logits are zeroed and set bit zero in the sticky `invalid` flag.
 /// Layout, disjointness and synchronization requirements match preparation.
 #[allow(clippy::too_many_arguments)]
@@ -173,8 +158,7 @@ pub fn dispatch_deepseek41_head(
     disjoint(&[x, q, s, b], &[dst, flag])?;
     let (name, columns, groups) = match m {
         1..=6 => (FAST, 8, 2),
-        7..=16 => (STRIPED, 32, 8),
-        _ => (GROUPED, 32, grouped_partitions(n, k)),
+        _ => (WIDE, 128, 2),
     };
     let threads = u64::from(groups) * 32;
     let pipe = pipeline(registry, device, name, threads)?;
@@ -194,7 +178,7 @@ pub fn dispatch_deepseek41_head(
             (5, KernelArg::Buffer(invalid)),
             (6, KernelArg::Buffer(output)),
         ],
-        MTLSize::new((n as u64).div_ceil(columns), (m as u64).div_ceil(16), 1),
+        MTLSize::new((n as u64).div_ceil(columns), 1, 1),
         MTLSize::new(threads, 1, 1),
     );
     encoder.memory_barrier();

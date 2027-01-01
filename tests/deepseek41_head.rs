@@ -228,15 +228,16 @@ fn verify_rows_match_single_logits_and_preserve_tensor_cancellation_witnesses() 
             );
         }
     }
-    for (m, expected) in [
-        (7, [-15.1875, 0.037841796875, -0.00167083740234375]),
-        (18, [-15.1875, 0.037841796875, -0.001678466796875]),
-    ] {
+    // The matrix units read rounded weights. A row's sums do not depend on how
+    // many rows there are.
+    let wide = h.project(&d, &mut reg, &x);
+    let wide = wide.as_logical_slice::<f32>().unwrap();
+    assert_eq!(&wide[..3], &[-15.1875, 0.037841796875, -0.00168609619140625]);
+    assert_eq!(wide[n], -4.9375);
+    for m in 7..18 {
         let input = x.slice_view(0, m * k).with_shape(vec![m, k]).unwrap();
         let y = h.project(&d, &mut reg, &input);
-        let logits = y.as_logical_slice::<f32>().unwrap();
-        assert_eq!(&logits[..3], &expected, "M={m}");
-        assert_eq!(logits[n], if m == 18 { -4.96875 } else { -4.9375 });
+        assert_eq!(y.as_logical_slice::<f32>().unwrap(), &wide[..m * n], "M={m}");
     }
     assert_eq!(h.status(), 8);
 }
