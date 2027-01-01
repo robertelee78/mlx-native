@@ -4,7 +4,7 @@ use half::bf16;
 use mlx_native::ops::deepseek41::DeepSeek41Shape;
 use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
-    dispatch_deepseek41_served_decode_experts, SharedWeights,
+    dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_joint_experts, SharedWeights,
 };
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
@@ -156,11 +156,20 @@ fn joint_rows_match_single_rows() {
         let mut run = |x: &MlxBuffer, ids: &MlxBuffer, scores: &MlxBuffer, out: &MlxBuffer| {
             let act = empty(&d, DType::BF16, &[x.shape()[0], 7, n]);
             let mut enc = d.command_encoder().unwrap();
-            let codes = SharedWeights::Packed(shared.each_ref());
-            dispatch_deepseek41_served_decode_experts(
-                &mut enc, &mut reg, &d, x, ids, scores, banks.each_ref(), codes, &act, out, &invalid, shape,
-            )
-            .unwrap();
+            let codes = shared.each_ref();
+            if x.shape()[0] > 6 {
+                let sums = empty(&d, DType::F32, &[m, 7, h]);
+                dispatch_deepseek41_served_joint_experts(
+                    &mut enc, &mut reg, &d, x, ids, scores, banks.each_ref(), codes, &act, &sums, out, &invalid,
+                )
+                .unwrap();
+            } else {
+                dispatch_deepseek41_served_decode_experts(
+                    &mut enc, &mut reg, &d, x, ids, scores, banks.each_ref(), SharedWeights::Packed(codes), &act,
+                    out, &invalid, shape,
+                )
+                .unwrap();
+            }
             enc.commit_and_wait().unwrap();
         };
         run(&x, &ids, &scores, &joint);
